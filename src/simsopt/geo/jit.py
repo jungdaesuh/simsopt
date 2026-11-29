@@ -1,8 +1,14 @@
 import functools
+import os
 
 import jax
 import numpy as np
-jax.config.update('jax_platform_name', 'cpu')
+
+if (
+    not os.environ.get("JAX_PLATFORMS")
+    and not os.environ.get("JAX_PLATFORM_NAME")
+):
+    jax.config.update("jax_platform_name", "cpu")
 from jax import jit as jaxjit
 from .config import parameters
 
