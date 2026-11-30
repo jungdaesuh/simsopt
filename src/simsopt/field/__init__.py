@@ -12,6 +12,7 @@ from .wireframefield import *
 from .selffield import *
 from .magnetic_axis_helpers import *
 from .force import *
+from ..jax.biotsavart import JaxBiotSavart
 
 __all__ = (
     biotsavart.__all__
@@ -28,4 +29,5 @@ __all__ = (
     + selffield.__all__
     + magnetic_axis_helpers.__all__
     + force.__all__
+    + ["JaxBiotSavart"]
 )
