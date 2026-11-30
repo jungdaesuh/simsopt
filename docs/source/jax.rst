@@ -43,21 +43,24 @@ Feature Parity Table
    * - Feature
      - ``simsopt.field.BiotSavart`` (C++)
      - ``simsopt.field.JaxBiotSavart``
-   * - ``B``, ``AbsB``, ``B_cyl``
+   * - ``B``, ``AbsB``, ``GradAbsB``, ``B_cyl``, ``A_cyl``, ``GradAbsB_cyl``
      - Yes
      - Yes
-   * - ``dB_by_dcoilcurrents``, ``d2B_by_dXdcoilcurrents``
+   * - ``dB_by_dcoilcurrents``, ``d2B_by_dXdcoilcurrents``, ``d3B_by_dXdXdcoilcurrents``
      - Yes
      - Yes
-   * - ``dB_by_dX``, ``B_vjp``, ``B_and_dB_vjp``
+   * - ``dA_by_dcoilcurrents``, ``d2A_by_dXdcoilcurrents``, ``d3A_by_dXdXdcoilcurrents``
+     - Yes
+     - Yes
+   * - ``dB_by_dX``, ``d2B_by_dXdX``, ``B_vjp``, ``B_and_dB_vjp``
      - Yes
      - Yes
    * - ``B_and_dB``
      - Separate ``B()`` and ``dB_by_dX()``
      - Yes
-   * - ``A``, ``dA_by_dX``, ``d2A_by_dXdX``, ``d2B_by_dXdX``, ``GradAbsB``
+   * - ``A``, ``dA_by_dX``, ``d2A_by_dXdX``, ``A_vjp``, ``A_and_dA_vjp``
      - Yes
-     - Planned
+     - Yes
    * - Field arithmetic (``+``, ``*``), tracing, ``InterpolatedField``
      - Yes
      - Not supported (raises ``TypeError``)
