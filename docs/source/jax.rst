@@ -46,12 +46,15 @@ Feature Parity Table
    * - ``B``, ``AbsB``, ``B_cyl``
      - Yes
      - Yes
-   * - ``dB_by_dcoilcurrents``
+   * - ``dB_by_dcoilcurrents``, ``d2B_by_dXdcoilcurrents``
      - Yes
      - Yes
-   * - ``dB_by_dX``, ``B_and_dB``, ``B_vjp``, ``B_and_dB_vjp``
+   * - ``dB_by_dX``, ``B_vjp``, ``B_and_dB_vjp``
      - Yes
-     - Planned
+     - Yes
+   * - ``B_and_dB``
+     - Separate ``B()`` and ``dB_by_dX()``
+     - Yes
    * - ``A``, ``dA_by_dX``, ``d2A_by_dXdX``, ``d2B_by_dXdX``, ``GradAbsB``
      - Yes
      - Planned
