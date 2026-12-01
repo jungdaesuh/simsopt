@@ -1,5 +1,6 @@
 import unittest
 import logging
+from unittest.mock import Mock
 
 logging.basicConfig()
 
@@ -13,6 +14,7 @@ from simsopt.field.tracing import trace_particles_starting_on_curve, SurfaceClas
     MinToroidalFluxStoppingCriterion, MaxToroidalFluxStoppingCriterion, ToroidalTransitStoppingCriterion, \
     compute_poloidal_transits, compute_toroidal_transits, trace_particles, compute_resonances
 from simsopt.geo.surfacerzfourier import SurfaceRZFourier
+from simsopt.field.sampling import draw_uniform_on_curve, draw_uniform_on_surface
 from simsopt.field.boozermagneticfield import BoozerAnalytic
 from simsopt.field.magneticfieldclasses import InterpolatedField, UniformInterpolationRule, ToroidalField, PoloidalField
 from simsopt.util.constants import PROTON_MASS, ELEMENTARY_CHARGE, ONE_EV
@@ -61,6 +63,46 @@ def validate_phi_hits(phi_hits, bfield, nphis):
     return True
 
 
+class SamplingTesting(unittest.TestCase):
+    def test_safetyfactor_controls_attempts(self):
+        """Check the attempt budget on grids where every proposal is accepted."""
+        gamma = np.arange(12).reshape((4, 3))
+        curve = Mock()
+        curve.incremental_arclength.return_value = np.ones(4)
+        curve.gamma.return_value = gamma
+        surface = Mock()
+        surface.normal.return_value = np.tile([0, 0, 1], (2, 2, 1))
+        surface.gamma.return_value = gamma.reshape((2, 2, 3))
+        self.addCleanup(np.random.set_state, np.random.get_state())
+
+        for draw, geometry in [(draw_uniform_on_curve, curve), (draw_uniform_on_surface, surface)]:
+            for make_rng in [np.random.default_rng, np.random.RandomState, None]:
+                for nsamples, factor, nattempts in [(3, 1, 3), (3, 1.5, 4), (0, 1, 0)]:
+                    with self.subTest(draw=draw.__name__, generator=make_rng, nsamples=nsamples, factor=factor):
+                        if make_rng is None:
+                            np.random.seed(23)
+                            rng, reference = None, np.random.RandomState(23)
+                        else:
+                            rng, reference = make_rng(23), make_rng(23)
+                        if make_rng is np.random.default_rng:
+                            proposed = reference.integers(0, len(gamma), size=nattempts)
+                        else:
+                            proposed = reference.randint(0, len(gamma), size=nattempts)
+                        reference.uniform(size=nattempts)
+
+                        xyz, _ = draw(geometry, nsamples, factor, randomgen=rng)
+                        np.testing.assert_array_equal(xyz, gamma[np.sort(proposed[:nsamples])])
+                        self.assertEqual((np.random if rng is None else rng).uniform(), reference.uniform())
+
+    def test_nonpositive_safetyfactor(self):
+        """Reject nonpositive attempt multipliers before sampling."""
+        for draw in (draw_uniform_on_curve, draw_uniform_on_surface):
+            for factor in (0, -1):
+                with self.subTest(draw=draw.__name__, factor=factor):
+                    with self.assertRaisesRegex(ValueError, "safetyfactor must be positive"):
+                        draw(Mock(), 3, safetyfactor=factor)
+
+
 class ParticleTracingTesting(unittest.TestCase):
 
     def __init__(self, *args, **kwargs):
@@ -85,6 +127,32 @@ class ParticleTracingTesting(unittest.TestCase):
         self.ma = ma
         if pyevtk is not None:
             bsh.to_vtk('/tmp/bfield')
+
+    def test_seed_leaves_global_rng_alone(self):
+        """A seed gives the start points of np.random.seed(seed) and leaves the global generator alone."""
+        surface = SurfaceRZFourier(nfp=3)
+        surface.set('rc(0,0)', 1.5)
+        surface.set('rc(1,0)', 0.1)
+        surface.set('zs(1,0)', 0.1)
+        for start, draw, trace in [(self.ma, draw_uniform_on_curve, trace_particles_starting_on_curve),
+                                   (surface, draw_uniform_on_surface, trace_particles_starting_on_surface)]:
+            with self.subTest(trace=trace.__name__):
+                np.random.seed(1)
+                np.random.uniform(size=2)
+                xyz, _ = draw(start, 2)
+                np.random.seed(0)
+                tys, _ = trace(start, self.bsh, 2, seed=1, stopping_criteria=[IterationStoppingCriterion(1)])
+                next_draw = np.random.rand()
+                np.random.seed(0)
+                self.assertEqual(next_draw, np.random.rand())
+                np.testing.assert_array_equal([ty[0, 1:4] for ty in tys], xyz)
+            with self.subTest(generator=draw.__name__):
+                np.random.seed(0)
+                xyz_gen, _ = draw(start, 2, randomgen=np.random.default_rng(1))
+                next_draw = np.random.rand()
+                np.random.seed(0)
+                self.assertEqual(next_draw, np.random.rand())
+                self.assertEqual(xyz_gen.shape, (2, 3))
 
     def test_guidingcenter_vs_fullorbit(self):
         bsh = self.bsh
