@@ -625,12 +625,12 @@ def net_ext_fluxes_pure(gammadash, A_ext, downsample):
     Calculate the net magnetic flux through a coil with n quadrature points
     due to an external vector potential evaluated at those points.
 
-    math:: 
-        \Psi = \int A_{ext}\cdot d\ell / L
+    .. math::
+        \Psi = \int A_{ext}\cdot d\ell
 
     where :math:`A_{ext}` is the vector potential of an external magnetic field,
-    evaluated along the quadpoints along the curve,
-    L is the total length of the coil, and :math:`\ell` is arclength along the coil.
+    evaluated at the retained quadrature points, and :math:`d\ell` is the
+    oriented line element along the coil.
 
     This function computes the total magnetic flux passing through a coil due to
     an external magnetic field represented by its vector potential. The flux is
@@ -641,18 +641,10 @@ def net_ext_fluxes_pure(gammadash, A_ext, downsample):
     Args:
         gammadash (array, shape (n,3)): 
             Tangent vectors along the coil.
-        A_ext (array, shape (n,3)): 
-            External vector potential evaluated at coil points.
-        downsample (int): 
-            Factor by which to downsample the quadrature points 
-            by skipping through the array by a factor of ``downsample``,
-            e.g. curve.gamma()[::downsample, :]. 
-            Setting this parameter to a value larger than 1 will speed up the calculation,
-            which may be useful if the set of coils is large, though it may introduce
-            inaccuracy if ``downsample`` is set too large, or not a multiple of the 
-            total number of quadrature points (since this will produce a nonuniform set of points). 
-            This parameter is used to speed up expensive calculations during optimization, 
-            while retaining higher accuracy for the other objectives. 
+        A_ext (array, shape (n // downsample, 3)):
+            External vector potential evaluated at the retained coil points.
+        downsample (int): Quadrature stride. It must evenly divide ``n``
+            to retain a uniform grid. ``NetFluxes`` validates this requirement.
 
     Returns:
         float: Net magnetic flux through the coil due to the external field.
@@ -671,11 +663,11 @@ class NetFluxes(Optimizable):
     The function is
 
      .. math::
-        \Psi = \int A_{ext}\cdot d\ell / L
+        \Psi = \int A_{ext}\cdot d\ell
 
     where :math:`A_{ext}` is the vector potential of an external magnetic field,
-    evaluated along the quadpoints along the curve,
-    L is the total length of the coil, and :math:`\ell` is arclength along the coil.
+    evaluated at the retained target coil quadrature points, and :math:`d\ell`
+    is the oriented line element along the target coil.
 
     The units of the objective function are Weber.
 
@@ -683,16 +675,12 @@ class NetFluxes(Optimizable):
         target_coil (Coil): Coil whose net flux is being computed.
         source_coils (list of Coil, shape (m,)): 
             List of coils to use for computing the net flux.
-        downsample (int): 
-            Factor by which to downsample the quadrature points 
-            by skipping through the array by a factor of ``downsample``,
-            e.g. curve.gamma()[::downsample, :]. 
-            Setting this parameter to a value larger than 1 will speed up the calculation,
-            which may be useful if the set of coils is large, though it may introduce
-            inaccuracy if ``downsample`` is set too large, or not a multiple of the 
-            total number of quadrature points (since this will produce a nonuniform set of points). 
-            This parameter is used to speed up expensive calculations during optimization, 
-            while retaining higher accuracy for the other objectives. 
+        downsample (int): Target quadrature stride. A larger stride can
+            speed up evaluation at the cost of quadrature accuracy.
+
+    Raises:
+        ValueError: If ``downsample`` does not evenly divide the quadrature
+            count of the target coil or any source coil.
     """
 
     def __init__(self, target_coil, source_coils, downsample=1):
@@ -732,8 +720,10 @@ class NetFluxes(Optimizable):
     def J(self):
         r"""Evaluate the net flux objective.
 
-        Computes :math:`\Psi = \int A_{ext} \cdot d\ell / L` using the BiotSavart
-        vector potential from the source coils evaluated at the target coil quadrature points.
+        Computes :math:`\Psi = \int A_{ext} \cdot d\ell` using the Biot–Savart
+        vector potential from the source coils evaluated at the retained target
+        coil quadrature points. The stride must evenly divide the coil quadrature
+        counts, as checked at construction.
 
         Returns:
             float: Net magnetic flux through the target coil in Weber.
