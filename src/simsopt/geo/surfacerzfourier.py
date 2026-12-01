@@ -657,11 +657,22 @@ class SurfaceRZFourier(sopp.SurfaceRZFourier, Surface):
          nphi (int): number of quadrature points in the phi direction
          mpol (int): number of poloidal Fourier modes for the surface
          ntor (int): number of toroidal Fourier modes for the surface
-         nfp (int): number of field periods
+         nfp (int): number of field periods; rescales retained canonical partial-period phi grids
          stellsym (bool): whether the surface is stellarator-symmetric
          quadpoints_theta (NdArray[float]): theta grid points
          quadpoints_phi (NdArray[float]): phi grid points
          range (str): range of the gridpoints either 'full torus', 'field period' or 'half period'. Ignored if quadponts are provided.
+
+        When ``nfp`` changes, the copy rescales exact canonical field- and
+        half-period phi grids and retains full-torus, arbitrary, empty and
+        singleton grids. With ``nfp=1``, ``range="field period"`` and
+        ``range="full torus"`` generate the same grid on ``[0, 1)``. The copy
+        treats that grid as full torus and retains it. To select one period at
+        the new ``nfp``, pass ``range="field period"``. Explicit destination
+        grids, ranges and grid sizes take precedence over inferred ranges;
+        passing a different ``ntheta`` or ``nphi`` without ``quadpoints_phi``
+        or ``range`` rebuilds both grids with ``Surface.get_quadpoints``
+        defaults (full torus).
 
         Returns:
             surf: A new SurfaceRZFourier object, with properties specified by kwargs changed.
@@ -681,15 +692,17 @@ class SurfaceRZFourier(sopp.SurfaceRZFourier, Surface):
         quadpoints_phi = kwargs.pop("quadpoints_phi", None)
         grid_range = kwargs.pop("range", None)
 
+        default_quadpoints_phi = self.quadpoints_phi
+
         # recalculate the quadpoints if necessary (grid_range is not stored in the
         # surface object, so assume that if it is given, the gridpoints should be
         # recalculated to the specified size)
         if quadpoints_theta is None and quadpoints_phi is None:
             if ntheta is not otherntheta or nphi is not othernphi or grid_range is not None:
                 kwargs["quadpoints_phi"], kwargs["quadpoints_theta"] = Surface.get_quadpoints(
-                    ntheta=ntheta, nphi=nphi, nfp=self.nfp, range=grid_range)
+                    ntheta=ntheta, nphi=nphi, nfp=nfp, range=grid_range)
             else:
-                kwargs["quadpoints_phi"] = self.quadpoints_phi
+                kwargs["quadpoints_phi"] = default_quadpoints_phi
                 kwargs["quadpoints_theta"] = self.quadpoints_theta
         else:
             if quadpoints_theta is None:
@@ -703,9 +716,18 @@ class SurfaceRZFourier(sopp.SurfaceRZFourier, Surface):
                 if nphi is not othernphi or grid_range is not None:
                     kwargs["quadpoints_phi"] = Surface.get_phi_quadpoints(nphi, range=grid_range, nfp=nfp)
                 else:
-                    kwargs["quadpoints_phi"] = self.quadpoints_phi
+                    kwargs["quadpoints_phi"] = default_quadpoints_phi
             else:
                 kwargs["quadpoints_phi"] = quadpoints_phi
+        if (quadpoints_phi is None and kwargs["quadpoints_phi"] is default_quadpoints_phi
+                and nfp != self.nfp and othernphi > 1):
+            for source_range in (Surface.RANGE_FULL_TORUS, Surface.RANGE_FIELD_PERIOD, Surface.RANGE_HALF_PERIOD):
+                if np.array_equal(default_quadpoints_phi, Surface.get_phi_quadpoints(
+                        nphi=othernphi, range=source_range, nfp=self.nfp)):
+                    if source_range != Surface.RANGE_FULL_TORUS:
+                        kwargs["quadpoints_phi"] = Surface.get_phi_quadpoints(
+                            nphi=othernphi, range=source_range, nfp=nfp)
+                    break
         # create new surface in old resolution
         surf = SurfaceRZFourier(mpol=mpol, ntor=ntor, nfp=nfp, stellsym=stellsym,
                                 **kwargs)
