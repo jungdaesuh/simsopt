@@ -1073,6 +1073,12 @@ class SurfaceRZFourierTests(unittest.TestCase):
             custom = [0.0, 0.2, 0.4, 0.7]
             s = SurfaceRZFourier(nfp=3, quadpoints_phi=custom)
             np.testing.assert_allclose(s.copy(nfp=5).quadpoints_phi, custom)
+        with self.subTest(grid="single field period"):
+            s_nfp1 = SurfaceRZFourier.from_nphi_ntheta(nphi=8, ntheta=8, nfp=1, range="field period")
+            np.testing.assert_array_equal(s_nfp1.copy(nfp=5).quadpoints_phi,
+                                          np.linspace(0, 1, 8, endpoint=False))
+            np.testing.assert_array_equal(s_nfp1.copy(nfp=5, range="field period").quadpoints_phi,
+                                          np.linspace(0, 1 / 5, 8, endpoint=False))
 
     def test_fixed_range(self):
         """

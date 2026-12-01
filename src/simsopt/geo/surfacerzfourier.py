@@ -663,9 +663,13 @@ class SurfaceRZFourier(sopp.SurfaceRZFourier, Surface):
          quadpoints_phi (NdArray[float]): phi grid points
          range (str): range of the gridpoints either 'full torus', 'field period' or 'half period'. Ignored if quadponts are provided.
 
-        Only exact canonical field/half-period phi grids are inferred when nfp changes.
-        Full-torus, arbitrary, empty and singleton grids retain their coordinates;
-        explicit destination grids, ranges and grid sizes take precedence.
+        When ``nfp`` changes, the copy rescales exact canonical field- and
+        half-period phi grids and retains full-torus, arbitrary, empty and
+        singleton grids. With ``nfp=1``, ``range="field period"`` and
+        ``range="full torus"`` generate the same grid on ``[0, 1)``. The copy
+        treats that grid as full torus and retains it. To select one period at
+        the new ``nfp``, pass ``range="field period"``. Explicit destination
+        grids, ranges and grid sizes take precedence over inferred ranges.
 
         Returns:
             surf: A new SurfaceRZFourier object, with properties specified by kwargs changed.
