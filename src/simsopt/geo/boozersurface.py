@@ -4,7 +4,8 @@ from scipy.optimize import minimize, least_squares
 import simsoptpp as sopp
 
 from .surfaceobjectives import boozer_surface_residual, boozer_surface_dexactresidual_dcoils_dcurrents_vjp, boozer_surface_dlsqgrad_dcoils_vjp
-from .._core.optimizable import Optimizable
+from .._core.derivative import Derivative
+from .._core.optimizable import Optimizable, OptimizableSum, ScaledOptimizable
 from functools import partial
 
 __all__ = ['BoozerSurface']
@@ -13,6 +14,17 @@ __all__ = ['BoozerSurface']
 def _keep_iterate(norm, initial_norm):
     """Whether a solve keeps its final iterate rather than restoring its starting point."""
     return np.isfinite(norm) and norm <= initial_norm
+
+
+def _label_terms(label, factor=1.):
+    """Yield each term and its constant weight in a linear label."""
+    if isinstance(label, ScaledOptimizable):
+        yield from _label_terms(label.opt, factor * float(label.factor))
+    elif isinstance(label, OptimizableSum):
+        for term in label.opts:
+            yield from _label_terms(term, factor)
+    else:
+        yield factor, label
 
 
 class BoozerSurface(Optimizable):
@@ -112,7 +124,8 @@ class BoozerSurface(Optimizable):
             biotsavart (:obj:`~simsopt.field.BiotSavart`): BiotSavart object.
             surface (:obj:`~simsopt.geo.SurfaceXYZFourier`, :obj:`~simsopt.geo.SurfaceXYZTensorFourier`): Surface object.
             label (:obj:`~simsopt._core.optimizable.Optimizable`): A method that computes a flux surface label for the surface, such as  
-                :obj:`~simsopt.geo.Volume`, :obj:`~simsopt.geo.Area`, or :obj:`~simsopt.geo.ToroidalFlux`.
+                :obj:`~simsopt.geo.Volume`, :obj:`~simsopt.geo.Area`, or :obj:`~simsopt.geo.ToroidalFlux`,
+                or a linear combination of such labels.
             targetlabel (float): The target value of the label on the surface.
             constraint_weight (float, Optional): The weight of the label constraint used when solving Boozer least squares. 
                 If None, then Boozer Exact is used in the :mod:`run_code` method.
@@ -127,7 +140,12 @@ class BoozerSurface(Optimizable):
                 - `limited_memory` (bool): True if L-BFGS solver is desired, False if the BFGS solver otherwise. Defaults to False.
                 - `weight_inv_modB` (float): for BoozerLS surfaces, weight the residual by modB so that it does not scale with coil currents.  Defaults to True.
         """
-        super().__init__(depends_on=[biotsavart])
+        # The solver owns the surface coefficients. Only the external label DOFs
+        # participate in the outer optimization or invalidate the solve.
+        field_dofs = {opt.dofs for opt in biotsavart.unique_dof_lineage}
+        label_parents = [opt for opt in label.unique_dof_lineage if opt.local_full_dof_size
+                         and opt.dofs is not surface.dofs and opt.dofs not in field_dofs]
+        super().__init__(depends_on=[biotsavart, *label_parents])
 
         from simsopt.geo import SurfaceXYZFourier, SurfaceXYZTensorFourier
         if not isinstance(surface, SurfaceXYZTensorFourier) and not isinstance(surface, SurfaceXYZFourier):
@@ -188,6 +206,41 @@ class BoozerSurface(Optimizable):
         partials = self.label.dJ(partials=True)
         return sum((partials.data[s] for s in self.surface.dofs.dep_opts()),
                    np.zeros(self.surface.local_full_dof_size))
+
+    def d2label_dsurface(self):
+        """Return the label Hessian in all local surface degrees of freedom.
+
+        Returns:
+            np.ndarray, shape (nsurfdofs, nsurfdofs): Second partial derivatives
+            of the label, including fixed coefficients and shared quadrature copies.
+        """
+        n = self.surface.local_full_dof_size
+        hessian = np.zeros((n, n))
+        for factor, term in _label_terms(self.label):
+            d2J = getattr(term, 'd2J_by_dsurfacecoefficientsdsurfacecoefficients', None)
+            if d2J is None:
+                raise NotImplementedError(f'Boozer label {type(term).__name__} must implement '
+                                          'd2J_by_dsurfacecoefficientsdsurfacecoefficients()')
+            if any(opt.dofs is self.surface.dofs for opt in term.unique_dof_lineage):
+                hessian += factor * d2J()
+        return hessian
+
+    def dlabel_dcoils(self):
+        """Return the label's coil derivatives at fixed surface coefficients as a Derivative."""
+        partials = self.label.dJ(partials=True)
+        return Derivative({opt: grad for opt, grad in partials.data.items() if opt.dofs is not self.surface.dofs})
+
+    def _dlabel_dsurface_dcoils_vjp(self, v):
+        result = Derivative()
+        for factor, term in _label_terms(self.label):
+            dofs = {opt.dofs for opt in term.unique_dof_lineage if opt.local_full_dof_size}
+            if self.surface.dofs in dofs and len(dofs) > 1:
+                mixed_vjp = getattr(term, '_dJ_by_dsurfacecoefficients_dcoils_vjp', None)
+                if mixed_vjp is None:
+                    raise NotImplementedError(f'Coil-dependent Boozer label {type(term).__name__} must implement '
+                                              '_dJ_by_dsurfacecoefficients_dcoils_vjp()')
+                result += factor * mixed_vjp(v)
+        return result
 
     def run_code(self, iota, G=None):
         """
@@ -345,7 +398,7 @@ class BoozerSurface(Optimizable):
             Hnl = Hnl[:-1, :-1]
 
         d2rl = np.zeros((dofs.shape[0], dofs.shape[0]))
-        d2rl[:nsurfdofs, :nsurfdofs] = np.sqrt(constraint_weight)*self.label.d2J_by_dsurfacecoefficientsdsurfacecoefficients()
+        d2rl[:nsurfdofs, :nsurfdofs] = np.sqrt(constraint_weight)*self.d2label_dsurface()
         H = Hnl + drl[:, None] @ drl[None, :] + drz[:, None] @ drz[None, :] + rl * d2rl
 
         return r, J, H
@@ -412,7 +465,7 @@ class BoozerSurface(Optimizable):
         H = boozer[2]
 
         d2l = np.zeros((xl.shape[0]-2, xl.shape[0]-2))
-        d2l[:nsurfdofs, :nsurfdofs] = self.label.d2J_by_dsurfacecoefficientsdsurfacecoefficients()
+        d2l[:nsurfdofs, :nsurfdofs] = self.d2label_dsurface()
 
         dres = np.zeros((xl.shape[0], xl.shape[0]))
         dres[:-2, :-2] = J.T @ J + np.sum(r[:, None, None] * H, axis=0) - lm[-2]*d2l
@@ -540,6 +593,7 @@ class BoozerSurface(Optimizable):
                 - 'PLU': the LU decomposition of the hessian
                 - 'type': 'ls'.
                 - 'weight_inv_modB': the value of weight_inv_modB used in the optimization
+                - 'constraint_weight': the label penalty weight used in the optimization
         """
         if not self.need_to_run_code:
             return self.res
@@ -580,8 +634,9 @@ class BoozerSurface(Optimizable):
         P, L, U = lu(d2val)
         res = {
             "residual": r, "jacobian": dval, "hessian": d2val, "iter": i, "success": norm <= tol, "G": None,
-            "PLU": (P, L, U), "vjp": partial(boozer_surface_dlsqgrad_dcoils_vjp, weight_inv_modB=weight_inv_modB),
-            "type": "ls", "weight_inv_modB": weight_inv_modB
+            "PLU": (P, L, U), "vjp": partial(boozer_surface_dlsqgrad_dcoils_vjp, weight_inv_modB=weight_inv_modB,
+                                             constraint_weight=constraint_weight),
+            "type": "ls", "weight_inv_modB": weight_inv_modB, "constraint_weight": constraint_weight
         }
         if G is None:
             s.set_dofs(x[:-1])

@@ -637,6 +637,32 @@ class BoozerSurfaceTests(unittest.TestCase):
             np.testing.assert_array_equal(boozer_surface.biotsavart.get_points_cart(),
                                           boozer_surface.surface.gamma().reshape((-1, 3)))
 
+    def test_scaled_volume_label_in_newton_solvers(self):
+        """Both Hessian-based solvers accept a scaled volume and use all surface coefficients."""
+        bs, base = get_boozer_surface(boozer_type='ls')
+        s = base.surface
+        s.fix(0)
+        boozer = BoozerSurface(bs, s, 2 * base.label, 2 * base.targetlabel, constraint_weight=25.)
+        coeffs = s.get_dofs()
+        direction = np.random.default_rng(3).normal(size=coeffs.shape)
+        hessian = boozer.d2label_dsurface()
+        gradient = boozer.dlabel_dsurface()
+        errors = []
+        for step in (1e-3, 5e-4):
+            s.set_dofs(coeffs + step * direction)
+            errors.append(np.linalg.norm((boozer.dlabel_dsurface() - gradient) / step - hessian @ direction))
+        self.assertLess(errors[1], 0.51 * errors[0])
+
+        res = boozer.minimize_boozer_penalty_constraints_newton(
+            iota=base.res['iota'], G=base.res['G'], constraint_weight=25., weight_inv_modB=False)
+        self.assertTrue(res['success'])
+        self.assertGreater(res['iter'], 0)
+        boozer.recompute_bell()
+        res = boozer.minimize_boozer_exact_constraints_newton(iota=res['iota'], G=res['G'], tol=1e-10)
+        self.assertTrue(res['success'])
+        self.assertGreater(res['iter'], 0)
+        self.assertAlmostEqual(boozer.label.J(), boozer.targetlabel, places=10)
+
     def test_zero_step_exact_residual_newton_checks_starting_point(self):
         """With zero steps, success depends on the residual at the supplied starting point."""
         _, boozer = get_boozer_surface(boozer_type='exact')
