@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -50,6 +51,123 @@ class Testing(unittest.TestCase):
             m_hist = np.array(m_hist)
             assert dipoles.shape == (ndipoles, 3)
             assert m_hist.shape == (ndipoles, 3, 21)
+
+    def test_relax_and_split_iteration_boundaries(self):
+        A = np.diag([1., 2., 3.])
+        b = np.ones(3)
+        pm_opt = SimpleNamespace(
+            A_obj=A, b_obj=b, ATb=A.T @ b, ATA_scale=9., ndipoles=1,
+            m0=np.zeros(3), m_maxima=np.array([3.]), _print_initial_opt=lambda: None,
+        )
+        for max_iter in (1, 4):
+            with self.subTest(max_iter=max_iter):
+                errors, moments, proxies = relax_and_split(
+                    pm_opt, max_iter=max_iter, verbose=True, reg_l0=0.1, nu=1.,
+                )
+                self.assertEqual(len(errors), 1)
+                self.assertTrue(np.all(np.isfinite([*errors, *moments[0].ravel(), *proxies[0]])))
+
+        for regularizer in ('reg_l0', 'reg_l1'):
+            with self.subTest(regularizer=regularizer):
+                quiet = relax_and_split(pm_opt, max_iter=4, verbose=False, nu=1., **{regularizer: 0.1})
+                loud = relax_and_split(pm_opt, max_iter=4, verbose=True, nu=1., **{regularizer: 0.1})
+                self.assertEqual(len(quiet[0]), 1)
+                for quiet_values, loud_values in zip(quiet, loud):
+                    self.assertTrue(np.all(np.isfinite(quiet_values)))
+                    np.testing.assert_allclose(quiet_values, loud_values)
+
+        with self.assertRaisesRegex(ValueError, 'max_iter'):
+            relax_and_split(pm_opt, max_iter=0, reg_l0=0.1, nu=1.)
+
+        _, quiet_history, _ = relax_and_split(pm_opt, max_iter=4, min_fb=0., epsilon=0., verbose=False)
+        quiet_moments = pm_opt.m.copy()
+        _, loud_history, _ = relax_and_split(pm_opt, max_iter=4, min_fb=0., epsilon=0., verbose=True)
+        np.testing.assert_allclose(loud_history, quiet_history)
+        np.testing.assert_allclose(pm_opt.m, quiet_moments)
+        np.testing.assert_allclose(loud_history[:, :, 3].ravel(), pm_opt.m)
+
+        # This loss threshold stops after one step, well before the epsilon check can stop.
+        _, one_step, _ = relax_and_split(pm_opt, max_iter=1, epsilon=0.)
+        for verbose in (False, True):
+            with self.subTest(verbose=verbose):
+                _, history, _ = relax_and_split(pm_opt, max_iter=4, min_fb=10., epsilon=0., verbose=verbose)
+                np.testing.assert_allclose(history, one_step)
+                np.testing.assert_allclose(pm_opt.m, one_step[:, :, 0].ravel())
+
+        native_args = dict(A_obj=A, b_obj=b, ATb=pm_opt.ATb.reshape(1, 3),
+                           m_proxy=np.zeros((1, 3)), m0=np.ones((1, 3)),
+                           m_maxima=pm_opt.m_maxima, alpha=2./9.)
+        with self.assertRaisesRegex(ValueError, 'max_iter'):
+            sopp.MwPGP_algorithm(**native_args, max_iter=-1)
+        objective, field_loss, moments, dipoles = sopp.MwPGP_algorithm(**native_args, max_iter=0)
+        for history in (objective, field_loss, moments):
+            np.testing.assert_array_equal(history, np.zeros_like(history))
+        np.testing.assert_array_equal(dipoles, native_args['m0'])
+
+        pm_opt.b_obj = pm_opt.ATb = np.zeros(3)
+        errors, _, _ = relax_and_split(pm_opt, max_iter=1, reg_l1=0.1, nu=1.)
+        np.testing.assert_array_equal(errors, [0.])
+
+    def test_gpmo_history_boundaries(self):
+        # Each +x dipole independently cancels the normal field at one point.
+        ndipoles = 24
+        A = np.zeros((ndipoles, 3 * ndipoles))
+        A[:, ::3] = np.eye(ndipoles)
+        b = np.ones(ndipoles)
+        axis = np.tile([1., 0., 0.], (ndipoles, 1))
+        grid = np.arange(ndipoles)[:, None] * axis
+        pm_opt = SimpleNamespace(
+            A_obj=A, b_obj=b, ndipoles=ndipoles, m_maxima=np.ones(ndipoles),
+            pol_vectors=np.tile(np.eye(3), (ndipoles, 1, 1)), coordinate_flag='cartesian',
+            plasma_boundary=SimpleNamespace(normal=lambda: axis[None, :, :]),
+        )
+        for algorithm in ('baseline', 'multi', 'ArbVec', 'backtracking', 'ArbVec_backtracking'):
+            kwargs = {'verbose': True, 'nhistory': 10}
+            if algorithm in ('multi', 'backtracking', 'ArbVec_backtracking'):
+                kwargs.update(dipole_grid_xyz=grid, Nadjacent=1)
+            if algorithm.endswith('backtracking'):
+                kwargs.update(backtracking=20, max_nMagnets=ndipoles)
+
+            native_kwargs = dict(A_obj=np.ascontiguousarray(A.T), b_obj=b,
+                                 mmax=np.zeros(3 * ndipoles), normal_norms=b, **kwargs)
+            if algorithm.startswith('ArbVec'):
+                native_kwargs['pol_vectors'] = pm_opt.pol_vectors
+            if algorithm == 'ArbVec_backtracking':
+                native_kwargs['x_init'] = np.zeros((ndipoles, 3))
+            native = getattr(sopp, f'GPMO_{algorithm}')
+
+            for K, placement_steps in ((0, []), (4, range(1, 5)), (19, range(1, 20)),
+                                       (22, [*range(1, 22, 2), 22])):
+                with self.subTest(algorithm=algorithm, K=K):
+                    errors, Bn, moments = GPMO(pm_opt, algorithm=algorithm, K=K, **kwargs)
+                    initial = int(algorithm == 'ArbVec_backtracking')
+                    expected_counts = np.array([*([0] if initial else []), *placement_steps])
+                    records = expected_counts.size
+                    np.testing.assert_allclose(errors, 0.5 * (ndipoles - expected_counts))
+                    np.testing.assert_allclose(Bn, (ndipoles - expected_counts) / np.sqrt(ndipoles))
+                    self.assertEqual(moments.shape, (ndipoles, 3, max(records, 11 + initial)))
+                    self.assertTrue(np.all(np.isfinite(moments)))
+                    self.assertEqual(np.count_nonzero(pm_opt.m), K)
+                    if K:
+                        np.testing.assert_array_equal(moments[:, :, records - 1].ravel(), pm_opt.m)
+
+            bad_options = [('K', -1), ('nhistory', 0)]
+            if algorithm.endswith('backtracking'):
+                bad_options.append(('backtracking', 0))
+            for option, invalid in bad_options:
+                with self.subTest(algorithm=algorithm, invalid=option):
+                    with self.assertRaisesRegex(ValueError, option):
+                        GPMO(pm_opt, algorithm=algorithm, **(kwargs | {'K': 19, option: invalid}))
+                    with self.assertRaisesRegex(ValueError, option):
+                        native(**(native_kwargs | {'K': 19, option: invalid}))
+
+            if algorithm.endswith('backtracking'):
+                with self.subTest(algorithm=algorithm, stop='magnet limit'):
+                    _, _, moments = GPMO(pm_opt, algorithm=algorithm, K=19, **(kwargs | {'max_nMagnets': 12}))
+                    self.assertEqual(np.count_nonzero(pm_opt.m), 12)
+                    self.assertEqual(moments.shape[-1], 13 + int(algorithm == 'ArbVec_backtracking'))
+                    self.assertEqual(pm_opt.num_nonzeros[-1], 12)
+                    np.testing.assert_array_equal(moments[:, :, -1].ravel(), pm_opt.m)
 
     def test_algorithms(self):
         """ 
@@ -126,25 +244,9 @@ class Testing(unittest.TestCase):
             kwargs['reg_l0'] = 0.0
             kwargs['epsilon_RS'] = 1e5
             relax_and_split(pm_opt, **kwargs)
-            # verbose MwPGP with max_iter < 5 must not divide by zero
-            for small_max_iter in (1, 4):
-                errors_small, m_hist_small, _ = relax_and_split(
-                    pm_opt, **{**kwargs, 'verbose': True, 'max_iter': small_max_iter}
-                )
-                self.assertEqual(len(errors_small), 1)
-                self.assertTrue(np.isfinite(errors_small[0]))
-                self.assertTrue(np.all(np.isfinite(m_hist_small[0])))
-            convex_kwargs = {**kwargs, 'reg_l0': 0.0, 'reg_l1': 0.0, 'max_iter': 4}
-            relax_and_split(pm_opt, **{**convex_kwargs, 'verbose': False})
-            m_quiet = pm_opt.m.copy()
-            relax_and_split(pm_opt, **{**convex_kwargs, 'verbose': True})
-            np.testing.assert_allclose(pm_opt.m, m_quiet)
-
             # Test that all the GPMO variants return the same solutions
             # in various limits.
             kwargs = initialize_default_kwargs('GPMO')
-            with self.assertRaises(ValueError):
-                GPMO(pm_opt, algorithm='baseline', **kwargs)
             kwargs['nhistory'] = 10
             kwargs['K'] = 10
             errors1, Bn_errors1, m_history1 = GPMO(pm_opt, algorithm='baseline', **kwargs)

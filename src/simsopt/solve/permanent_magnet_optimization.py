@@ -157,8 +157,8 @@ def relax_and_split(pm_opt, m0=None, **kwargs):
                 Regularization value for any convex regularizers in the
                 optimization problem, such as the often-used L2 norm.
             max_iter:
-                Maximum iterations to perform during a run of the convex
-                part of the relax-and-split algorithm (MwPGP).
+                Positive maximum number of iterations for each convex step
+                (MwPGP). Defaults to 500.
             max_iter_RS:
                 Maximum iterations to perform of the overall relax-and-split
                 algorithm. Therefore, also the number of times that MwPGP is
@@ -181,6 +181,9 @@ def relax_and_split(pm_opt, m0=None, **kwargs):
             sub-problem is solved.
 
     """
+    if 'max_iter' in kwargs and kwargs['max_iter'] <= 0:
+        raise ValueError('max_iter must be positive')
+
     # change to row-major order for the C++ code
     # A_obj = np.ascontiguousarray(pm_opt.A_obj)
     ATb = np.ascontiguousarray(np.reshape(pm_opt.ATb, (pm_opt.ndipoles, 3)))
@@ -245,7 +248,7 @@ def relax_and_split(pm_opt, m0=None, **kwargs):
             m_history.append(m)
             m = np.ravel(m)
             algorithm_history = algorithm_history[algorithm_history != 0]
-            errors.append(algorithm_history[-1])
+            errors.append(algorithm_history[-1] if algorithm_history.size else 0.0)
 
             # Solve the nonconvex optimization -- i.e. take a prox
             m_proxy = prox(m, mmax, reg_rs, nu)
@@ -311,9 +314,10 @@ def GPMO(pm_opt, algorithm='baseline', **kwargs):
             The following variables can be passed:
 
             K: integer
-                Maximum number of GPMO iterations to run.
+                Non-negative maximum number of GPMO iterations to run.
             nhistory: integer
-                Every 'nhistory' iterations, the loss terms are recorded.
+                Target number of history samples, at least one. The sampling
+                interval is max(1, K // nhistory) iterations.
             Nadjacent: integer
                 Number of neighbor cells to consider 'adjacent' to one
                 another, for the purposes of placing multiple magnets or
@@ -327,8 +331,8 @@ def GPMO(pm_opt, algorithm='baseline', **kwargs):
                 a keyword argument for 'backtracking' and 'ArbVec_backtracking'
                 since without any backtracking, this is the same parameter as 'K'.
             backtracking: integer.
-                Every 'backtracking' iterations, a backtracking is performed to
-                remove suboptimal magnets. Only a keyword argument for
+                Positive interval in iterations between attempts to remove
+                suboptimal magnets. Only a keyword argument for
                 'backtracking' and 'ArbVec_backtracking' algorithms.
             thresh_angle: float.
                 If the angle between adjacent dipole moments > thresh_angle,
@@ -346,25 +350,29 @@ def GPMO(pm_opt, algorithm='baseline', **kwargs):
                 L2 regularization value, applied through the mmax argument in
                 the GPMO algorithm. See the paper for how this works.
             verbose: bool.
-                If True, print out the algorithm progress every 'nhistory'
-                iterations. Also needed to record the algorithm history.
+                If True, record and print progress at the sampling interval.
 
     Returns:
         Tuple of (errors, Bn_errors, m_history)
 
         errors:
-            Total optimization loss values, recorded every 'nhistory'
-            iterations.
+            Total optimization loss values at the history sampling interval.
         Bn_errors:
-            :math:`|Bn|` errors, recorded every 'nhistory' iterations.
+            :math:`|Bn|` errors at the history sampling interval.
         m_history:
-            Solution for the permanent magnets, recorded after 'nhistory'
-            iterations.
+            Dipole moments at the history sampling interval.
 
     """
     if not hasattr(pm_opt, "A_obj"):
         raise ValueError("The PermanentMagnetClass needs to use geo_setup() or "
                          "geo_setup_from_famus() before calling optimization routines.")
+    if 'K' in kwargs and kwargs['K'] < 0:
+        raise ValueError('K must be non-negative')
+    if 'nhistory' in kwargs and kwargs['nhistory'] < 1:
+        raise ValueError('nhistory must be at least 1')
+    uses_backtracking = algorithm in ('backtracking', 'ArbVec_backtracking')
+    if uses_backtracking and 'backtracking' in kwargs and kwargs['backtracking'] < 1:
+        raise ValueError('backtracking must be at least 1')
 
     # Begin the various algorithms
     errors = []
@@ -385,16 +393,12 @@ def GPMO(pm_opt, algorithm='baseline', **kwargs):
 
     # check that algorithm can generate K binary dipoles if no backtracking done
     if "K" in kwargs:
-        if (algorithm not in ['backtracking', 'ArbVec_backtracking']) and kwargs["K"] > pm_opt.ndipoles:
+        if not uses_backtracking and kwargs["K"] > pm_opt.ndipoles:
             warnings.warn(
                 'Parameter K to GPMO algorithm is greater than the total number of dipole locations '
                 ' so the algorithm will set K = the total number and proceed.')
             kwargs["K"] = pm_opt.ndipoles
         print('Number of binary dipoles to use in GPMO algorithm = ', kwargs["K"])
-
-    if "nhistory" in kwargs and "K" in kwargs:
-        if kwargs['nhistory'] > kwargs['K']:
-            raise ValueError('nhistory must be less than K for the GPMO algorithm.')
 
     Nnorms = contig(np.ravel(np.sqrt(np.sum(pm_opt.plasma_boundary.normal() ** 2, axis=-1))))
 
