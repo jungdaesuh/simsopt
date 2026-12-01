@@ -109,7 +109,9 @@ class GSONable:
     GSONable objects need to have a `name` attribute that is unique.
     Classes can be redirected to moved implementations by putting in the old
     fully qualified path and new fully qualified path into .simsopt.yaml in the
-    home folder
+    home folder. Decoding applies one redirect per stored class. If a target
+    also appears as a source, the decoder uses the immediate target and stops,
+    so cyclic mappings cannot loop.
     Example:
     old_module.old_class: new_module.new_class
     """
@@ -448,7 +450,8 @@ class GSONDecoder(json.JSONDecoder):
     def process_decoded(self, d, serial_objs_dict=None, recon_objs=None):
         """
         Recursive method to support decoding dicts and lists containing
-        GSONable objects.
+        GSONable objects. Each class lookup applies at most one entry from
+        ``GSONable.REDIRECT``.
         """
         if isinstance(d, dict):
             if "$type" in d.keys():
@@ -463,10 +466,9 @@ class GSONDecoder(json.JSONDecoder):
                 modname = d["@module"]
                 classname = d["@class"]
                 if classname in GSONable.REDIRECT.get(modname, {}):
-                    modname = GSONable.REDIRECT[modname][classname][
-                        "@module"]
-                    classname = GSONable.REDIRECT[modname][classname][
-                        "@class"]
+                    redirect = GSONable.REDIRECT[modname][classname]
+                    modname = redirect["@module"]
+                    classname = redirect["@class"]
             elif "@module" in d and "@callable" in d:
                 modname = d["@module"]
                 objname = d["@callable"]
