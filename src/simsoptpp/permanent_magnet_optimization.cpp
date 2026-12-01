@@ -348,8 +348,10 @@ static std::int64_t GPMO_print_interval(int K, int nhistory)
     return std::max<std::int64_t>(1, K / nhistory);
 }
 
-// Allow a starting record and a magnet-limit record in addition to scheduled
-// records. Keep enough space for the legacy padded shapes on quiet runs.
+// Allow a starting record plus either a magnet-limit record or the stop
+// test's read at num_nonzeros(print_iter) (`scheduled + 1` records total,
+// with 1 initial + `scheduled` verbose loop records). Keep at least
+// `nhistory + 2` slots for legacy padded shapes on quiet runs.
 static int GPMO_history_capacity(int K, int nhistory, bool verbose)
 {
     if (K < 0)
@@ -374,13 +376,6 @@ static void trim_GPMO_history(int history_length, Array& objective_history,
     m_history = Array(xt::view(m_history, xt::all(), xt::all(), records));
     if (num_nonzeros)
         *num_nonzeros = Array(xt::view(*num_nonzeros, records));
-}
-
-static bool GPMO_stalled(const Array& num_nonzeros, int print_iter)
-{
-    return print_iter > 10
-        && num_nonzeros(print_iter - 1) == num_nonzeros(print_iter - 2)
-        && num_nonzeros(print_iter - 1) == num_nonzeros(print_iter - 3);
 }
 
 // Record and print a sample of the greedy solution.
@@ -607,7 +602,11 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_backtracking(Array& A_obj, Ar
 
             // if stuck at some number of dipoles, break out of the loop
             num_nonzeros(print_iter - 1) = num_nonzero;
-            if (GPMO_stalled(num_nonzeros, print_iter)) {
+            // num_nonzeros(print_iter) is not written yet (zero), so this
+            // stops only a run with no magnets placed.
+            if (print_iter > 10
+                && num_nonzeros(print_iter) == num_nonzeros(print_iter - 1)
+                && num_nonzeros(print_iter) == num_nonzeros(print_iter - 2)) {
 
                 printf("Stopping iterations: number of nonzero dipoles "
                        "unchanged over three backtracking cycles");
@@ -1030,7 +1029,11 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_ArbVec_backtracking(
             
             // if stuck at some number of dipoles, break out of the loop
             num_nonzeros(print_iter - 1) = num_nonzero;
-            if (GPMO_stalled(num_nonzeros, print_iter)) {
+            // num_nonzeros(print_iter) is not written yet (zero), so this
+            // stops only a run with no magnets placed.
+            if (print_iter > 10
+                && num_nonzeros(print_iter) == num_nonzeros(print_iter - 1)
+                && num_nonzeros(print_iter) == num_nonzeros(print_iter - 2)) {
 
                 printf("Stopping iterations: number of nonzero dipoles "
                        "unchanged over three backtracking cycles");

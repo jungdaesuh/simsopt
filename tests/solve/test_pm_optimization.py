@@ -169,6 +169,36 @@ class Testing(unittest.TestCase):
                     self.assertEqual(pm_opt.num_nonzeros[-1], 12)
                     np.testing.assert_array_equal(moments[:, :, -1].ravel(), pm_opt.m)
 
+    def test_gpmo_backtracking_verbose_matches_quiet(self):
+        # Dipole 2 locks +y permanently; dipoles 0 (+x) and 1 (-x) alternate and cancel every 2 steps.
+        ndipoles = 3
+        A = np.zeros((3, 3 * ndipoles))
+        A[0, 0] = 1.0
+        A[1, 3] = -0.2
+        A[2, 7] = 10.0
+        b = np.array([1.0, 0.2, 10.0])
+        grid = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [10.0, 0.0, 0.0]])
+        pm_opt = SimpleNamespace(
+            A_obj=A, b_obj=b, ndipoles=ndipoles, m_maxima=np.ones(ndipoles),
+            pol_vectors=np.tile(np.eye(3), (ndipoles, 1, 1)), coordinate_flag='cartesian',
+            plasma_boundary=SimpleNamespace(normal=lambda: np.ones((1, 3, 3))),
+        )
+        for algorithm in ('backtracking', 'ArbVec_backtracking'):
+            with self.subTest(algorithm=algorithm):
+                base_kwargs = dict(
+                    K=26, nhistory=13, backtracking=2, Nadjacent=2,
+                    dipole_grid_xyz=grid, max_nMagnets=ndipoles,
+                )
+                _, _, loud_moments = GPMO(pm_opt, algorithm=algorithm, verbose=True, **base_kwargs)
+                loud_m = pm_opt.m.copy()
+                GPMO(pm_opt, algorithm=algorithm, verbose=False, **base_kwargs)
+                quiet_m = pm_opt.m.copy()
+                np.testing.assert_array_equal(loud_m, quiet_m)
+                self.assertEqual(np.count_nonzero(quiet_m), 2)
+
+                sample_counts = np.count_nonzero(np.sum(np.abs(loud_moments), axis=1), axis=0)
+                np.testing.assert_array_equal(sample_counts[8:11], [1, 1, 1])
+
     def test_algorithms(self):
         """ 
             Test the relax and split algorithm for solving
