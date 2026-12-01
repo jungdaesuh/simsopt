@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 from scipy.optimize import OptimizeResult
-from simsopt.field.coil import coils_via_symmetries
+from simsopt.field.coil import Coil, Current, coils_via_symmetries
 from simsopt.geo.boozersurface import BoozerSurface, boozer_surface_residual
 from simsopt.field.biotsavart import BiotSavart
 from simsopt.geo import SurfaceXYZTensorFourier, SurfaceRZFourier
@@ -637,6 +637,32 @@ class BoozerSurfaceTests(unittest.TestCase):
             np.testing.assert_array_equal(boozer_surface.biotsavart.get_points_cart(),
                                           boozer_surface.surface.gamma().reshape((-1, 3)))
 
+    def test_scaled_volume_label_in_newton_solvers(self):
+        """Both Hessian-based solvers accept a scaled volume and use all surface coefficients."""
+        bs, base = get_boozer_surface(boozer_type='ls')
+        s = base.surface
+        s.fix(0)
+        boozer = BoozerSurface(bs, s, 2 * base.label, 2 * base.targetlabel, constraint_weight=25.)
+        coeffs = s.get_dofs()
+        direction = np.random.default_rng(3).normal(size=coeffs.shape)
+        hessian = boozer.d2label_dsurface()
+        gradient = boozer.dlabel_dsurface()
+        errors = []
+        for step in (1e-3, 5e-4):
+            s.set_dofs(coeffs + step * direction)
+            errors.append(np.linalg.norm((boozer.dlabel_dsurface() - gradient) / step - hessian @ direction))
+        self.assertLess(errors[1], 0.51 * errors[0])
+
+        res = boozer.minimize_boozer_penalty_constraints_newton(
+            iota=base.res['iota'], G=base.res['G'], constraint_weight=25., weight_inv_modB=False)
+        self.assertTrue(res['success'])
+        self.assertGreater(res['iter'], 0)
+        boozer.recompute_bell()
+        res = boozer.minimize_boozer_exact_constraints_newton(iota=res['iota'], G=res['G'], tol=1e-10)
+        self.assertTrue(res['success'])
+        self.assertGreater(res['iter'], 0)
+        self.assertAlmostEqual(boozer.label.J(), boozer.targetlabel, places=10)
+
     def test_zero_step_exact_residual_newton_checks_starting_point(self):
         """With zero steps, success depends on the residual at the supplied starting point."""
         _, boozer = get_boozer_surface(boozer_type='exact')
@@ -742,6 +768,82 @@ class BoozerSurfaceTests(unittest.TestCase):
                 res = boozer_surface.solve_residual_equation_exactly_newton(tol=1e-10, maxiter=iterations, iota=-0.406)
                 self.assertTrue(res['success'])
                 np.testing.assert_array_equal(s.get_dofs(), x)
+
+    def test_dlabel_dsurface_taylor(self):
+        """dlabel_dsurface agrees with central differences in all surface dofs, fixed or free."""
+        rng = np.random.default_rng(3)
+        # n=51 puts the label on its own surface, which shares the dofs of the Boozer surface.
+        for n in [None, 51]:
+            with self.subTest(label_grid=n):
+                _, boozer_surface = get_boozer_surface(nphi=n, ntheta=n, boozer_type="ls", converge=False)
+                s = boozer_surface.surface
+                for i in [0, 3, 5]:
+                    s.fix(i)
+                x0 = np.array(s.local_full_x)
+                direction = rng.uniform(-1, 1, x0.shape)
+                derivative = boozer_surface.dlabel_dsurface() @ direction
+                err_old = np.inf
+                for eps in 1e-3 * 0.5**np.arange(7):
+                    s.local_full_x = x0 + eps * direction
+                    plus = boozer_surface.label.J()
+                    s.local_full_x = x0 - eps * direction
+                    minus = boozer_surface.label.J()
+                    err = abs((plus - minus) / (2 * eps) - derivative)
+                    self.assertLess(err, 0.3 * err_old)
+                    err_old = err
+
+    def test_fixed_surface_dofs_do_not_change_the_solve(self):
+        """Fixing all surface dofs gives the same exact Boozer solve as leaving them free."""
+        _, boozer_surface = get_boozer_surface(boozer_type="exact", converge=False)
+        s = boozer_surface.surface
+        x0 = s.get_dofs()
+        solutions = []
+        for fixed in [False, True]:
+            if fixed:
+                s.fix_all()
+            s.set_dofs(x0)
+            boozer_surface.need_to_run_code = True
+            res = boozer_surface.solve_residual_equation_exactly_newton(tol=1e-10, maxiter=20, iota=-0.406)
+            self.assertTrue(res['success'])
+            solutions.append(s.get_dofs())
+        np.testing.assert_array_equal(*solutions)
+
+    def test_shared_biotsavart_toroidal_flux_syncs_full_grid(self):
+        """Successful solves restore BiotSavart evaluation points from a shared ToroidalFlux slice."""
+        ls_cases = [
+            ('minimize_boozer_penalty_constraints_newton', {'constraint_weight': 100., 'weight_inv_modB': False, 'maxiter': 20}),
+            ('minimize_boozer_exact_constraints_newton', {'lm': [0., 0.], 'maxiter': 20}),
+            ('minimize_boozer_penalty_constraints_ls', {'constraint_weight': 100., 'weight_inv_modB': False, 'method': 'manual', 'maxiter': 20}),
+        ]
+        for method, kwargs in ls_cases:
+            with self.subTest(method=method):
+                bs, base = get_boozer_surface(label='ToroidalFlux', boozer_type='ls', converge=True)
+                s = base.surface
+                flux = ToroidalFlux(s, bs)
+                boozer = BoozerSurface(bs, s, flux, base.targetlabel, constraint_weight=100.,
+                                       options={'weight_inv_modB': False})
+                # Force a genuine solve step so ToroidalFlux moves bs onto the 1D slice mid-solve.
+                res = getattr(boozer, method)(iota=base.res['iota'] + 1e-4, G=base.res['G'], tol=1e-10, **kwargs)
+                self.assertTrue(res['success'])
+                np.testing.assert_array_equal(bs.get_points_cart(), s.gamma().reshape((-1, 3)))
+
+        with self.subTest(method='solve_residual_equation_exactly_newton'):
+            bs, base = get_boozer_surface(label='ToroidalFlux', boozer_type='exact', converge=True)
+            s = base.surface
+            flux = ToroidalFlux(s, bs)
+            boozer = BoozerSurface(bs, s, flux, base.targetlabel)
+            res = boozer.solve_residual_equation_exactly_newton(
+                tol=1e-10, maxiter=20, iota=base.res['iota'] + 1e-4, G=base.res['G'])
+            self.assertTrue(res['success'])
+            np.testing.assert_array_equal(bs.get_points_cart(), s.gamma().reshape((-1, 3)))
+
+    def test_run_code_requires_fixed_composite_coil_currents_when_g_is_none(self):
+        """run_code(..., G=None) checks the full current lineage, not only top-level fixed flags."""
+        bs, base = get_boozer_surface(label='Volume', boozer_type='exact', optimize_G=False, converge=False)
+        coils = [Coil(bs.coils[0].curve, 1.0 * Current(bs.coils[0].current.get_value())), *bs.coils[1:]]
+        boozer = BoozerSurface(BiotSavart(coils), base.surface, base.label, base.targetlabel)
+        with self.assertRaises(AssertionError):
+            boozer.run_code(-0.406, G=None)
 
     def test_boozer_surface_quadpoints(self):
         """ 

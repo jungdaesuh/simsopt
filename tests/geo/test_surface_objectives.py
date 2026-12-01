@@ -1,8 +1,10 @@
 import unittest
 import numpy as np
 from simsopt.field.biotsavart import BiotSavart
+from simsopt.field.coil import Coil, Current
 from simsopt.geo.surfaceobjectives import ToroidalFlux, QfmResidual, parameter_derivatives, Volume, PrincipalCurvature, MajorRadius, Iotas, NonQuasiSymmetricRatio, BoozerResidual
 from simsopt.configs.zoo import get_data
+from simsopt.geo.boozersurface import BoozerSurface
 from .surface_test_helpers import get_surface, get_exact_surface, get_boozer_surface
 
 
@@ -360,6 +362,84 @@ class NonQSRatioTests(unittest.TestCase):
 
 
 class BoozerResidualTests(unittest.TestCase):
+    def test_distinct_evaluation_current(self):
+        """A current unique to the evaluation field invalidates both cached objective and gradient."""
+        bs, boozer = get_boozer_surface(boozer_type='ls')
+        coil = bs.coils[0]
+        current = Current(coil.current.get_value() / 1e6)
+        eval_bs = BiotSavart([Coil(coil.curve, 1e6 * current), *bs.coils[1:]])
+        residual = BoozerResidual(boozer, eval_bs)
+        value, gradient = residual.J(), residual.dJ().copy()
+        x0 = current.x
+        current.x = x0 + 0.01
+        self.assertFalse(boozer.need_to_run_code)
+        self.assertNotEqual(residual.J(), value)
+        self.assertFalse(np.array_equal(residual.dJ(), gradient))
+        self.assertEqual(residual.dJ().size, bs.x.size + 1)
+
+        def f(dofs):
+            current.x = dofs
+            return residual.J()
+
+        def df(dofs):
+            current.x = dofs
+            return residual.dJ(partials=True)(current)
+
+        self.assertGreater(abs(df(x0)[0]), 1e-8)
+        taylor_test1(f, df, x0, direction=np.ones_like(x0))
+
+    def test_toroidal_flux_penalty_coil_derivatives(self):
+        """A nonzero flux mismatch contributes directly and through the BoozerLS adjoint."""
+        for composed in (False, True):
+            with self.subTest(composed=composed):
+                bs, base = get_boozer_surface(label='ToroidalFlux', boozer_type='ls', converge=False)
+                s = base.surface
+                if composed:
+                    # This current drives the label alone, so its effect on iota is entirely implicit.
+                    coil = bs.coils[0]
+                    current = Current(coil.current.get_value() / 1e6)
+                    flux_field = BiotSavart([Coil(coil.curve, 1e6 * current), *bs.coils[1:]])
+                    flux = ToroidalFlux(s, flux_field)
+                    label = 0.7 * flux + 0.3 * base.label
+                else:
+                    # Share the same field object on the full Boozer grid and the flux slice.
+                    label = ToroidalFlux(s, bs)
+                boozer = BoozerSurface(bs, s, label, label.J(), constraint_weight=100.)
+                weight = 1.
+                G = 4 * np.pi * 1e-7 * sum(abs(c.current.get_value()) for c in bs.coils)
+                boozer.minimize_boozer_penalty_constraints_LBFGS(
+                    iota=-0.406, G=G, constraint_weight=weight, weight_inv_modB=False, limited_memory=False, tol=1e-10)
+                boozer.recompute_bell()
+
+                def solve():
+                    guess = boozer.res
+                    res = boozer.minimize_boozer_penalty_constraints_newton(
+                        iota=guess['iota'], G=guess['G'], constraint_weight=weight, weight_inv_modB=False)
+                    self.assertTrue(res['success'])
+
+                solve()
+                self.assertGreater(abs(label.J() - boozer.targetlabel), 1e-6)
+                epsilons = np.power(2., -(np.arange(4, 10) if composed else np.arange(12, 18)))
+                varied = current if composed else bs
+                x0 = varied.x
+                direction = np.ones_like(x0) if composed else np.random.default_rng(1).uniform(-0.5, 0.5, x0.shape)
+
+                for objective in (BoozerResidual(boozer, bs), Iotas(boozer)):
+                    def f(dofs):
+                        varied.x = dofs
+                        solve()
+                        return objective.J()
+
+                    def df(dofs):
+                        varied.x = dofs
+                        solve()
+                        return objective.dJ(partials=True)(varied)
+
+                    self.assertGreater(abs(df(x0) @ direction), 1e-8)
+                    taylor_test1(f, df, x0, epsilons=epsilons, direction=direction, atol=2e-9)
+                varied.x = x0
+                solve()
+
     def test_boozerresidual_derivative(self):
         """
         Taylor test for derivative of surface non QS ratio wrt coil parameters
@@ -385,6 +465,65 @@ class BoozerResidualTests(unittest.TestCase):
 
         taylor_test1(f, df, coeffs,
                      epsilons=np.power(2., -np.asarray(range(13, 19))))
+
+    def test_boozerresidual_exact_surface(self):
+        """Taylor test of BoozerResidual on BoozerExact surfaces, also with a composed label."""
+        for stellsym, composed in [(True, False), (False, False), (True, True)]:
+            with self.subTest(stellsym=stellsym, composed_label=composed):
+                bs, boozer_surface = get_boozer_surface(boozer_type='exact', stellsym=stellsym, converge=False)
+                if composed:
+                    boozer_surface = BoozerSurface(bs, boozer_surface.surface, 2 * boozer_surface.label,
+                                                   2 * boozer_surface.targetlabel)
+                if not stellsym:
+                    # Without stellarator symmetry the residual of this surface stalls near 1e-12.
+                    boozer_surface.options['newton_tol'] = 1e-10
+                res = boozer_surface.solve_residual_equation_exactly_newton(
+                    tol=boozer_surface.options['newton_tol'], maxiter=40, iota=-0.406)
+                self.assertTrue(res['success'])
+                # On the field the surface was solved for, the residual stays near zero along the
+                # whole Taylor test, so evaluate it on the same coils with scaled currents.
+                br = BoozerResidual(boozer_surface, BiotSavart([Coil(c.curve, 1.1 * c.current) for c in bs.coils]))
+
+                def f(dofs, bs=bs, br=br):
+                    bs.x = dofs
+                    return br.J()
+
+                def df(dofs, bs=bs, br=br):
+                    bs.x = dofs
+                    return br.dJ()
+
+                direction = np.random.default_rng(1).uniform(-0.5, 0.5, bs.x.shape)
+                self.assertGreater(abs(df(bs.x) @ direction), 1e-2)
+                taylor_test1(f, df, bs.x, epsilons=np.power(2., -np.asarray(range(13, 19))), direction=direction)
+
+    def test_boozerresidual_free_label_only_coil_currents_with_internal_g(self):
+        """Free label-only coil currents work with G=None and match BoozerResidual.dJ()."""
+        bs, base = get_boozer_surface(label='ToroidalFlux', boozer_type='ls', optimize_G=False, converge=False)
+        s = base.surface
+        coil = bs.coils[0]
+        bs.fix_all()
+        current = Current(coil.current.get_value() / 1e6)
+        flux_field = BiotSavart([Coil(coil.curve, 1e6 * current), *bs.coils[1:]])
+        label = ToroidalFlux(s, flux_field)
+        boozer = BoozerSurface(bs, s, label, label.J(), constraint_weight=100.,
+                               options={'weight_inv_modB': False, 'newton_tol': 1e-11, 'bfgs_tol': 1e-10})
+        res = boozer.run_code(-0.406, G=None)
+        self.assertTrue(res['success'])
+
+        br = BoozerResidual(boozer, bs)
+        x0 = br.x.copy()
+        self.assertEqual(x0.size, 1)
+
+        def f(dofs):
+            br.x = dofs
+            return br.J()
+
+        def df(dofs):
+            br.x = dofs
+            return br.dJ()
+
+        self.assertGreater(abs(df(x0)[0]), 1e-8)
+        taylor_test1(f, df, x0, epsilons=np.power(2., -np.arange(4, 10)), direction=np.ones_like(x0))
 
 
 class LabelTests(unittest.TestCase):

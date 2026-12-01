@@ -210,14 +210,21 @@ class ToroidalFlux(Optimizable):
         self.invalidate_cache()
 
     def invalidate_cache(self):
+        """Reset the magnetic field's evaluation points to the flux slice."""
+        self.biotsavart.set_points(self.surface.gamma()[self.idx])
+
+    def _ensure_flux_points(self):
         x = self.surface.gamma()[self.idx]
-        self.biotsavart.set_points(x)
+        # Another objective may have placed a shared field on a different grid.
+        if not np.array_equal(x, self.biotsavart.get_points_cart_ref()):
+            self.biotsavart.set_points(x)
 
     def J(self):
         r"""
         Compute the toroidal flux on the surface where
         :math:`\varphi = \texttt{quadpoints_varphi}[\texttt{idx}]`.
         """
+        self._ensure_flux_points()
         xtheta = self.surface.gammadash2()[self.idx]
         ntheta = self.surface.gamma().shape[1]
         A = self.biotsavart.A()
@@ -234,6 +241,7 @@ class ToroidalFlux(Optimizable):
         """
         Calculate the partial derivatives with respect to the surface coefficients.
         """
+        self._ensure_flux_points()
         ntheta = self.surface.gamma().shape[1]
         dA_by_dX = self.biotsavart.dA_by_dX()
         A = self.biotsavart.A()
@@ -252,6 +260,7 @@ class ToroidalFlux(Optimizable):
         """
         Calculate the second partial derivatives with respect to the surface coefficients.
         """
+        self._ensure_flux_points()
         ntheta = self.surface.gamma().shape[1]
         dx_dc = self.surface.dgamma_by_dcoeff()[self.idx]
         d2A_by_dXdX = self.biotsavart.d2A_by_dXdX().reshape((ntheta, 3, 3, 3))
@@ -273,11 +282,23 @@ class ToroidalFlux(Optimizable):
         """
         Calculate the partial derivatives with respect to the coil coefficients.
         """
+        self._ensure_flux_points()
         xtheta = self.surface.gammadash2()[self.idx]
         ntheta = self.surface.gamma().shape[1]
         dJ_by_dA = xtheta/ntheta
         dJ_by_dcoils = self.biotsavart.A_vjp(dJ_by_dA)
         return dJ_by_dcoils
+
+    def _dJ_by_dsurfacecoefficients_dcoils_vjp(self, v):
+        """Differentiate the flux's surface directional derivative with respect to the coils."""
+        self._ensure_flux_points()
+        xtheta = self.surface.gammadash2()[self.idx]
+        dx = self.surface.dgamma_by_dcoeff()[self.idx] @ v
+        dxtheta = self.surface.dgammadash2_by_dcoeff()[self.idx] @ v
+        # The surface variation of A · x_theta is (dx · ∇)A · x_theta + A · dx_theta.
+        ntheta = len(xtheta)
+        dA, dgradA = self.biotsavart.A_and_dA_vjp(dxtheta / ntheta, dx[:, :, None] * xtheta[:, None, :] / ntheta)
+        return dA + dgradA
 
 
 class PrincipalCurvature(Optimizable):
@@ -939,17 +960,23 @@ class BoozerResidual(Optimizable):
     This term returns the Boozer residual penalty term
 
     .. math::
-       J = \int_0^{1/n_{\text{fp}}} \int_0^1 \| \mathbf r \|^2 ~d\theta ~d\varphi + w (\text{label.J()-boozer_surface.constraint_weight})^2.
+       J = \frac{1}{2} \left( \frac{1}{3 n_\varphi n_\theta} \sum_{i=1}^{n_\varphi n_\theta} \| \mathbf r_i \|^2
+           + w (l - l_0)^2 \right),
 
-    where
+    where the sum runs over the quadrature points of the surface, :math:`l` is ``boozer_surface.label.J()``,
+    :math:`l_0` is ``boozer_surface.targetlabel``, :math:`w` is the weight used in the Boozer least-squares
+    solve (0 for a BoozerExact surface), and
 
     .. math::
-        \mathbf r = \frac{1}{\|\mathbf B\|}[G\mathbf B_\text{BS}(\mathbf x) - ||\mathbf B_\text{BS}(\mathbf x)||^2  (\mathbf x_\varphi + \iota  \mathbf x_\theta)]
+        \mathbf r_i = \frac{1}{\|\mathbf B\|}[G\mathbf B_\text{BS}(\mathbf x_i) - ||\mathbf B_\text{BS}(\mathbf x_i)||^2  (\mathbf x_\varphi + \iota  \mathbf x_\theta)],
+
+    where the factor :math:`1/\|\mathbf B\|` is applied only if the surface was solved with ``weight_inv_modB=True``.
 
     """
 
     def __init__(self, boozer_surface, bs):
-        Optimizable.__init__(self, depends_on=[boozer_surface])
+        """Use ``bs`` to evaluate the penalty on the solved Boozer surface."""
+        Optimizable.__init__(self, depends_on=[boozer_surface] if bs is boozer_surface.biotsavart else [boozer_surface, bs])
         in_surface = boozer_surface.surface
         self.boozer_surface = boozer_surface
 
@@ -960,7 +987,8 @@ class BoozerResidual(Optimizable):
         s = SurfaceXYZTensorFourier(mpol=in_surface.mpol, ntor=in_surface.ntor, stellsym=in_surface.stellsym, nfp=in_surface.nfp, quadpoints_phi=phis, quadpoints_theta=thetas)
         s.set_dofs(in_surface.get_dofs())
 
-        self.constraint_weight = boozer_surface.constraint_weight
+        # BoozerExact surfaces have no label penalty (constraint_weight is None)
+        self.constraint_weight = 0. if boozer_surface.constraint_weight is None else boozer_surface.constraint_weight
         self.in_surface = in_surface
         self.surface = s
         self.biotsavart = bs
@@ -990,12 +1018,13 @@ class BoozerResidual(Optimizable):
         self._dJ = None
 
     def compute(self):
-        if self.boozer_surface.need_to_run_code:
-            res = self.boozer_surface.res
-            res = self.boozer_surface.run_code(res['iota'], G=res['G'])
+        """Evaluate the residual penalty and its direct and implicit coil derivatives."""
+        booz_surf = self.boozer_surface
+        if booz_surf.need_to_run_code:
+            res = booz_surf.res
+            booz_surf.run_code(res['iota'], G=res['G'])
 
         self.surface.set_dofs(self.in_surface.get_dofs())
-        self.biotsavart.set_points(self.surface.gamma().reshape((-1, 3)))
 
         nphi = self.surface.quadpoints_phi.size
         ntheta = self.surface.quadpoints_theta.size
@@ -1003,30 +1032,28 @@ class BoozerResidual(Optimizable):
 
         # compute J
         surface = self.surface
-        iota = self.boozer_surface.res['iota']
-        G = self.boozer_surface.res['G']
-        r, J = boozer_surface_residual(surface, iota, G, self.biotsavart, derivatives=1, weight_inv_modB=self.boozer_surface.res['weight_inv_modB'])
-        rtil = np.concatenate((r/np.sqrt(num_points), [np.sqrt(self.constraint_weight)*(self.boozer_surface.label.J()-self.boozer_surface.targetlabel)]))
-        self._J = 0.5*np.sum(rtil**2)
-
-        booz_surf = self.boozer_surface
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = booz_surf.res['vjp']
+        res = booz_surf.res
+        iota, G = res['iota'], res['G']
+        r, J = boozer_surface_residual(surface, iota, G, self.biotsavart, derivatives=1, weight_inv_modB=res['weight_inv_modB'])
+        val = 0.5 * (r @ r) / num_points
+        dJ_ds = J.T @ r / num_points
 
         dJ_by_dB = self.dJ_by_dB()
         dJ_by_dcoils = self.biotsavart.B_vjp(dJ_by_dB)
 
-        # dJ_diota, dJ_dG  to the end of dJ_ds are on the end
-        dl = np.zeros((J.shape[1],))
-        dlabel_dsurface = self.boozer_surface.label.dJ_by_dsurfacecoefficients()
-        dl[:dlabel_dsurface.size] = dlabel_dsurface
-        Jtil = np.concatenate((J/np.sqrt(num_points), np.sqrt(self.constraint_weight) * dl[None, :]), axis=0)
-        dJ_ds = Jtil.T@rtil
+        constraint_weight = res.get('constraint_weight', self.constraint_weight)
+        if constraint_weight > 0:
+            label_error = booz_surf.label.J() - booz_surf.targetlabel
+            val += 0.5 * constraint_weight * label_error**2
+            dl_ds = booz_surf.dlabel_dsurface()
+            dJ_ds[:dl_ds.size] += constraint_weight * label_error * dl_ds
+            dJ_by_dcoils += constraint_weight * label_error * booz_surf.dlabel_dcoils()
 
+        P, L, U = res['PLU']
         adj = forward_backward(P, L, U, dJ_ds)
-
-        adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        adj_times_dg_dcoil = res['vjp'](adj, booz_surf, iota, G)
         self._dJ = dJ_by_dcoils - adj_times_dg_dcoil
+        self._J = val
 
     def dJ_by_dB(self):
         """
@@ -1074,19 +1101,22 @@ def boozer_surface_dexactresidual_dcoils_dcurrents_vjp(lm, booz_surf, iota, G):
     res, dres_dB = boozer_surface_residual_dB(surface, iota, G, biotsavart)
     dres_dB = dres_dB.reshape((-1, 3, 3))
 
-    lm_label = lm[-1]
+    # The last entries of lm are the multipliers of the label constraint and,
+    # without stellarator symmetry, of z(0, 0) = 0, which does not depend on the coils.
+    nconstraints = 1 if surface.stellsym else 2
+    lm_label = lm[-nconstraints]
     lmask = np.zeros(booz_surf.res["mask"].shape)
-    lmask[booz_surf.res["mask"]] = lm[:-1]
+    lmask[booz_surf.res["mask"]] = lm[:-nconstraints]
     lm_cons = lmask.reshape((-1, 3))
 
     lm_times_dres_dB = np.sum(lm_cons[:, :, None] * dres_dB, axis=1).reshape((-1, 3))
     lm_times_dres_dcoils = biotsavart.B_vjp(lm_times_dres_dB)
-    lm_times_dlabel_dcoils = lm_label*booz_surf.label.dJ(partials=True)(biotsavart, as_derivative=True)
+    lm_times_dlabel_dcoils = lm_label * booz_surf.dlabel_dcoils()
 
     return lm_times_dres_dcoils+lm_times_dlabel_dcoils
 
 
-def boozer_surface_dlsqgrad_dcoils_vjp(lm, booz_surf, iota, G, weight_inv_modB=True):
+def boozer_surface_dlsqgrad_dcoils_vjp(lm, booz_surf, iota, G, weight_inv_modB=True, constraint_weight=None):
     r"""
     For a given surface with points x on it, this function computes the
     vector-Jacobian product of \lm^T * dlsqgrad_dcoils, \lm^T * dlsqgrad_dcurrents:
@@ -1095,6 +1125,10 @@ def boozer_surface_dlsqgrad_dcoils_vjp(lm, booz_surf, iota, G, weight_inv_modB=T
 
     G is known for exact boozer surfaces, so if G=None is passed, then that
     value is used instead.
+
+    A positive ``constraint_weight`` adds the derivative of the label term
+    :math:`w(l-l_0)\nabla_s l` in the least-squares stationary equations.
+    It defaults to the Boozer surface's configured weight.
     """
 
     surface = booz_surf.surface
@@ -1113,8 +1147,19 @@ def boozer_surface_dlsqgrad_dcoils_vjp(lm, booz_surf, iota, G, weight_inv_modB=T
     v1 = np.sum(np.sum(lm[:, None]*dr_ds.T, axis=0).reshape((-1, 3, 1)) * dr_dB, axis=1)
     v2 = np.sum(r.reshape((-1, 3, 1))*np.sum(lm[None, None, :]*d2r_dsdB, axis=-1).reshape((-1, 3, 3)), axis=1)
     v3 = np.sum(r.reshape((-1, 3, 1, 1))*np.sum(lm[None, None, None, :]*d2r_dsdgradB, axis=-1).reshape((-1, 3, 3, 3)), axis=1)
-    dres_dcoils = biotsavart.B_and_dB_vjp(v1+v2, v3)
-    return dres_dcoils[0]+dres_dcoils[1]
+    dB, dgradB = biotsavart.B_and_dB_vjp(v1+v2, v3)
+    result = dB + dgradB
+    if constraint_weight is None:
+        constraint_weight = booz_surf.constraint_weight
+    if constraint_weight is not None and constraint_weight > 0:
+        dl_dcoils = booz_surf.dlabel_dcoils()
+        lm_s = lm[:surface.local_full_dof_size]
+        mixed = booz_surf._dlabel_dsurface_dcoils_vjp(lm_s)
+        if dl_dcoils.data or mixed.data:
+            dl_ds = booz_surf.dlabel_dsurface()
+            label_error = booz_surf.label.J() - booz_surf.targetlabel
+            result += constraint_weight * ((lm_s @ dl_ds) * dl_dcoils + label_error * mixed)
+    return result
 
 
 def boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=0, weight_inv_modB=False):
