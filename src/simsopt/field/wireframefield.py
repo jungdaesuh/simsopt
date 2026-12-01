@@ -16,19 +16,39 @@ class WireframeField(sopp.WireframeField, MagneticField):
 
     Parameters
     ----------
-        wframe: instance of a ToroidalWireframe class
+        wframe: ToroidalWireframe with nonempty Cartesian node arrays of shape
+            (n_nodes, 3) in meters and one sign per half-period. Segments must
+            be pairs of valid non-negative int32 node indices, with one
+            current in amperes per segment.
 
     """
 
     def __init__(self, wframe):
-
-        # The C++ field stores the node indices as int32, which would wrap silently.
+        """Validate the wireframe geometry and currents before native evaluation."""
         segments = np.asarray(wframe.segments)
-        if segments.dtype.kind not in 'iu' or (segments.size > 0 and (
-                segments.min() < 0 or segments.max() > np.iinfo(np.int32).max)):
+        if segments.ndim != 2 or segments.shape[1] != 2 or segments.shape[0] == 0:
+            raise ValueError('wframe.segments must have shape (n_segments, 2) with n_segments > 0')
+        # Check the original dtype and range before the native int32 conversion.
+        if segments.dtype.kind not in 'iu':
             raise ValueError('wframe.segments must hold non-negative int32 node indices')
-        sopp.WireframeField.__init__(self, wframe.nodes, wframe.segments,
-                                     wframe.seg_signs, wframe.currents)
+        max_index = int(segments.max())
+        if segments.min() < 0 or max_index > np.iinfo(np.int32).max:
+            raise ValueError('wframe.segments must hold non-negative int32 node indices')
+
+        nodes = [np.asarray(period_nodes) for period_nodes in wframe.nodes]
+        if not nodes or len(wframe.seg_signs) != len(nodes):
+            raise ValueError('wframe.nodes must be nonempty with one seg_signs entry per half-period')
+        for period_nodes in nodes:
+            if period_nodes.ndim != 2 or period_nodes.shape[1] != 3 or period_nodes.shape[0] == 0:
+                raise ValueError('each wframe.nodes array must have shape (n_nodes, 3) with n_nodes > 0')
+            if max_index >= period_nodes.shape[0]:
+                raise ValueError('wframe.segments node indices must be in bounds in every half-period')
+
+        currents = np.asarray(wframe.currents)
+        if currents.shape != (segments.shape[0],):
+            raise ValueError('wframe.currents must be one-dimensional with one current per segment')
+
+        sopp.WireframeField.__init__(self, nodes, segments, wframe.seg_signs, currents)
         MagneticField.__init__(self)
         self.wireframe = wframe
 

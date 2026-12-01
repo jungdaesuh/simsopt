@@ -27,6 +27,7 @@ class WireframeField : public MagneticField<T> {
 
     private:
         Cache<Array> field_cache;
+        void validate_inputs() const;
 
         #if defined(USE_XSIMD)
         // this vectors are aligned in memory for fast simd usage.
@@ -97,10 +98,9 @@ class WireframeField : public MagneticField<T> {
         using MagneticField<T>::data_ddA;
 
 
-        // Constructor
-        WireframeField(vector<Array> _nodes, IntArray _segments, vector<double> _seg_signs, Array _currents) : MagneticField<T>(), nodes(_nodes), segments(_segments), seg_signs(_seg_signs), currents(_currents) {
-
-        }
+        // Each segment must join two valid nodes in every half-period and carry one current.
+        WireframeField(const vector<Array>& _nodes, const IntArray& _segments,
+                       const vector<double>& _seg_signs, const Array& _currents);
 
         void compute(int derivatives);
 
