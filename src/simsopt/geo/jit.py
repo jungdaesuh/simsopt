@@ -7,7 +7,10 @@ from jax import jit as jaxjit
 from .config import parameters
 
 
-if not (jax.config.values.get("jax_platforms") or jax.config.read("jax_platform_name")):
+if not any(
+    jax.config.values.get(key)
+    for key in ("jax_platforms", "jax_platform_name", "jax_default_device")
+):
     jax.config.update("jax_platform_name", "cpu")
 
 

@@ -147,35 +147,52 @@ class JitPlatformSelectionTests(unittest.TestCase):
     """Exercise platform selection through the public geometry import."""
 
     def test_cpu_default_only_when_unconfigured(self):
-        """Use fresh CPU processes to distinguish an explicit choice from the CPU fallback."""
+        """A fresh import preserves explicit JAX choices and otherwise selects CPU."""
         script = """
 import sys
-from unittest.mock import call, patch
 import jax
 
-if len(sys.argv) > 1:
-    jax.config.update(sys.argv[1], "cpu")
-with patch.object(jax.config, "update", wraps=jax.config.update) as update:
-    import simsopt.geo.jit
-print(jax.default_backend(), call("jax_platform_name", "cpu") in update.call_args_list)
+option, platform = sys.argv[1:]
+if platform == "tpu":
+    # DESC initializes the backend at import. Check TPU configuration on CPU-only hosts.
+    sys.modules["desc"] = None
+if option:
+    value = jax.devices("cpu")[0] if option == "jax_default_device" else platform
+    jax.config.update(option, value)
+
+keys = ("jax_platforms", "jax_platform_name", "jax_default_device")
+expected = {key: jax.config.values.get(key) for key in keys}
+if not option and not platform:
+    expected["jax_platform_name"] = "cpu"
+
+from simsopt.geo.jit import jit
+after = {key: jax.config.values.get(key) for key in keys}
+if after != expected:
+    raise AssertionError((expected, after))
+if not platform:
+    if jax.default_backend() != "cpu" or jit(lambda x: x + 1)(1) != 2:
+        raise AssertionError("Expected the geometry JIT wrapper to run on CPU")
 """
         env = os.environ.copy()
-        env.pop("JAX_PLATFORMS", None)
-        env.pop("JAX_PLATFORM_NAME", None)
+        for key in ("JAX_PLATFORMS", "JAX_PLATFORM_NAME", "JAX_DEFAULT_DEVICE"):
+            env.pop(key, None)
         cases = [
-            ({}, [], True),
-            ({"JAX_PLATFORMS": "", "JAX_PLATFORM_NAME": ""}, [], True),
+            ({}, "", ""),
+            ({"JAX_PLATFORMS": ""}, "", ""),
+            ({"JAX_PLATFORM_NAME": ""}, "", ""),
+            ({"JAX_PLATFORMS": "", "JAX_PLATFORM_NAME": ""}, "", ""),
         ]
-        for option in ("jax_platform_name", "jax_platforms"):
+        for option in ("jax_platforms", "jax_platform_name", "jax_default_device"):
             if option in jax.config.values:
-                cases.append(({option.upper(): "cpu"}, [], False))
-                cases.append(({}, [option], False))
-        for settings, args, expect_default in cases:
-            with self.subTest(settings=settings, args=args):
-                result = subprocess.check_output(
-                    [sys.executable, "-c", script, *args], env={**env, **settings}, text=True,
-                )
-                self.assertEqual(result.splitlines()[-1], f"cpu {expect_default}")
+                cases.append(({}, option, "cpu"))
+                if option != "jax_default_device":
+                    cases.append(({option.upper(): "cpu"}, "", "cpu"))
+                    cases.append(({option.upper(): "tpu"}, "", "tpu"))
+                    cases.append(({}, option, "tpu"))
+        for settings, option, platform in cases:
+            with self.subTest(settings=settings, option=option, platform=platform):
+                subprocess.run([sys.executable, "-c", script, option, platform],
+                               env={**env, **settings}, check=True)
 
 
 if __name__ == "__main__":
