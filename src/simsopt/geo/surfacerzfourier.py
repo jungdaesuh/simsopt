@@ -669,7 +669,10 @@ class SurfaceRZFourier(sopp.SurfaceRZFourier, Surface):
         ``range="full torus"`` generate the same grid on ``[0, 1)``. The copy
         treats that grid as full torus and retains it. To select one period at
         the new ``nfp``, pass ``range="field period"``. Explicit destination
-        grids, ranges and grid sizes take precedence over inferred ranges.
+        grids, ranges and grid sizes take precedence over inferred ranges;
+        passing a different ``ntheta`` or ``nphi`` without ``quadpoints_phi``
+        or ``range`` rebuilds both grids with ``Surface.get_quadpoints``
+        defaults (full torus).
 
         Returns:
             surf: A new SurfaceRZFourier object, with properties specified by kwargs changed.
