@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
+from scipy.optimize import OptimizeResult
 from simsopt.field.coil import coils_via_symmetries
-from simsopt.geo.boozersurface import BoozerSurface
+from simsopt.geo.boozersurface import BoozerSurface, boozer_surface_residual
 from simsopt.field.biotsavart import BiotSavart
 from simsopt.geo import SurfaceXYZTensorFourier, SurfaceRZFourier
 from simsopt.geo.surfaceobjectives import ToroidalFlux, Area
@@ -559,6 +561,187 @@ class BoozerSurfaceTests(unittest.TestCase):
             err_msg=f"Residual norm {residual_norm:.2e} is not less than 1e-6. Residual: {res['residual']}")
         assert res['success'], f"Optimization did not succeed. Residual norm: {residual_norm:.2e}, Residual: {res['residual']}"
 
+
+    def test_failed_solves_that_end_worse_restore_the_starting_point(self):
+        """A failed solve that ends worse returns its starting surface, iota and G, with results evaluated there."""
+        _, ls = get_boozer_surface(boozer_type="ls", converge=False)
+        _, exact = get_boozer_surface(boozer_type="exact", converge=False)
+        # From this start with a wrong G, each solver ends worse after 2 to 5 iterations.
+        iota, G = 0., -10.
+        penalty = {'constraint_weight': 100., 'weight_inv_modB': False}
+        x = lambda b: np.concatenate((b.surface.get_dofs(), [iota, G]))
+        cases = {
+            'penalty newton': (
+                ls, lambda: ls.minimize_boozer_penalty_constraints_newton(maxiter=3, iota=iota, G=G, **penalty),
+                lambda res: zip((res['residual'], res['hessian']),
+                                ls.boozer_penalty_constraints_vectorized(x(ls), derivatives=2, optimize_G=True, **penalty)[1:])),
+            'penalty ls manual': (
+                ls, lambda: ls.minimize_boozer_penalty_constraints_ls(maxiter=3, iota=iota, G=G, method='manual', **penalty),
+                lambda res: [(res['gradient'],
+                              ls.boozer_penalty_constraints_vectorized(x(ls), derivatives=1, optimize_G=True, **penalty)[1]),
+                             (res['jacobian'], ls.minimize_boozer_penalty_constraints_ls(
+                                 maxiter=0, iota=iota, G=G, method='manual', **penalty)['jacobian'])]),
+            'exact constraints newton': (
+                exact, lambda: exact.minimize_boozer_exact_constraints_newton(maxiter=3, iota=iota, G=G),
+                lambda res: zip((res['residual'], res['jacobian']),
+                                exact.boozer_exact_constraints(np.concatenate((x(exact), [0., 0.])), derivatives=1))),
+            'residual equation newton': (
+                exact, lambda: exact.solve_residual_equation_exactly_newton(maxiter=2, iota=iota, G=G),
+                lambda res: [(res['residual'],
+                              boozer_surface_residual(exact.surface, iota, G, exact.biotsavart, derivatives=1)[0])]),
+        }
+        for name, (boozer_surface, solve, evaluate) in cases.items():
+            with self.subTest(solver=name):
+                dofs = boozer_surface.surface.get_dofs()
+                boozer_surface.need_to_run_code = True
+                res = solve()
+                self.assertFalse(res['success'])
+                np.testing.assert_array_equal(boozer_surface.surface.get_dofs(), dofs)
+                self.assertEqual((res['iota'], res['G']), (iota, G))
+                np.testing.assert_array_equal(boozer_surface.biotsavart.get_points_cart(),
+                                              boozer_surface.surface.gamma().reshape((-1, 3)))
+                for returned, expected in evaluate(res):
+                    np.testing.assert_allclose(returned, expected, rtol=1e-12, atol=1e-12 * np.abs(expected).max())
+
+    def test_failed_scipy_solves_report_the_returned_surface(self):
+        """After a failed SciPy solve the reported values and the Biot-Savart points belong to the returned surface."""
+        with self.subTest(method='L-BFGS-B'):
+            _, boozer_surface = get_boozer_surface(boozer_type="ls", converge=False)
+            s = boozer_surface.surface
+            dofs = s.get_dofs()
+
+            def reject_trial(fun, x, **kwargs):
+                trial = x.copy()
+                trial[0] += 0.01
+                value, gradient = fun(trial)
+                return OptimizeResult(x=x, fun=value, jac=gradient, nit=0, success=False)
+
+            with patch('simsopt.geo.boozersurface.minimize', side_effect=reject_trial):
+                res = boozer_surface.minimize_boozer_penalty_constraints_LBFGS(
+                    iota=-0.406, G=-2., constraint_weight=100., weight_inv_modB=False)
+            self.assertFalse(res['success'])
+            np.testing.assert_array_equal(s.get_dofs(), dofs)
+            np.testing.assert_array_equal(boozer_surface.biotsavart.get_points_cart(), s.gamma().reshape((-1, 3)))
+            fun, gradient = boozer_surface.boozer_penalty_constraints_vectorized(
+                np.concatenate((s.get_dofs(), [res['iota'], res['G']])), derivatives=1, constraint_weight=100.,
+                optimize_G=True, weight_inv_modB=False)
+            self.assertEqual(res['fun'], fun)
+            np.testing.assert_array_equal(res['gradient'], gradient)
+            self.assertEqual(res['info'].fun, fun)
+            np.testing.assert_array_equal(res['info'].jac, gradient)
+        with self.subTest(method='trf'):
+            _, boozer_surface = get_boozer_surface(boozer_type="ls", converge=False)
+            res = boozer_surface.minimize_boozer_penalty_constraints_ls(
+                maxiter=4, iota=-0.406, G=-2.0, constraint_weight=100., method='trf')
+            self.assertFalse(res['success'])
+            np.testing.assert_array_equal(boozer_surface.biotsavart.get_points_cart(),
+                                          boozer_surface.surface.gamma().reshape((-1, 3)))
+
+    def test_zero_step_exact_residual_newton_checks_starting_point(self):
+        """With zero steps, success depends on the residual at the supplied starting point."""
+        _, boozer = get_boozer_surface(boozer_type='exact')
+        s = boozer.surface
+        dofs = s.get_dofs()
+        iota, G = boozer.res['iota'], boozer.res['G']
+        for start_iota, success in [(iota, True), (iota + 0.1, False)]:
+            with self.subTest(converged=success):
+                boozer.recompute_bell()
+                res = boozer.solve_residual_equation_exactly_newton(maxiter=0, iota=start_iota, G=G)
+                self.assertEqual(res['success'], success)
+                self.assertEqual(res['iter'], 0)
+                self.assertEqual((res['iota'], res['G']), (start_iota, G))
+                np.testing.assert_array_equal(s.get_dofs(), dofs)
+
+    def test_singular_newton_trial_restores_starting_point(self):
+        """All Newton solvers restore their initial state and derivatives after a singular trial."""
+        for method, kwargs, solves_per_step, matrix_key in [
+            ('solve_residual_equation_exactly_newton', {}, 2, 'jacobian'),
+            ('minimize_boozer_penalty_constraints_newton', {'constraint_weight': 100.}, 1, 'hessian'),
+            ('minimize_boozer_exact_constraints_newton', {'lm': [0.1, 0.]}, 1, 'jacobian'),
+        ]:
+            with self.subTest(method=method):
+                _, boozer = get_boozer_surface(boozer_type='ls', converge=False) if matrix_key == 'hessian' else get_boozer_surface(boozer_type='exact', converge=False)
+                s = boozer.surface
+                dofs = s.get_dofs()
+                solve = getattr(boozer, method)
+                kwargs.update(iota=-0.406, G=-2.)
+                initial = solve(maxiter=0, **kwargs)
+                boozer.recompute_bell()
+                linear_solve = np.linalg.solve
+                calls = 0
+
+                def singular_after_one_step(matrix, rhs):
+                    nonlocal calls
+                    calls += 1
+                    if calls > solves_per_step:
+                        self.assertFalse(np.array_equal(s.get_dofs(), dofs))
+                        return linear_solve(np.zeros_like(matrix), rhs)
+                    return linear_solve(matrix, rhs)
+
+                with patch('simsopt.geo.boozersurface.np.linalg.solve', side_effect=singular_after_one_step):
+                    res = solve(maxiter=3, **kwargs)
+                self.assertEqual(calls, solves_per_step + 1)
+                self.assertFalse(res['success'])
+                self.assertEqual(res['iter'], 1)
+                self.assertEqual((res['iota'], res['G']), (kwargs['iota'], kwargs['G']))
+                np.testing.assert_array_equal(s.get_dofs(), dofs)
+                np.testing.assert_array_equal(boozer.biotsavart.get_points_cart(), s.gamma().reshape((-1, 3)))
+                for key in ('residual', 'jacobian', matrix_key):
+                    np.testing.assert_array_equal(res[key], initial[key])
+                if 'lm' in res:
+                    self.assertEqual(res['lm'], kwargs['lm'][0])
+                if 'PLU' in res:
+                    P, L, U = res['PLU']
+                    matrix = res[matrix_key]
+                    np.testing.assert_allclose(P @ L @ U, matrix, atol=1e-14 * np.linalg.norm(matrix))
+
+    def test_singular_manual_ls_trial_restores_starting_point(self):
+        """method='manual' restores its starting state and field points after a singular step."""
+        for fail_after_steps in (0, 1):
+            with self.subTest(fail_after_steps=fail_after_steps):
+                _, boozer = get_boozer_surface(boozer_type='ls', converge=False)
+                s = boozer.surface
+                dofs = s.get_dofs()
+                kwargs = dict(constraint_weight=100., iota=-0.406, G=-2., method='manual')
+                initial = boozer.minimize_boozer_penalty_constraints_ls(maxiter=0, **kwargs)
+                linear_solve = np.linalg.solve
+                calls = 0
+
+                def singular_on_step(matrix, rhs):
+                    nonlocal calls
+                    calls += 1
+                    if calls > fail_after_steps:
+                        if fail_after_steps > 0:
+                            self.assertFalse(np.array_equal(s.get_dofs(), dofs))
+                        return linear_solve(np.zeros_like(matrix), rhs)
+                    return linear_solve(matrix, rhs)
+
+                with patch('simsopt.geo.boozersurface.np.linalg.solve', side_effect=singular_on_step):
+                    res = boozer.minimize_boozer_penalty_constraints_ls(maxiter=3, **kwargs)
+
+                self.assertEqual(calls, fail_after_steps + 1)
+                self.assertFalse(res['success'])
+                self.assertEqual((res['iota'], res.get('G')), (kwargs['iota'], kwargs['G']))
+                np.testing.assert_array_equal(s.get_dofs(), dofs)
+                np.testing.assert_array_equal(boozer.biotsavart.get_points_cart(), s.gamma().reshape((-1, 3)))
+                for key in ('residual', 'gradient', 'jacobian'):
+                    np.testing.assert_array_equal(res[key], initial[key])
+
+    def test_residual_equation_newton_success_is_that_of_the_final_iterate(self):
+        """A solve that converges on its last allowed iteration succeeds."""
+        for stellsym in [True, False]:
+            with self.subTest(stellsym=stellsym):
+                _, boozer_surface = get_boozer_surface(boozer_type="exact", stellsym=stellsym, converge=False)
+                s = boozer_surface.surface
+                x0 = s.get_dofs()
+                res = boozer_surface.solve_residual_equation_exactly_newton(tol=1e-10, maxiter=20, iota=-0.406)
+                self.assertTrue(res['success'])
+                x, iterations = s.get_dofs(), res['iter']
+                s.set_dofs(x0)
+                boozer_surface.need_to_run_code = True
+                res = boozer_surface.solve_residual_equation_exactly_newton(tol=1e-10, maxiter=iterations, iota=-0.406)
+                self.assertTrue(res['success'])
+                np.testing.assert_array_equal(s.get_dofs(), x)
 
     def test_boozer_surface_quadpoints(self):
         """ 
