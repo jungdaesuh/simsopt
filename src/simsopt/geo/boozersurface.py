@@ -469,6 +469,7 @@ class BoozerSurface(Optimizable):
             # A failed solve can leave the Biot-Savart points at a rejected trial step, and after a failed line
             # search L-BFGS-B also reports that step's value and gradient. Evaluating at res.x corrects both.
             fsol, gsol = fun(res.x)
+            res.fun, res.jac = fsol, gsol
 
         resdict = {
             "fun": fsol, "gradient": gsol, "iter": res.nit, "info": res, "success": res.success, "G": None, 'weight_inv_modB': weight_inv_modB, 'type': 'ls'
@@ -539,9 +540,13 @@ class BoozerSurface(Optimizable):
         norm = initial_norm = np.linalg.norm(dval)
         while i < maxiter and norm > tol:
             d2val += stab*np.identity(d2val.shape[0])
-            dx = np.linalg.solve(d2val, dval)
-            if norm < 1e-9:
-                dx += np.linalg.solve(d2val, dval - d2val@dx)
+            try:
+                dx = np.linalg.solve(d2val, dval)
+                if norm < 1e-9:
+                    dx += np.linalg.solve(d2val, dval - d2val@dx)
+            except np.linalg.LinAlgError:
+                norm = np.inf
+                break
             x = x - dx
             val, dval, d2val = self.boozer_penalty_constraints_vectorized(x, derivatives=2, constraint_weight=constraint_weight, optimize_G=G is not None, weight_inv_modB=weight_inv_modB)
             norm = np.linalg.norm(dval)
@@ -550,6 +555,7 @@ class BoozerSurface(Optimizable):
         if not _keep_iterate(norm, initial_norm):
             x = x0
             val, dval, d2val = self.boozer_penalty_constraints_vectorized(x, derivatives=2, constraint_weight=constraint_weight, optimize_G=G is not None, weight_inv_modB=weight_inv_modB)
+            self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
 
         # Get residual for output - vectorized version returns scalar objective
         # We use the gradient norm as a proxy for the residual norm
@@ -791,19 +797,18 @@ class BoozerSurface(Optimizable):
         val, dval = self.boozer_exact_constraints(xl, derivatives=1, optimize_G=G is not None)
         norm = initial_norm = np.linalg.norm(val)
         i = 0
+        active = slice(None, -1) if s.stellsym else slice(None)
         while i < maxiter and norm > tol:
-            if s.stellsym:
-                A = dval[:-1, :-1]
-                b = val[:-1]
+            A = dval[active, active]
+            b = val[active]
+            try:
                 dx = np.linalg.solve(A, b)
                 if norm < 1e-9:  # iterative refinement for higher accuracy. TODO: cache LU factorisation
                     dx += np.linalg.solve(A, b-A@dx)
-                xl[:-1] = xl[:-1] - dx
-            else:
-                dx = np.linalg.solve(dval, val)
-                if norm < 1e-9:  # iterative refinement for higher accuracy. TODO: cache LU factorisation
-                    dx += np.linalg.solve(dval, val-dval@dx)
-                xl = xl - dx
+            except np.linalg.LinAlgError:
+                norm = np.inf
+                break
+            xl[active] -= dx
             val, dval = self.boozer_exact_constraints(xl, derivatives=1, optimize_G=G is not None)
             norm = np.linalg.norm(val)
             i = i + 1
@@ -811,6 +816,7 @@ class BoozerSurface(Optimizable):
         if not _keep_iterate(norm, initial_norm):
             xl = xl0
             val, dval = self.boozer_exact_constraints(xl, derivatives=1, optimize_G=G is not None)
+            self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
 
         if s.stellsym:
             lm = xl[-2]
@@ -954,17 +960,16 @@ class BoozerSurface(Optimizable):
         x0 = x.copy()
         i = 0
         r, J = boozer_surface_residual(s, iota, G, self.biotsavart, derivatives=1)
-        norm = initial_norm = 1e6
-        while i < maxiter:
-            b = self._exact_residual(r, mask)
-            norm = np.linalg.norm(b)
-            if i == 0:
-                initial_norm = norm
-            if norm <= tol:
+        b = self._exact_residual(r, mask)
+        norm = initial_norm = np.linalg.norm(b)
+        while i < maxiter and norm > tol:
+            A = self._exact_residual_jacobian(J, mask)
+            try:
+                dx = np.linalg.solve(A, b)
+                dx += np.linalg.solve(A, b-A@dx)
+            except np.linalg.LinAlgError:
+                norm = np.inf
                 break
-            J = self._exact_residual_jacobian(J, mask)
-            dx = np.linalg.solve(J, b)
-            dx += np.linalg.solve(J, b-J@dx)
             x -= dx
             s.set_dofs(x[:-2])
             iota = x[-2]
@@ -972,7 +977,6 @@ class BoozerSurface(Optimizable):
             i += 1
             r, J = boozer_surface_residual(s, iota, G, self.biotsavart, derivatives=1)
 
-        if i > 0:
             b = self._exact_residual(r, mask)
             norm = np.linalg.norm(b)
 
@@ -980,6 +984,7 @@ class BoozerSurface(Optimizable):
             s.set_dofs(x0[:-2])
             iota, G = x0[-2:]
             r, J = boozer_surface_residual(s, iota, G, self.biotsavart, derivatives=1)
+            self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
 
         J = self._exact_residual_jacobian(J, mask)
 
