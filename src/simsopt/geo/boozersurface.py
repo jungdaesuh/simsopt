@@ -85,8 +85,8 @@ class BoozerSurface(Optimizable):
     for more information.
 
     A solve that fails and ends with a larger or non-finite value of its own convergence measure than it started
-    with restores the surface, iota and G it started from, so that the next solve does not start from a diverged
-    iterate. The measure is the one each solver drives down:
+    with, or stops on a singular linear system, restores the surface, iota and G it started from, so that the
+    next solve does not start from a diverged iterate. The measure is the one each solver drives down:
 
     - :obj:`~simsopt.geo.BoozerSurface.minimize_boozer_penalty_constraints_newton`: the norm of the penalty
       objective's gradient.
@@ -555,7 +555,6 @@ class BoozerSurface(Optimizable):
         if not _keep_iterate(norm, initial_norm):
             x = x0
             val, dval, d2val = self.boozer_penalty_constraints_vectorized(x, derivatives=2, constraint_weight=constraint_weight, optimize_G=G is not None, weight_inv_modB=weight_inv_modB)
-            self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
 
         # Get residual for output - vectorized version returns scalar objective
         # We use the gradient norm as a proxy for the residual norm
@@ -575,6 +574,7 @@ class BoozerSurface(Optimizable):
             iota = x[-2]
             G = x[-1]
             res['G'] = G
+        self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
         res['iota'] = iota
 
         self.res = res
@@ -633,7 +633,11 @@ class BoozerSurface(Optimizable):
             JTJ = J.T@J
             norm = initial_norm = np.linalg.norm(b)
             while i < maxiter and norm > tol:
-                dx = np.linalg.solve(JTJ + lam * np.diag(np.diag(JTJ)), b)
+                try:
+                    dx = np.linalg.solve(JTJ + lam * np.diag(np.diag(JTJ)), b)
+                except np.linalg.LinAlgError:
+                    norm = np.inf
+                    break
                 x -= dx
                 r, J = self._get_residual_vector_and_jacobian(
                     x, constraint_weight, G is not None, weight_inv_modB)
@@ -659,6 +663,7 @@ class BoozerSurface(Optimizable):
                 iota = x[-2]
                 G = x[-1]
                 resdict['G'] = G
+            self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
             resdict['s'] = s
             resdict['iota'] = iota
             return resdict
@@ -816,7 +821,6 @@ class BoozerSurface(Optimizable):
         if not _keep_iterate(norm, initial_norm):
             xl = xl0
             val, dval = self.boozer_exact_constraints(xl, derivatives=1, optimize_G=G is not None)
-            self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
 
         if s.stellsym:
             lm = xl[-2]
@@ -834,6 +838,7 @@ class BoozerSurface(Optimizable):
         else:
             s.set_dofs(xl[:-3])
             iota = xl[-3]
+        self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
         res['s'] = s
         res['iota'] = iota
 
@@ -984,9 +989,9 @@ class BoozerSurface(Optimizable):
             s.set_dofs(x0[:-2])
             iota, G = x0[-2:]
             r, J = boozer_surface_residual(s, iota, G, self.biotsavart, derivatives=1)
-            self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
 
         J = self._exact_residual_jacobian(J, mask)
+        self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
 
         P, L, U = lu(J)
         res = {

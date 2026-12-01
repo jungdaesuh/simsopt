@@ -695,6 +695,38 @@ class BoozerSurfaceTests(unittest.TestCase):
                     matrix = res[matrix_key]
                     np.testing.assert_allclose(P @ L @ U, matrix, atol=1e-14 * np.linalg.norm(matrix))
 
+    def test_singular_manual_ls_trial_restores_starting_point(self):
+        """method='manual' restores its starting state and field points after a singular step."""
+        for fail_after_steps in (0, 1):
+            with self.subTest(fail_after_steps=fail_after_steps):
+                _, boozer = get_boozer_surface(boozer_type='ls', converge=False)
+                s = boozer.surface
+                dofs = s.get_dofs()
+                kwargs = dict(constraint_weight=100., iota=-0.406, G=-2., method='manual')
+                initial = boozer.minimize_boozer_penalty_constraints_ls(maxiter=0, **kwargs)
+                linear_solve = np.linalg.solve
+                calls = 0
+
+                def singular_on_step(matrix, rhs):
+                    nonlocal calls
+                    calls += 1
+                    if calls > fail_after_steps:
+                        if fail_after_steps > 0:
+                            self.assertFalse(np.array_equal(s.get_dofs(), dofs))
+                        return linear_solve(np.zeros_like(matrix), rhs)
+                    return linear_solve(matrix, rhs)
+
+                with patch('simsopt.geo.boozersurface.np.linalg.solve', side_effect=singular_on_step):
+                    res = boozer.minimize_boozer_penalty_constraints_ls(maxiter=3, **kwargs)
+
+                self.assertEqual(calls, fail_after_steps + 1)
+                self.assertFalse(res['success'])
+                self.assertEqual((res['iota'], res.get('G')), (kwargs['iota'], kwargs['G']))
+                np.testing.assert_array_equal(s.get_dofs(), dofs)
+                np.testing.assert_array_equal(boozer.biotsavart.get_points_cart(), s.gamma().reshape((-1, 3)))
+                for key in ('residual', 'gradient', 'jacobian'):
+                    np.testing.assert_array_equal(res[key], initial[key])
+
     def test_residual_equation_newton_success_is_that_of_the_final_iterate(self):
         """A solve that converges on its last allowed iteration succeeds."""
         for stellsym in [True, False]:
