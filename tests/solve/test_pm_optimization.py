@@ -126,6 +126,19 @@ class Testing(unittest.TestCase):
             kwargs['reg_l0'] = 0.0
             kwargs['epsilon_RS'] = 1e5
             relax_and_split(pm_opt, **kwargs)
+            # verbose MwPGP with max_iter < 5 must not divide by zero
+            for small_max_iter in (1, 4):
+                errors_small, m_hist_small, _ = relax_and_split(
+                    pm_opt, **{**kwargs, 'verbose': True, 'max_iter': small_max_iter}
+                )
+                self.assertEqual(len(errors_small), 1)
+                self.assertTrue(np.isfinite(errors_small[0]))
+                self.assertTrue(np.all(np.isfinite(m_hist_small[0])))
+            convex_kwargs = {**kwargs, 'reg_l0': 0.0, 'reg_l1': 0.0, 'max_iter': 4}
+            relax_and_split(pm_opt, **{**convex_kwargs, 'verbose': False})
+            m_quiet = pm_opt.m.copy()
+            relax_and_split(pm_opt, **{**convex_kwargs, 'verbose': True})
+            np.testing.assert_allclose(pm_opt.m, m_quiet)
 
             # Test that all the GPMO variants return the same solutions
             # in various limits.

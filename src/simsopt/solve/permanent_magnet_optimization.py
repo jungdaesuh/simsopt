@@ -156,7 +156,7 @@ def relax_and_split(pm_opt, m0=None, **kwargs):
             reg_l2:
                 Regularization value for any convex regularizers in the
                 optimization problem, such as the often-used L2 norm.
-            max_iter_MwPGP:
+            max_iter:
                 Maximum iterations to perform during a run of the convex
                 part of the relax-and-split algorithm (MwPGP).
             max_iter_RS:
