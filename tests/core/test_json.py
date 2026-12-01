@@ -21,6 +21,7 @@ import os
 import pathlib
 import unittest
 from enum import Enum
+from unittest.mock import patch
 
 import numpy as np
 try:
@@ -653,11 +654,23 @@ class JsonTest(unittest.TestCase):
 
     def test_redirect_to_another_module(self):
         """The decoder follows a redirect to a class in another module."""
-        GSONable.REDIRECT["old_module"] = {
-            "old_class": {"@class": "GoodGSONClass", "@module": GoodGSONClass.__module__}}
-        self.addCleanup(GSONable.REDIRECT.pop, "old_module")
+        redirects = {"old_module": {
+            "old_class": {"@class": "GoodGSONClass", "@module": GoodGSONClass.__module__}}}
         d = {"@class": "old_class", "@module": "old_module", "a": 1, "b": 1, "c": 1}
-        obj = json.loads(json.dumps(d), cls=GSONDecoder)
+        with patch.dict(GSONable.REDIRECT, redirects):
+            obj = json.loads(json.dumps(d), cls=GSONDecoder)
+        self.assertEqual(type(obj), GoodGSONClass)
+
+    def test_redirect_stops_after_one_hop(self):
+        """A redirect chain resolves to its intermediate class."""
+        module = GoodGSONClass.__module__
+        redirects = {
+            "old_module": {"old_class": {"@class": "GoodGSONClass", "@module": module}},
+            module: {"GoodGSONClass": {"@class": "GoodNestedGSONClass", "@module": module}},
+        }
+        d = {"@class": "old_class", "@module": "old_module", "a": 1, "b": 1, "c": 1}
+        with patch.dict(GSONable.REDIRECT, redirects):
+            obj = json.loads(json.dumps(d), cls=GSONDecoder)
         self.assertEqual(type(obj), GoodGSONClass)
 
     def test_redirect_settings_file(self):
