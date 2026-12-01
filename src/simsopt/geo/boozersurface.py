@@ -481,6 +481,7 @@ class BoozerSurface(Optimizable):
             iota = res.x[-2]
             G = res.x[-1]
             resdict['G'] = G
+        self.biotsavart.set_points(s.gamma().reshape((-1, 3)))
         resdict['s'] = s
         resdict['iota'] = iota
 
@@ -532,7 +533,7 @@ class BoozerSurface(Optimizable):
             x = np.concatenate((s.get_dofs(), [iota, G]))
         i = 0
 
-        x0 = x
+        x0 = x.copy()
         val, dval, d2val = self.boozer_penalty_constraints_vectorized(x, derivatives=2, constraint_weight=constraint_weight, optimize_G=G is not None, weight_inv_modB=weight_inv_modB)
 
         norm = initial_norm = np.linalg.norm(dval)
