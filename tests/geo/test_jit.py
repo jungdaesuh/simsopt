@@ -149,49 +149,64 @@ class JitPlatformSelectionTests(unittest.TestCase):
     def test_cpu_default_only_when_unconfigured(self):
         """A fresh import preserves explicit JAX choices and otherwise selects CPU."""
         script = """
+from contextlib import nullcontext
 import sys
 import jax
 
-option, platform = sys.argv[1:]
+option, platform, mode = sys.argv[1:]
 if platform == "tpu":
     # DESC initializes the backend at import. Check TPU configuration on CPU-only hosts.
     sys.modules["desc"] = None
+keys = ("jax_platforms", "jax_platform_name", "jax_default_device")
+outside = {key: jax.config.values.get(key) for key in keys}
+context = nullcontext()
 if option:
     value = jax.devices("cpu")[0] if option == "jax_default_device" else platform
-    jax.config.update(option, value)
+    if mode == "scoped":
+        context = jax.default_device(value)
+    else:
+        jax.config.update(option, value)
 
-keys = ("jax_platforms", "jax_platform_name", "jax_default_device")
-expected = {key: jax.config.values.get(key) for key in keys}
-if not option and not platform:
-    expected["jax_platform_name"] = "cpu"
-
-from simsopt.geo.jit import jit
-after = {key: jax.config.values.get(key) for key in keys}
-if after != expected:
-    raise AssertionError((expected, after))
-if not platform:
-    if jax.default_backend() != "cpu" or jit(lambda x: x + 1)(1) != 2:
-        raise AssertionError("Expected the geometry JIT wrapper to run on CPU")
+with context:
+    expected = {key: jax.config.values.get(key) for key in keys}
+    if not option and not platform:
+        expected["jax_platform_name"] = "cpu"
+    from simsopt.geo.jit import jit
+    after = {key: jax.config.values.get(key) for key in keys}
+    if after != expected:
+        raise AssertionError((expected, after))
+    if not platform:
+        if jax.default_backend() != "cpu" or jit(lambda x: x + 1)(1) != 2:
+            raise AssertionError("Expected the geometry JIT wrapper to run on CPU")
+if mode == "scoped":
+    left = {key: jax.config.values.get(key) for key in keys}
+    if left != outside:
+        raise AssertionError((outside, left))
 """
         env = os.environ.copy()
         for key in ("JAX_PLATFORMS", "JAX_PLATFORM_NAME", "JAX_DEFAULT_DEVICE"):
             env.pop(key, None)
         cases = [
-            ({}, "", ""),
-            ({"JAX_PLATFORMS": ""}, "", ""),
-            ({"JAX_PLATFORM_NAME": ""}, "", ""),
-            ({"JAX_PLATFORMS": "", "JAX_PLATFORM_NAME": ""}, "", ""),
+            ({}, "", "", ""),
+            ({"JAX_PLATFORMS": ""}, "", "", ""),
+            ({"JAX_PLATFORM_NAME": ""}, "", "", ""),
+            ({"JAX_PLATFORMS": "", "JAX_PLATFORM_NAME": ""}, "", "", ""),
         ]
         for option in ("jax_platforms", "jax_platform_name", "jax_default_device"):
-            if option in jax.config.values:
-                cases.append(({}, option, "cpu"))
-                if option != "jax_default_device":
-                    cases.append(({option.upper(): "cpu"}, "", "cpu"))
-                    cases.append(({option.upper(): "tpu"}, "", "tpu"))
-                    cases.append(({}, option, "tpu"))
-        for settings, option, platform in cases:
-            with self.subTest(settings=settings, option=option, platform=platform):
-                subprocess.run([sys.executable, "-c", script, option, platform],
+            if option not in jax.config.values:
+                with self.subTest(option=option):
+                    self.skipTest(f"{option} is not supported in this JAX version")
+                continue
+            cases.append(({}, option, "cpu", ""))
+            if option == "jax_default_device":
+                cases.append(({}, option, "cpu", "scoped"))
+            else:
+                cases.append(({option.upper(): "cpu"}, "", "cpu", ""))
+                cases.append(({option.upper(): "tpu"}, "", "tpu", ""))
+                cases.append(({}, option, "tpu", ""))
+        for settings, option, platform, mode in cases:
+            with self.subTest(settings=settings, option=option, platform=platform, mode=mode):
+                subprocess.run([sys.executable, "-c", script, option, platform, mode],
                                env={**env, **settings}, check=True)
 
 
