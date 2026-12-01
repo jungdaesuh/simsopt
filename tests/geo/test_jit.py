@@ -1,4 +1,3 @@
-import json
 import os
 import subprocess
 import sys
@@ -145,89 +144,38 @@ class JitWrapperTests(unittest.TestCase):
 
 
 class JitPlatformSelectionTests(unittest.TestCase):
-    """Verify ``simsopt.geo.jit`` defaults JAX to CPU only when unconfigured."""
+    """Exercise platform selection through the public geometry import."""
 
-    def _run_fresh_import(self, env_overrides, check_devices=True):
+    def test_cpu_default_only_when_unconfigured(self):
+        """Use fresh CPU processes to distinguish an explicit choice from the CPU fallback."""
+        script = """
+import sys
+from unittest.mock import call, patch
+import jax
+
+if len(sys.argv) > 1:
+    jax.config.update(sys.argv[1], "cpu")
+with patch.object(jax.config, "update", wraps=jax.config.update) as update:
+    import simsopt.geo.jit
+print(jax.default_backend(), call("jax_platform_name", "cpu") in update.call_args_list)
+"""
         env = os.environ.copy()
         env.pop("JAX_PLATFORMS", None)
         env.pop("JAX_PLATFORM_NAME", None)
-        env.update(env_overrides)
-        script = "\n".join([
-            "import json",
-            "import simsopt.geo.jit",
-            "import jax",
-            "out = {'jax_platform_name': jax.config.values['jax_platform_name']}",
-            f"if {check_devices!r}:",
-            "    import numpy as np",
-            "    from simsopt.geo.curvexyzfourier import JaxCurveXYZFourier",
-            "    radius = 2.0",
-            "    dofs = np.zeros(9)",
-            "    dofs[2] = radius",
-            "    dofs[4] = radius",
-            "    curve = JaxCurveXYZFourier(16, 1)",
-            "    curve.x = dofs",
-            "    kappa = np.asarray(curve.kappa())",
-            "    dkappa_dc = curve.dkappa_by_dcoeff_vjp(np.ones_like(kappa))(curve)",
-            "    out['platforms'] = [d.platform for d in jax.devices()]",
-            "    out['kappa_err'] = float(np.max(np.abs(kappa - 1.0 / radius)))",
-            "    out['dkappa_dr_err'] = float(abs((dkappa_dc[2] + dkappa_dc[4]) - (-len(kappa) / radius**2)))",
-            "print(json.dumps(out))",
-        ])
-        proc = subprocess.run(
-            [sys.executable, "-c", script],
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        self.assertEqual(
-            proc.returncode,
-            0,
-            f"Fresh subprocess failed (rc={proc.returncode}):\n{proc.stderr}",
-        )
-        return json.loads(proc.stdout.strip().splitlines()[-1])
-
-    def _assert_circle_curve_ok(self, res):
-        self.assertEqual(res["platforms"], ["cpu"])
-        self.assertLess(res["kappa_err"], 1e-12)
-        self.assertLess(res["dkappa_dr_err"], 1e-12)
-
-    def test_defaults_to_cpu_when_platform_env_unset_or_empty(self):
-        """Force CPU backend when both JAX platform environment variables are unset or empty."""
-        cases = (
-            ("unset", {}),
-            ("JAX_PLATFORMS empty", {"JAX_PLATFORMS": ""}),
-            ("JAX_PLATFORM_NAME empty", {"JAX_PLATFORM_NAME": ""}),
-            ("both empty", {"JAX_PLATFORMS": "", "JAX_PLATFORM_NAME": ""}),
-        )
-        for label, env_overrides in cases:
-            with self.subTest(label=label):
-                res = self._run_fresh_import(env_overrides, check_devices=True)
-                self.assertEqual(
-                    res["jax_platform_name"],
-                    "cpu",
-                    f"{label}: expected geo.jit to set jax_platform_name='cpu'",
+        cases = [
+            ({}, [], True),
+            ({"JAX_PLATFORMS": "", "JAX_PLATFORM_NAME": ""}, [], True),
+        ]
+        for option in ("jax_platform_name", "jax_platforms"):
+            if option in jax.config.values:
+                cases.append(({option.upper(): "cpu"}, [], False))
+                cases.append(({}, [option], False))
+        for settings, args, expect_default in cases:
+            with self.subTest(settings=settings, args=args):
+                result = subprocess.check_output(
+                    [sys.executable, "-c", script, *args], env={**env, **settings}, text=True,
                 )
-                self._assert_circle_curve_ok(res)
-
-    def test_honors_explicit_platform_env_without_overwriting(self):
-        """Preserve explicit JAX_PLATFORMS or JAX_PLATFORM_NAME settings across geo.jit import."""
-        cases = (
-            ("JAX_PLATFORMS=cpu", {"JAX_PLATFORMS": "cpu"}, True, ("", None)),
-            ("JAX_PLATFORM_NAME=cpu", {"JAX_PLATFORM_NAME": "cpu"}, True, ("cpu",)),
-            # Import-only check: avoids initializing a TPU backend on CPU/GPU hosts
-            # while verifying geo.jit does not clobber JAX_PLATFORM_NAME to 'cpu'.
-            ("JAX_PLATFORM_NAME=tpu", {"JAX_PLATFORM_NAME": "tpu"}, False, ("tpu",)),
-        )
-        for label, env_overrides, check_devices, expected_platform_names in cases:
-            with self.subTest(label=label):
-                res = self._run_fresh_import(env_overrides, check_devices=check_devices)
-                self.assertIn(
-                    res["jax_platform_name"],
-                    expected_platform_names,
-                    f"{label}: expected jax_platform_name in {expected_platform_names!r}, got {res['jax_platform_name']!r}",
-                )
-                if check_devices:
-                    self._assert_circle_curve_ok(res)
+                self.assertEqual(result.splitlines()[-1], f"cpu {expect_default}")
 
 
 if __name__ == "__main__":

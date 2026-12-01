@@ -1,16 +1,14 @@
 import functools
-import os
 
 import jax
 import numpy as np
-
-if (
-    not os.environ.get("JAX_PLATFORMS")
-    and not os.environ.get("JAX_PLATFORM_NAME")
-):
-    jax.config.update("jax_platform_name", "cpu")
 from jax import jit as jaxjit
+
 from .config import parameters
+
+
+if not (jax.config.values.get("jax_platforms") or jax.config.read("jax_platform_name")):
+    jax.config.update("jax_platform_name", "cpu")
 
 
 def _copy_numpy_leaves(x):
