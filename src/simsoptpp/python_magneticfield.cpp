@@ -1,8 +1,12 @@
 #include "pybind11/pybind11.h"
 #include "pybind11/stl.h"
 #include "pybind11/functional.h"
+#include "pybind11/numpy.h"
 #include "xtensor-python/pyarray.hpp"     // Numpy bindings
 #include "xtensor-python/pytensor.hpp"     // Numpy bindings
+#include <cstdint>
+#include <limits>
+#include <stdexcept>
 typedef xt::pyarray<double> PyArray;
 typedef xt::pyarray<int> PyIntArray;
 typedef xt::pytensor<double, 2, xt::layout_type::row_major> PyTensor;
@@ -23,6 +27,36 @@ typedef BiotSavart<xt::pytensor, PyArray> PyBiotSavart;
 typedef WireframeField<xt::pytensor, PyArray, PyIntArray> PyWireframeField;
 typedef InterpolatedField<xt::pytensor> PyInterpolatedField;
 
+// xtensor-python copies the field's arrays through contiguous storage.
+template<typename T>
+using WireframeArray = py::array_t<T, py::array::c_style | py::array::forcecast | NPY_ARRAY_ALIGNED>;
+
+// Check endpoint values before the pyarray caster can narrow them to int32.
+static PyIntArray checked_wireframe_segments(const py::object& input) {
+    const auto segments = py::array::ensure(input);
+    if (!segments || segments.ndim() != 2 || segments.shape(1) != 2 || segments.shape(0) == 0)
+        throw std::invalid_argument("segments must have shape (n_segments, 2) with n_segments > 0");
+
+    auto check_range = [&]<typename Index>() {
+        const WireframeArray<Index> wide_segments(segments);
+        const auto indices = wide_segments.template unchecked<2>();
+        for (py::ssize_t i = 0; i < indices.shape(0); ++i) {
+            for (py::ssize_t j = 0; j < 2; ++j) {
+                const Index index = indices(i, j);
+                if (index < 0 || index > std::numeric_limits<std::int32_t>::max())
+                    throw std::invalid_argument("segments must hold non-negative int32 node indices");
+            }
+        }
+    };
+    const char kind = segments.dtype().kind();
+    if (kind == 'i')
+        check_range.template operator()<std::int64_t>();
+    else if (kind == 'u')
+        check_range.template operator()<std::uint64_t>();
+    else
+        throw std::invalid_argument("segments must hold non-negative int32 node indices");
+    return PyIntArray(WireframeArray<int>(segments));
+}
 
 
 template <typename T, typename S> void register_common_field_methods(S &c) {
@@ -128,7 +162,15 @@ void init_magneticfields(py::module_ &m){
     //register_common_field_methods<PyInterpolatedField>(ifield);
  
     auto wf = py::class_<PyWireframeField, PyMagneticFieldTrampoline<PyWireframeField>, shared_ptr<PyWireframeField>, PyMagneticField>(m, "WireframeField")
-        .def(py::init<vector<PyArray>, PyIntArray&, vector<double>, PyArray&>())
+        .def(py::init([](const vector<WireframeArray<double>>& nodes, const py::object& segments,
+                         const vector<double>& seg_signs, const WireframeArray<double>& currents) {
+            vector<PyArray> period_nodes;
+            period_nodes.reserve(nodes.size());
+            for (const auto& period : nodes)
+                period_nodes.emplace_back(period);
+            return new PyMagneticFieldTrampoline<PyWireframeField>(
+                period_nodes, checked_wireframe_segments(segments), seg_signs, PyArray(currents));
+        }))
         .def("compute", &PyWireframeField::compute)
         .def("_fieldcache_get_or_create", &PyWireframeField::fieldcache_get_or_create)
         .def("_fieldcache_get_status", &PyWireframeField::fieldcache_get_status)

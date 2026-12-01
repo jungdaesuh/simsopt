@@ -1,6 +1,7 @@
 import unittest
 from pathlib import Path
 import numpy as np
+import simsoptpp as sopp
 from simsopt.geo import CurveXYZFourier, SurfaceRZFourier, ToroidalWireframe
 from simsopt.field import WireframeField, enclosed_current
 from simsopt.objectives import SquaredFlux
@@ -69,10 +70,14 @@ class WireframeFieldTests(unittest.TestCase):
         B_analytic = np.array([0, 0, 8*1e-7*curr])
         dBdX_analytic = np.zeros((3, 3))
 
-        field_wf = WireframeField(test_wf)
-        field_wf.set_points(pts_test)
-        assert np.allclose(field_wf.B(), B_analytic)
-        assert np.allclose(field_wf.dB_by_dX(), dBdX_analytic)
+        for layout in ('C', 'F'):
+            with self.subTest(layout=layout):
+                test_wf.nodes = [np.array(nodes, order=layout) for nodes in test_wf.nodes]
+                test_wf.segments = np.array(test_wf.segments, dtype=np.int32, order=layout)
+                field_wf = WireframeField(test_wf)
+                field_wf.set_points(pts_test)
+                np.testing.assert_allclose(field_wf.B()[0], B_analytic, atol=1e-8)
+                np.testing.assert_allclose(field_wf.dB_by_dX()[0], dBdX_analytic, atol=1e-8)
 
     def test_dB_by_dsegmentcurrents_not_updated_by_later_evaluations(self):
         """
@@ -340,6 +345,43 @@ class WireframeFieldTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             field_wf_tor.dBnormal_by_dsegmentcurrents_matrix(None)
+
+    def test_wireframefield_rejects_invalid_arrays(self):
+        wireframe = ToroidalWireframe(surf_torus(2, 2, 1), 4, 6)
+        segments = wireframe.segments
+        nodes = wireframe.nodes
+        cases = [
+            ('segments', segments.ravel(), 'shape'),
+            ('segments', np.zeros((len(segments), 3), dtype=int), 'shape'),
+            ('segments', np.empty((0, 2), dtype=int), 'shape'),
+            ('segments', segments.astype(bool), 'int32'),
+            ('segments', segments - segments.max() - 1, 'int32'),
+            ('segments', segments.astype(np.int64) + 2**31, 'int32'),
+            ('segments', segments.astype(np.int64) + 2**32, 'int32'),
+            ('segments', segments.astype(np.uint64) + 2**63, 'int32'),
+            ('segments', segments.astype(float), 'int32'),
+            ('segments', np.full_like(segments, len(nodes[0])), 'in bounds'),
+            ('currents', wireframe.currents[:-1], 'one current per segment'),
+            ('currents', wireframe.currents[:, None], 'one current per segment'),
+            ('seg_signs', wireframe.seg_signs[:-1], 'seg_signs'),
+            ('nodes', [], 'nonempty'),
+            ('nodes', [*nodes[:-1], nodes[-1].ravel()], 'shape'),
+            ('nodes', [*nodes[:-1], nodes[-1][:, :2]], 'shape'),
+            ('nodes', [*nodes[:-1], nodes[-1][:0]], 'shape'),
+            ('nodes', [*nodes[:-1], nodes[-1][:-1]], 'in bounds'),
+        ]
+        for name, bad, message in cases:
+            with self.subTest(name=name, message=message, value=bad):
+                original = getattr(wireframe, name)
+                setattr(wireframe, name, bad)
+                try:
+                    with self.assertRaisesRegex(ValueError, message):
+                        WireframeField(wireframe)
+                    with self.assertRaisesRegex(ValueError, message):
+                        sopp.WireframeField(wireframe.nodes, wireframe.segments,
+                                           wireframe.seg_signs, wireframe.currents)
+                finally:
+                    setattr(wireframe, name, original)
 
 
 if __name__ == "__main__":
