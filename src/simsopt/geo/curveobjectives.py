@@ -358,19 +358,38 @@ class CurveSurfaceDistance(Optimizable):
         minimum_distance (float): the threshold distance :math:`d_\min` in m.
         surface_derivatives (bool): if True, the surface DOFs are DOFs of the
             penalty, so it can keep the coils away from a surface that is
-            optimized as well (e.g. single-stage optimization). Defaults to
-            False.
+            optimized as well (e.g. single-stage optimization). Requires the
+            surface to implement ``dgamma_by_dcoeff_vjp`` and
+            ``dnormal_by_dcoeff_vjp``. Defaults to False.
     """
 
     def __init__(self, curves, surface, minimum_distance, surface_derivatives=False):
+        """Construct the penalty and validate the optional surface derivative interface."""
+        if surface_derivatives:
+            # The native base class exposes these methods even when a surface
+            # leaves the coefficient derivatives unimplemented.
+            v = np.zeros_like(surface.gamma())
+            for name in ('dgamma_by_dcoeff_vjp', 'dnormal_by_dcoeff_vjp'):
+                message = (f'{type(surface).__name__} must implement {name}() for surface_derivatives=True. '
+                           'Use surface_derivatives=False for a fixed surface.')
+                vjp = getattr(surface, name, None)
+                if not callable(vjp):
+                    raise TypeError(message)
+                try:
+                    vjp(v)
+                except RuntimeError as exc:
+                    if not isinstance(exc, NotImplementedError) and not str(exc).endswith(' was not implemented'):
+                        raise
+                    raise NotImplementedError(message) from exc
+
         self.curves = curves
         self.surface = surface
         self.minimum_distance = minimum_distance
         self.surface_derivatives = surface_derivatives
 
         self.J_jax = jit(lambda gammac, lc, gammas, ns: cs_distance_pure(gammac, lc, gammas, ns, minimum_distance))
-        self.dJ_dgamma = jit(grad(self.J_jax, argnums=0))
-        self.dJ_dlc = jit(grad(self.J_jax, argnums=1))
+        self.dJ_dgamma = jit(lambda gammac, lc, gammas, ns: grad(self.J_jax, argnums=0)(gammac, lc, gammas, ns))
+        self.dJ_dlc = jit(lambda gammac, lc, gammas, ns: grad(self.J_jax, argnums=1)(gammac, lc, gammas, ns))
         self.dJ_dcurve = jit(grad(self.J_jax, argnums=(0, 1)))
         self.dJ_dcurve_and_surface = jit(grad(self.J_jax, argnums=(0, 1, 2, 3)))
         self.candidates = None

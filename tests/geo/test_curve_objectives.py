@@ -11,6 +11,7 @@ from simsopt.geo.curverzfourier import CurveRZFourier
 from simsopt.geo.curveobjectives import CurveLength, LpCurveCurvature, \
     LpCurveTorsion, CurveCurveDistance, ArclengthVariation, \
     MeanSquaredCurvature, CurveSurfaceDistance, LinkingNumber
+from simsopt.geo.surfacehenneberg import SurfaceHenneberg
 from simsopt.geo.surfacerzfourier import SurfaceRZFourier
 from simsopt.configs.zoo import get_data
 from simsopt._core.json import GSONDecoder, GSONEncoder, SIMSON
@@ -436,6 +437,18 @@ class Testing(unittest.TestCase):
         dg, dl = J.dJ_dcurve(g0, l0, gs, ns)
         np.testing.assert_allclose(J.dJ_dgamma(g0, l0, gs, ns), dg)
         np.testing.assert_allclose(J.dJ_dlc(g0, l0, gs, ns), dl)
+        np.testing.assert_allclose(J.dJ_dgamma(gammac=g0, lc=l0, gammas=gs, ns=ns), dg)
+        np.testing.assert_allclose(J.dJ_dlc(gammac=g0, lc=l0, gammas=gs, ns=ns), dl)
+
+    def test_curve_surface_distance_henneberg_fixed_only(self):
+        """Henneberg geometry supports coil gradients and requires fixed-surface mode."""
+        curves = create_equally_spaced_curves(1, 1, False, R1=0.3, order=1, numquadpoints=16)
+        surface = SurfaceHenneberg.from_nphi_ntheta(nphi=12, ntheta=12)
+        fixed = CurveSurfaceDistance(curves, surface, 0.5, surface_derivatives=False)
+        self.assertGreater(fixed.J(), 0.)
+        self.assertTrue(np.all(np.isfinite(fixed.dJ())))
+        with self.assertRaisesRegex(NotImplementedError, r'SurfaceHenneberg.*dgamma_by_dcoeff_vjp.*surface_derivatives=False'):
+            CurveSurfaceDistance(curves, surface, 0.5, surface_derivatives=True)
 
     def test_linking_number(self):
         for downsample in [1, 2, 5]:
