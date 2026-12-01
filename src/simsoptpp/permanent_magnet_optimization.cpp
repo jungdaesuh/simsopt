@@ -4,6 +4,7 @@
 #include "vec3dsimd.h"
 #include "xtensor/misc/xsort.hpp"
 #include "xtensor/views/xview.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -96,9 +97,17 @@ double find_max_alphaf(double x1, double x2, double x3, double p1, double p2, do
     return alphaf_plus;
 }
 
-// print out all the possible loss terms in the objective function
-// and record histories of the dipole moments, objective values, etc.
-void print_MwPGP(Array& A_obj, Array& b_obj, Array& x_k1, Array& m_proxy, Array& m_maxima, Array& m_history, Array& objective_history, Array& R2_history, int print_iter, int k, double nu, double reg_l0, double reg_l1, double reg_l2)
+// Iteration zero and the final iteration are both sampled, even if the last
+// iteration falls between regular samples.
+static std::int64_t scheduled_history_records(int iterations, std::int64_t interval)
+{
+    if (iterations == 0) return 0;
+    const std::int64_t last = iterations - 1;
+    return 1 + last / interval + (last % interval != 0);
+}
+
+// Record the loss terms and dipoles, and optionally print a progress row.
+static void record_MwPGP(Array& A_obj, Array& b_obj, Array& x_k1, Array& m_proxy, Array& m_maxima, Array& m_history, Array& objective_history, Array& R2_history, int print_iter, int k, double nu, double reg_l0, double reg_l1, double reg_l2, bool verbose)
 {
     int ngrid = A_obj.shape(0);
     int N = m_maxima.shape(0);
@@ -144,7 +153,8 @@ void print_MwPGP(Array& A_obj, Array& b_obj, Array& x_k1, Array& m_proxy, Array&
     cost = R2 + N2 + L2;
     objective_history(print_iter) = cost;
     R2_history(print_iter) = R2;
-    printf("%d ... %.2e ... %.2e ... %.2e ... %.2e ... %.2e ... %.2e \n", k, R2, N2, L2, L1, L0, cost);
+    if (verbose)
+        printf("%d ... %.2e ... %.2e ... %.2e ... %.2e ... %.2e ... %.2e \n", k, R2, N2, L2, L1, L0, cost);
 }
 
 // Run the MwPGP algorithm for solving the convex part of
@@ -155,6 +165,11 @@ void print_MwPGP(Array& A_obj, Array& b_obj, Array& x_k1, Array& m_proxy, Array&
 // strong curvature. Applied Mathematics and Computation 247 (2014): 848-864.
 std::tuple<Array, Array, Array, Array> MwPGP_algorithm(Array& A_obj, Array& b_obj, Array& ATb, Array& m_proxy, Array& m0, Array& m_maxima, double alpha, double nu, double epsilon, double reg_l0, double reg_l1, double reg_l2, int max_iter, double min_fb, bool verbose)
 {
+    if (max_iter < 0)
+        throw std::invalid_argument("max_iter must be non-negative");
+    const int print_interval = std::max(1, int(max_iter / 5.0));
+    const int history_capacity = std::max<std::int64_t>(21, scheduled_history_records(max_iter, print_interval));
+
     // Needs ATb in shape (N, 3)
     int ngrid = A_obj.shape(0);
     int N = ATb.shape(0);
@@ -173,10 +188,11 @@ std::tuple<Array, Array, Array, Array> MwPGP_algorithm(Array& A_obj, Array& b_ob
     Array x_k1 = m0;
     Array x_k_prev;
 
-    // record the history of the algorithm iterations
-    Array m_history = xt::zeros<double>({N, 3, 21});
-    Array objective_history = xt::zeros<double>({21});
-    Array R2_history = xt::zeros<double>({21});
+    Array m_history = xt::zeros<double>({N, 3, history_capacity});
+    Array objective_history = xt::zeros<double>({history_capacity});
+    Array R2_history = xt::zeros<double>({history_capacity});
+    if (max_iter == 0)
+        return std::make_tuple(objective_history, R2_history, m_history, x_k1);
 
     // Add contribution from relax-and-split term
     Array ATb_rs = ATb + m_proxy / nu;
@@ -304,31 +320,65 @@ std::tuple<Array, Array, Array, Array> MwPGP_algorithm(Array& A_obj, Array& b_ob
             }
         }
 
-	// fairly convoluted way to print every ~ max_iter / 20 iterations
-        if (verbose && ((k % (int(max_iter / 5.0)) == 0) || k == 0 || k == max_iter - 1)) {
-	    print_MwPGP(A_obj, b_obj, x_k1, m_proxy, m_maxima, m_history, objective_history, R2_history, print_iter, k, nu, reg_l0, reg_l1, reg_l2);
-	    if (R2_history(print_iter) < min_fb) break;
-            print_iter += 1;
-	}
+        if (k % print_interval == 0 || k == max_iter - 1) {
+            record_MwPGP(A_obj, b_obj, x_k1, m_proxy, m_maxima, m_history, objective_history, R2_history, print_iter, k, nu, reg_l0, reg_l1, reg_l2, verbose);
+            if (R2_history(print_iter++) < min_fb) break;
+        }
 
 	// check if converged
 	x_sum = 0;
-#pragma omp parallel for
+#pragma omp parallel for reduction(+: x_sum)
         for (int i = 0; i < N; ++i) {
             for (int ii = 0; ii < 3; ++ii) {
                 x_sum += abs(x_k1(i, ii) - x_k_prev(i, ii));
 	    }
 	}
-	if (x_sum < epsilon) {
-            printf("MwPGP algorithm ended early, at iteration %d\n", k);
-	    break;
-	}
+        if (x_sum < epsilon) {
+            if (verbose)
+                printf("MwPGP algorithm ended early, at iteration %d\n", k);
+            break;
+        }
     }
     return std::make_tuple(objective_history, R2_history, m_history, x_k1);
 }
 
 
-// fairly convoluted way to print every ~ K / nhistory iterations
+static std::int64_t GPMO_print_interval(int K, int nhistory)
+{
+    return std::max<std::int64_t>(1, K / nhistory);
+}
+
+// Allow a starting record plus either a magnet-limit record or the stop
+// test's read at num_nonzeros(print_iter) (`scheduled + 1` records total,
+// with 1 initial + `scheduled` verbose loop records). Keep at least
+// `nhistory + 2` slots for legacy padded shapes on quiet runs.
+static int GPMO_history_capacity(int K, int nhistory, bool verbose)
+{
+    if (K < 0)
+        throw std::invalid_argument("K must be non-negative");
+    if (nhistory < 1)
+        throw std::invalid_argument("nhistory must be at least 1");
+    const auto scheduled = verbose ? scheduled_history_records(K, GPMO_print_interval(K, nhistory)) : 0;
+    const auto capacity = std::max<std::int64_t>(nhistory, scheduled) + 2;
+    if (capacity > std::numeric_limits<int>::max())
+        throw std::length_error("GPMO history of " + std::to_string(capacity)
+            + " records does not fit in an int");
+    return static_cast<int>(capacity);
+}
+
+static void trim_GPMO_history(int history_length, Array& objective_history,
+                              Array& Bn_history, Array& m_history, Array* num_nonzeros = nullptr)
+{
+    if (static_cast<std::size_t>(history_length) >= objective_history.size()) return;
+    auto records = xt::range(0, history_length);
+    objective_history = Array(xt::view(objective_history, records));
+    Bn_history = Array(xt::view(Bn_history, records));
+    m_history = Array(xt::view(m_history, xt::all(), xt::all(), records));
+    if (num_nonzeros)
+        *num_nonzeros = Array(xt::view(*num_nonzeros, records));
+}
+
+// Record and print a sample of the greedy solution.
 void print_GPMO(int k, int ngrid, int& print_iter, Array& x, double* Aij_mj_ptr, Array& objective_history, Array& Bn_history, Array& m_history, double mmax_sum, double* normal_norms_ptr) 
 {	
     int N = x.shape(0);
@@ -383,6 +433,11 @@ Array connectivity_matrix(Array& dipole_grid_xyz, int Nadjacent)
 // two nearby, oppositely oriented magnets. 
 std::tuple<Array, Array, Array, Array, Array> GPMO_backtracking(Array& A_obj, Array& b_obj, Array& mmax, Array& normal_norms, int K, bool verbose, int nhistory, int backtracking, Array& dipole_grid_xyz, int single_direction, int Nadjacent, int max_nMagnets)
 {
+    if (backtracking < 1)
+        throw std::invalid_argument("backtracking must be at least 1");
+    const int history_capacity = GPMO_history_capacity(K, nhistory, verbose);
+    const auto print_interval = GPMO_print_interval(K, nhistory);
+
     int ngrid = A_obj.shape(1);
     int N = int(A_obj.shape(0) / 3);
     int N3 = 3 * N;
@@ -392,9 +447,9 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_backtracking(Array& A_obj, Ar
     Array x = xt::zeros<double>({N, 3});
 
     // record the history of the algorithm iterations
-    Array m_history = xt::zeros<double>({N, 3, nhistory + 1});
-    Array objective_history = xt::zeros<double>({nhistory + 1});
-    Array Bn_history = xt::zeros<double>({nhistory + 1});
+    Array m_history = xt::zeros<double>({N, 3, history_capacity});
+    Array objective_history = xt::zeros<double>({history_capacity});
+    Array Bn_history = xt::zeros<double>({history_capacity});
 
     // print out the names of the error columns
     if (verbose)
@@ -429,7 +484,7 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_backtracking(Array& A_obj, Ar
     // if using a single direction, increase j by 3 each iteration
     int j_update = 1;
     if (single_direction >= 0) j_update = 3;
-    Array num_nonzeros = xt::zeros<int>({nhistory + 1});
+    Array num_nonzeros = xt::zeros<int>({history_capacity});
     int num_nonzero = 0;
     int k = 0;
 
@@ -541,14 +596,16 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_backtracking(Array& A_obj, Ar
 	    }            
 	}
 
-	if (verbose && (((k % int(K / nhistory)) == 0) || k == 0 || k == K - 1)) {
+	if (verbose && (k % print_interval == 0 || k == K - 1)) {
             print_GPMO(k, ngrid, print_iter, x, Aij_mj_ptr, objective_history, Bn_history, m_history, mmax_sum, normal_norms_ptr);
 	    printf("Iteration = %d, Number of nonzero dipoles = %d\n", k, num_nonzero);
 
             // if stuck at some number of dipoles, break out of the loop
-            num_nonzeros(print_iter-1) = num_nonzero;
-            if (print_iter > 10 
-                && num_nonzeros(print_iter) == num_nonzeros(print_iter - 1) 
+            num_nonzeros(print_iter - 1) = num_nonzero;
+            // num_nonzeros(print_iter) is not written yet (zero), so this
+            // stops only a run with no magnets placed.
+            if (print_iter > 10
+                && num_nonzeros(print_iter) == num_nonzeros(print_iter - 1)
                 && num_nonzeros(print_iter) == num_nonzeros(print_iter - 2)) {
 
                 printf("Stopping iterations: number of nonzero dipoles "
@@ -563,6 +620,7 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_backtracking(Array& A_obj, Ar
 
             print_GPMO(k, ngrid, print_iter, x, Aij_mj_ptr, objective_history, 
                 Bn_history, m_history, mmax_sum, normal_norms_ptr);
+            num_nonzeros(print_iter - 1) = num_nonzero;
 	    printf("Iteration = %d, Number of nonzero dipoles = %d\n", k, 
 	        num_nonzero);
 	    
@@ -579,6 +637,8 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_backtracking(Array& A_obj, Ar
         }
     }
 
+    trim_GPMO_history(std::max(nhistory + 1, print_iter),
+                      objective_history, Bn_history, m_history, &num_nonzeros);
     return std::make_tuple(objective_history, Bn_history, m_history, num_nonzeros, x);
 }
 
@@ -586,6 +646,9 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_backtracking(Array& A_obj, Ar
 // all at once each iteration. All of these dipoles are aligned in the same way by assumption 
 std::tuple<Array, Array, Array, Array> GPMO_multi(Array& A_obj, Array& b_obj, Array& mmax, Array& normal_norms, int K, bool verbose, int nhistory, Array& dipole_grid_xyz, int single_direction, int Nadjacent)
 {
+    const int history_capacity = GPMO_history_capacity(K, nhistory, verbose);
+    const auto print_interval = GPMO_print_interval(K, nhistory);
+
     int ngrid = A_obj.shape(1);
     int N = int(A_obj.shape(0) / 3);
     int N3 = 3 * N;
@@ -594,9 +657,9 @@ std::tuple<Array, Array, Array, Array> GPMO_multi(Array& A_obj, Array& b_obj, Ar
     Array x = xt::zeros<double>({N, 3});
 
     // record the history of the algorithm iterations
-    Array m_history = xt::zeros<double>({N, 3, nhistory + 1});
-    Array objective_history = xt::zeros<double>({nhistory + 1});
-    Array Bn_history = xt::zeros<double>({nhistory + 1});
+    Array m_history = xt::zeros<double>({N, 3, history_capacity});
+    Array objective_history = xt::zeros<double>({history_capacity});
+    Array Bn_history = xt::zeros<double>({history_capacity});
 
     // print out the names of the error columns
     if (verbose)
@@ -708,28 +771,13 @@ std::tuple<Array, Array, Array, Array> GPMO_multi(Array& A_obj, Array& b_obj, Ar
 	        R2s[N3 + 3 * cj + j] = 1e50;
 	    }
 	}
-	if (verbose && (((k % int(K / nhistory)) == 0) || k == 0 || k == K - 1)) {
+	if (verbose && (k % print_interval == 0 || k == K - 1)) {
             print_GPMO(k, ngrid, print_iter, x, Aij_mj_ptr, objective_history, Bn_history, m_history, mmax_sum, normal_norms_ptr);
 	}
     }
+    trim_GPMO_history(std::max(nhistory + 1, print_iter),
+                      objective_history, Bn_history, m_history);
     return std::make_tuple(objective_history, Bn_history, m_history, x);
-}
-
-// History records GPMO_ArbVec_backtracking can need: the initial one, one per
-// verbose print (every K / nhistory iterations and the last; needs
-// 1 <= nhistory <= K), one at a magnet-limit stop, and the stop test's read
-// one past the last verbose record. At least nhistory + 2.
-static int GPMO_ArbVec_history_capacity(int K, int nhistory, bool verbose)
-{
-    std::int64_t capacity = std::int64_t(nhistory) + 2;
-    if (verbose && K > 0) {
-        std::int64_t print_interval = K / nhistory;
-        capacity = std::max(capacity, (K + print_interval - 2) / print_interval + 3);
-    }
-    if (capacity > std::numeric_limits<int>::max())
-        throw std::length_error("GPMO history of " + std::to_string(capacity)
-            + " records does not fit in an int");
-    return int(capacity);
 }
 
 // Variant of the GPMO algorithm for solving the permanent magnet optimization 
@@ -753,6 +801,11 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_ArbVec_backtracking(
     Array& dipole_grid_xyz, int Nadjacent, double thresh_angle, 
     int max_nMagnets, Array& x_init)
 {
+    if (backtracking < 1)
+        throw std::invalid_argument("backtracking must be at least 1");
+    const int history_capacity = GPMO_history_capacity(K, nhistory, verbose);
+    const auto print_interval = GPMO_print_interval(K, nhistory);
+
     int ngrid = A_obj.shape(1);
     int nPolVecs = pol_vectors.shape(1);
     int N = int(A_obj.shape(0) / 3);
@@ -765,9 +818,6 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_ArbVec_backtracking(
     vector<int> x_vec(N);
     vector<int> x_sign(N);
 
-    // record the history of the algorithm iterations; trimmed to
-    // nhistory + 2 records on return when the run fits in that
-    int history_capacity = GPMO_ArbVec_history_capacity(K, nhistory, verbose);
     Array m_history = xt::zeros<double>({N, 3, history_capacity});
     Array objective_history = xt::zeros<double>({history_capacity});
     Array Bn_history = xt::zeros<double>({history_capacity});
@@ -968,7 +1018,7 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_ArbVec_backtracking(
             printf("Backtracking: %d wyrms removed\n", wyrm_sum);
         }
 
-	if (verbose && (((k % int(K / nhistory)) == 0) || k == 0 || k == K - 1)) {
+	if (verbose && (k % print_interval == 0 || k == K - 1)) {
             print_GPMO(k, ngrid, print_iter, x, Aij_mj_ptr, objective_history, 
                        Bn_history, m_history, mmax_sum, normal_norms_ptr);
 	    printf("Iteration = %d, Number of nonzero dipoles = %d\n", 
@@ -978,11 +1028,11 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_ArbVec_backtracking(
             //thresh_angle = thresh_angle + M_PI / 720.0;
             
             // if stuck at some number of dipoles, break out of the loop
-            num_nonzeros(print_iter-1) = num_nonzero;
+            num_nonzeros(print_iter - 1) = num_nonzero;
             // num_nonzeros(print_iter) is not written yet (zero), so this
-            // stops only a run with no magnets placed
-            if (print_iter > 10 
-                && num_nonzeros(print_iter) == num_nonzeros(print_iter - 1) 
+            // stops only a run with no magnets placed.
+            if (print_iter > 10
+                && num_nonzeros(print_iter) == num_nonzeros(print_iter - 1)
                 && num_nonzeros(print_iter) == num_nonzeros(print_iter - 2)) {
 
                 printf("Stopping iterations: number of nonzero dipoles "
@@ -997,6 +1047,7 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_ArbVec_backtracking(
 
             print_GPMO(k, ngrid, print_iter, x, Aij_mj_ptr, objective_history, 
                        Bn_history, m_history, mmax_sum, normal_norms_ptr);
+            num_nonzeros(print_iter - 1) = num_nonzero;
 	    printf("Iteration = %d, Number of nonzero dipoles = %d\n", 
                    k, num_nonzero);
 
@@ -1014,13 +1065,8 @@ std::tuple<Array, Array, Array, Array, Array> GPMO_ArbVec_backtracking(
 
     }
 
-    int history_length = std::max(nhistory + 2, print_iter);
-    if (history_length < history_capacity) {
-        objective_history = xt::view(objective_history, xt::range(0, history_length));
-        Bn_history = xt::view(Bn_history, xt::range(0, history_length));
-        m_history = xt::view(m_history, xt::all(), xt::all(), xt::range(0, history_length));
-        num_nonzeros = xt::view(num_nonzeros, xt::range(0, history_length));
-    }
+    trim_GPMO_history(std::max(nhistory + 2, print_iter),
+                      objective_history, Bn_history, m_history, &num_nonzeros);
     return std::make_tuple(objective_history, Bn_history, m_history, 
                            num_nonzeros, x);
 }
@@ -1161,6 +1207,9 @@ void initialize_GPMO_ArbVec(Array& x_init, Array& pol_vectors,
 // m_maxima since we are assuming all ones in m.
 std::tuple<Array, Array, Array, Array> GPMO_ArbVec(Array& A_obj, Array& b_obj, Array& mmax, Array& normal_norms, Array& pol_vectors, int K, bool verbose, int nhistory)
 {
+    const int history_capacity = GPMO_history_capacity(K, nhistory, verbose);
+    const auto print_interval = GPMO_print_interval(K, nhistory);
+
     int ngrid = A_obj.shape(1);
     int nPolVecs = pol_vectors.shape(1);
     int N = int(A_obj.shape(0) / 3);
@@ -1171,9 +1220,9 @@ std::tuple<Array, Array, Array, Array> GPMO_ArbVec(Array& A_obj, Array& b_obj, A
     Array x = xt::zeros<double>({N, 3});
 
     // record the history of the algorithm iterations
-    Array m_history = xt::zeros<double>({N, 3, nhistory + 1});
-    Array objective_history = xt::zeros<double>({nhistory + 1});
-    Array Bn_history = xt::zeros<double>({nhistory + 1});
+    Array m_history = xt::zeros<double>({N, 3, history_capacity});
+    Array objective_history = xt::zeros<double>({history_capacity});
+    Array Bn_history = xt::zeros<double>({history_capacity});
 
     // print out the names of the error columns
     if (verbose)
@@ -1263,10 +1312,12 @@ std::tuple<Array, Array, Array, Array> GPMO_ArbVec(Array& A_obj, Array& b_obj, A
 	    R2s[NNp + skj[k]*nPolVecs + m] = 1e50;
         }
 
-	if (verbose && (((k % int(K / nhistory)) == 0) || k == 0 || k == K - 1)) {
+	if (verbose && (k % print_interval == 0 || k == K - 1)) {
             print_GPMO(k, ngrid, print_iter, x, Aij_mj_ptr, objective_history, Bn_history, m_history, mmax_sum, normal_norms_ptr);
 	}
     }
+    trim_GPMO_history(std::max(nhistory + 1, print_iter),
+                      objective_history, Bn_history, m_history);
     return std::make_tuple(objective_history, Bn_history, m_history, x);
 }
 
@@ -1275,6 +1326,9 @@ std::tuple<Array, Array, Array, Array> GPMO_ArbVec(Array& A_obj, Array& b_obj, A
 // The A matrix should be rescaled by m_maxima since we are assuming all ones in m.
 std::tuple<Array, Array, Array, Array> GPMO_baseline(Array& A_obj, Array& b_obj, Array& mmax, Array& normal_norms, int K, bool verbose, int nhistory, int single_direction) 
 {
+    const int history_capacity = GPMO_history_capacity(K, nhistory, verbose);
+    const auto print_interval = GPMO_print_interval(K, nhistory);
+
     int ngrid = A_obj.shape(1);
     int N = int(A_obj.shape(0) / 3);
     int N3 = 3 * N;
@@ -1283,9 +1337,9 @@ std::tuple<Array, Array, Array, Array> GPMO_baseline(Array& A_obj, Array& b_obj,
     Array x = xt::zeros<double>({N, 3});
 
     // record the history of the algorithm iterations
-    Array m_history = xt::zeros<double>({N, 3, nhistory + 1});
-    Array objective_history = xt::zeros<double>({nhistory + 1});
-    Array Bn_history = xt::zeros<double>({nhistory + 1});
+    Array m_history = xt::zeros<double>({N, 3, history_capacity});
+    Array objective_history = xt::zeros<double>({history_capacity});
+    Array Bn_history = xt::zeros<double>({history_capacity});
 
     // print out the names of the error columns
     if (verbose)
@@ -1362,9 +1416,11 @@ std::tuple<Array, Array, Array, Array> GPMO_baseline(Array& A_obj, Array& b_obj,
 	    R2s[N3 + 3 * skj[k] + j] = 1e50;
         }
 
-	if (verbose && (((k % int(K / nhistory)) == 0) || k == 0 || k == K - 1)) {
+	if (verbose && (k % print_interval == 0 || k == K - 1)) {
             print_GPMO(k, ngrid, print_iter, x, Aij_mj_ptr, objective_history, Bn_history, m_history, mmax_sum, normal_norms_ptr);
 	}
     }
+    trim_GPMO_history(std::max(nhistory + 1, print_iter),
+                      objective_history, Bn_history, m_history);
     return std::make_tuple(objective_history, Bn_history, m_history, x);
 }
