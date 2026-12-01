@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import numpy as np
 from scipy.optimize import OptimizeResult
-from simsopt.field.coil import coils_via_symmetries
+from simsopt.field.coil import Coil, Current, coils_via_symmetries
 from simsopt.geo.boozersurface import BoozerSurface, boozer_surface_residual
 from simsopt.field.biotsavart import BiotSavart
 from simsopt.geo import SurfaceXYZTensorFourier, SurfaceRZFourier
@@ -807,6 +807,43 @@ class BoozerSurfaceTests(unittest.TestCase):
             self.assertTrue(res['success'])
             solutions.append(s.get_dofs())
         np.testing.assert_array_equal(*solutions)
+
+    def test_shared_biotsavart_toroidal_flux_syncs_full_grid(self):
+        """Successful solves restore BiotSavart evaluation points from a shared ToroidalFlux slice."""
+        ls_cases = [
+            ('minimize_boozer_penalty_constraints_newton', {'constraint_weight': 100., 'weight_inv_modB': False, 'maxiter': 20}),
+            ('minimize_boozer_exact_constraints_newton', {'lm': [0., 0.], 'maxiter': 20}),
+            ('minimize_boozer_penalty_constraints_ls', {'constraint_weight': 100., 'weight_inv_modB': False, 'method': 'manual', 'maxiter': 20}),
+        ]
+        for method, kwargs in ls_cases:
+            with self.subTest(method=method):
+                bs, base = get_boozer_surface(label='ToroidalFlux', boozer_type='ls', converge=True)
+                s = base.surface
+                flux = ToroidalFlux(s, bs)
+                boozer = BoozerSurface(bs, s, flux, base.targetlabel, constraint_weight=100.,
+                                       options={'weight_inv_modB': False})
+                # Force a genuine solve step so ToroidalFlux moves bs onto the 1D slice mid-solve.
+                res = getattr(boozer, method)(iota=base.res['iota'] + 1e-4, G=base.res['G'], tol=1e-10, **kwargs)
+                self.assertTrue(res['success'])
+                np.testing.assert_array_equal(bs.get_points_cart(), s.gamma().reshape((-1, 3)))
+
+        with self.subTest(method='solve_residual_equation_exactly_newton'):
+            bs, base = get_boozer_surface(label='ToroidalFlux', boozer_type='exact', converge=True)
+            s = base.surface
+            flux = ToroidalFlux(s, bs)
+            boozer = BoozerSurface(bs, s, flux, base.targetlabel)
+            res = boozer.solve_residual_equation_exactly_newton(
+                tol=1e-10, maxiter=20, iota=base.res['iota'] + 1e-4, G=base.res['G'])
+            self.assertTrue(res['success'])
+            np.testing.assert_array_equal(bs.get_points_cart(), s.gamma().reshape((-1, 3)))
+
+    def test_run_code_requires_fixed_composite_coil_currents_when_g_is_none(self):
+        """run_code(..., G=None) checks the full current lineage, not only top-level fixed flags."""
+        bs, base = get_boozer_surface(label='Volume', boozer_type='exact', optimize_G=False, converge=False)
+        coils = [Coil(bs.coils[0].curve, 1.0 * Current(bs.coils[0].current.get_value())), *bs.coils[1:]]
+        boozer = BoozerSurface(BiotSavart(coils), base.surface, base.label, base.targetlabel)
+        with self.assertRaises(AssertionError):
+            boozer.run_code(-0.406, G=None)
 
     def test_boozer_surface_quadpoints(self):
         """ 

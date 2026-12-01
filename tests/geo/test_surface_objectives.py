@@ -496,6 +496,35 @@ class BoozerResidualTests(unittest.TestCase):
                 self.assertGreater(abs(df(bs.x) @ direction), 1e-2)
                 taylor_test1(f, df, bs.x, epsilons=np.power(2., -np.asarray(range(13, 19))), direction=direction)
 
+    def test_boozerresidual_free_label_only_coil_currents_with_internal_g(self):
+        """Free label-only coil currents work with G=None and match BoozerResidual.dJ()."""
+        bs, base = get_boozer_surface(label='ToroidalFlux', boozer_type='ls', optimize_G=False, converge=False)
+        s = base.surface
+        coil = bs.coils[0]
+        bs.fix_all()
+        current = Current(coil.current.get_value() / 1e6)
+        flux_field = BiotSavart([Coil(coil.curve, 1e6 * current), *bs.coils[1:]])
+        label = ToroidalFlux(s, flux_field)
+        boozer = BoozerSurface(bs, s, label, label.J(), constraint_weight=100.,
+                               options={'weight_inv_modB': False, 'newton_tol': 1e-11, 'bfgs_tol': 1e-10})
+        res = boozer.run_code(-0.406, G=None)
+        self.assertTrue(res['success'])
+
+        br = BoozerResidual(boozer, bs)
+        x0 = br.x.copy()
+        self.assertEqual(x0.size, 1)
+
+        def f(dofs):
+            br.x = dofs
+            return br.J()
+
+        def df(dofs):
+            br.x = dofs
+            return br.dJ()
+
+        self.assertGreater(abs(df(x0)[0]), 1e-8)
+        taylor_test1(f, df, x0, epsilons=np.power(2., -np.arange(4, 10)), direction=np.ones_like(x0))
+
 
 class LabelTests(unittest.TestCase):
     def test_label_surface_derivative1(self):

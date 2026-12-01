@@ -249,7 +249,7 @@ class BoozerSurface(Optimizable):
 
         Args:
             iota (float): Guess for value of rotational transform on the surface.
-            G (float, Optional): Guess for value of G on surface, defaults to None. Note that if None is used, then the coil currents must be fixed.
+            G (float, Optional): Guess for value of G on surface, defaults to None. Note that if None is used, the currents of ``self.biotsavart``'s coils must be fixed.
         
         Returns:
             dict: A dictionary containing the results of the optimization. The dictionary contains the following keys in addition
@@ -269,7 +269,7 @@ class BoozerSurface(Optimizable):
 
         # for coil optimizations, the gradient calculations of the objective assume that the coil currents are fixed when G is None.
         if G is None:
-            assert np.all([c.current.dofs.all_fixed() for c in self.biotsavart.coils])
+            assert all(opt.dofs.all_fixed() for c in self.biotsavart.coils for opt in c.current.unique_dof_lineage)
 
         # BoozerExact default solver
         if self.boozer_type == 'exact':
