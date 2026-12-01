@@ -11,6 +11,7 @@ from simsopt.geo.curverzfourier import CurveRZFourier
 from simsopt.geo.curveobjectives import CurveLength, LpCurveCurvature, \
     LpCurveTorsion, CurveCurveDistance, ArclengthVariation, \
     MeanSquaredCurvature, CurveSurfaceDistance, LinkingNumber
+from simsopt.geo.surfacehenneberg import SurfaceHenneberg
 from simsopt.geo.surfacerzfourier import SurfaceRZFourier
 from simsopt.configs.zoo import get_data
 from simsopt._core.json import GSONDecoder, GSONEncoder, SIMSON
@@ -376,17 +377,78 @@ class Testing(unittest.TestCase):
         curves = [c.curve for c in get_data("ncsx", coil_order=10)[4].coils]
         surface = SurfaceRZFourier.from_nphi_ntheta(nfp=3, nphi=32, ntheta=32, ntor=0)
         surface.set('rc(0,0)', 1.6)
+        for options in ({}, {'surface_derivatives': True}):
+            with self.subTest(**options):
+                surface.set('rc(1,0)', 0.2)
+                surface.set('zs(1,0)', 0.2)
+                J = CurveSurfaceDistance(curves, surface, 0.1, **options)
+                self.assertEqual(J.J(), 0.)
+                surface.set('rc(1,0)', 0.3)
+                surface.set('zs(1,0)', 0.3)
+                fresh = CurveSurfaceDistance(curves, surface, 0.1, **options)
+                self.assertGreater(fresh.J(), 0.)
+                # candidates may come in another order, which changes the sum by rounding
+                np.testing.assert_allclose(J.J(), fresh.J(), rtol=1e-13, atol=0)
+                np.testing.assert_allclose(J.dJ(), fresh.dJ(), rtol=1e-13, atol=0)
+
+    def test_curve_surface_distance_surface_derivative(self):
+        """The derivative in the surface dofs, opt-in, passes a Taylor test."""
+        base_curves, _, _, _, bs = get_data("ncsx", coil_order=10)
+        curves = [c.curve for c in bs.coils]
+        surface = SurfaceRZFourier.from_nphi_ntheta(nfp=3, nphi=32, ntheta=32, ntor=0)
+        surface.set('rc(0,0)', 1.6)
         surface.set('rc(1,0)', 0.2)
         surface.set('zs(1,0)', 0.2)
-        J = CurveSurfaceDistance(curves, surface, 0.1)
-        self.assertEqual(J.J(), 0.)
-        surface.set('rc(1,0)', 0.3)
-        surface.set('zs(1,0)', 0.3)
-        fresh = CurveSurfaceDistance(curves, surface, 0.1)
-        self.assertGreater(fresh.J(), 0.)
-        # candidates may come in another order, which changes the sum by rounding
-        np.testing.assert_allclose(J.J(), fresh.J(), rtol=1e-13, atol=0)
-        np.testing.assert_allclose(J.dJ(), fresh.dJ(), rtol=1e-13, atol=0)
+        curve_names = [name for c in base_curves for name in c.dof_names]
+        self.assertEqual(CurveSurfaceDistance(curves, surface, 1.0).dof_names, curve_names)
+        # 5 m exceeds every coil-surface distance, so J is smooth along h
+        J = CurveSurfaceDistance(curves, surface, 5.0, surface_derivatives=True)
+        self.assertEqual(J.dof_names, curve_names + surface.dof_names)
+        x = surface.x
+        h = 1e-2 * np.random.default_rng(0).random(x.size)
+        deriv = np.sum(J.dJ(partials=True)(surface) * h)
+        self.assertGreater(np.abs(deriv), 1e-10)
+        err = np.inf
+        for i in range(1, 8):
+            eps = 0.5**i
+            surface.x = x + eps * h
+            Jp = float(J.J())
+            surface.x = x - eps * h
+            Jm = float(J.J())
+            err_new = np.abs((Jp - Jm) / (2 * eps) - deriv)
+            self.assertLess(err_new, 0.3 * err)
+            err = err_new
+
+        surface.x = x
+        expected_surf_partial = np.array(J.dJ(partials=True).data[surface], copy=True)
+        expected_curve_only = CurveSurfaceDistance(curves, surface, 5.0).dJ()
+        surface.fix_all()
+        np.testing.assert_allclose(J.dJ(partials=True).data[surface], expected_surf_partial)
+        np.testing.assert_allclose(J.dJ(), expected_curve_only)
+        surface.unfix_all()
+
+        J_rt = json.loads(json.dumps(SIMSON(J), cls=GSONEncoder), cls=GSONDecoder)
+        self.assertTrue(J_rt.surface_derivatives)
+        np.testing.assert_allclose(J_rt.J(), J.J())
+        np.testing.assert_allclose(J_rt.dJ(), J.dJ())
+
+        g0, l0 = curves[0].gamma(), curves[0].gammadash()
+        gs, ns = surface.gamma().reshape((-1, 3)), surface.normal().reshape((-1, 3))
+        dg, dl = J.dJ_dcurve(g0, l0, gs, ns)
+        np.testing.assert_allclose(J.dJ_dgamma(g0, l0, gs, ns), dg)
+        np.testing.assert_allclose(J.dJ_dlc(g0, l0, gs, ns), dl)
+        np.testing.assert_allclose(J.dJ_dgamma(gammac=g0, lc=l0, gammas=gs, ns=ns), dg)
+        np.testing.assert_allclose(J.dJ_dlc(gammac=g0, lc=l0, gammas=gs, ns=ns), dl)
+
+    def test_curve_surface_distance_henneberg_fixed_only(self):
+        """Henneberg geometry supports coil gradients and requires fixed-surface mode."""
+        curves = create_equally_spaced_curves(1, 1, False, R1=0.3, order=1, numquadpoints=16)
+        surface = SurfaceHenneberg.from_nphi_ntheta(nphi=12, ntheta=12)
+        fixed = CurveSurfaceDistance(curves, surface, 0.5, surface_derivatives=False)
+        self.assertGreater(fixed.J(), 0.)
+        self.assertTrue(np.all(np.isfinite(fixed.dJ())))
+        with self.assertRaisesRegex(NotImplementedError, r'SurfaceHenneberg.*dgamma_by_dcoeff_vjp.*surface_derivatives=False'):
+            CurveSurfaceDistance(curves, surface, 0.5, surface_derivatives=True)
 
     def test_linking_number(self):
         for downsample in [1, 2, 5]:
