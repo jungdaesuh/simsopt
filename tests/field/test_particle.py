@@ -1,5 +1,6 @@
 import unittest
 import logging
+from unittest.mock import Mock
 
 logging.basicConfig()
 
@@ -60,6 +61,46 @@ def validate_phi_hits(phi_hits, bfield, nphis):
             if not (hit_previous_phi or hit_same_phi or hit_stopping_criteria):
                 return False
     return True
+
+
+class SamplingTesting(unittest.TestCase):
+    def test_safetyfactor_controls_attempts(self):
+        """Check the attempt budget on grids where every proposal is accepted."""
+        gamma = np.arange(12).reshape((4, 3))
+        curve = Mock()
+        curve.incremental_arclength.return_value = np.ones(4)
+        curve.gamma.return_value = gamma
+        surface = Mock()
+        surface.normal.return_value = np.tile([0, 0, 1], (2, 2, 1))
+        surface.gamma.return_value = gamma.reshape((2, 2, 3))
+        self.addCleanup(np.random.set_state, np.random.get_state())
+
+        for draw, geometry in [(draw_uniform_on_curve, curve), (draw_uniform_on_surface, surface)]:
+            for make_rng in [np.random.default_rng, np.random.RandomState, None]:
+                for nsamples, factor, nattempts in [(3, 1, 3), (3, 1.5, 4), (0, 1, 0)]:
+                    with self.subTest(draw=draw.__name__, generator=make_rng, nsamples=nsamples, factor=factor):
+                        if make_rng is None:
+                            np.random.seed(23)
+                            rng, reference = None, np.random.RandomState(23)
+                        else:
+                            rng, reference = make_rng(23), make_rng(23)
+                        if make_rng is np.random.default_rng:
+                            proposed = reference.integers(0, len(gamma), size=nattempts)
+                        else:
+                            proposed = reference.randint(0, len(gamma), size=nattempts)
+                        reference.uniform(size=nattempts)
+
+                        xyz, _ = draw(geometry, nsamples, factor, randomgen=rng)
+                        np.testing.assert_array_equal(xyz, gamma[np.sort(proposed[:nsamples])])
+                        self.assertEqual((np.random if rng is None else rng).uniform(), reference.uniform())
+
+    def test_nonpositive_safetyfactor(self):
+        """Reject nonpositive attempt multipliers before sampling."""
+        for draw in (draw_uniform_on_curve, draw_uniform_on_surface):
+            for factor in (0, -1):
+                with self.subTest(draw=draw.__name__, factor=factor):
+                    with self.assertRaisesRegex(ValueError, "safetyfactor must be positive"):
+                        draw(Mock(), 3, safetyfactor=factor)
 
 
 class ParticleTracingTesting(unittest.TestCase):
