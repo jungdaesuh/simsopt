@@ -1,15 +1,22 @@
-"""JIT-compilable, float64 Biot-Savart magnetic field kernels."""
+"""JIT-compilable, float64 Biot-Savart magnetic field kernels and Optimizable wrapper."""
 
 from __future__ import annotations
 
+import copy
 from enum import Enum
-from functools import lru_cache
+from functools import lru_cache, partial
+import sys
+from typing import NoReturn
 
 import jax
 from jax import lax
 import jax.numpy as jnp
+import numpy as np
 
-from ._device import _device_context, ensure_x64, jit, to_device_f64
+from simsopt._core.json import GSONDecoder
+from simsopt._core.optimizable import Optimizable
+
+from ._device import _device_context, ensure_x64, jit, resolve_device, to_device_f64
 
 _MU0_OVER_4PI = 1e-7
 
@@ -274,3 +281,347 @@ def group_coil_data(gammas_list, gammadashs_list, currents_list):
         for indices in sorted(indices_by_nquad.values(), key=lambda grp: grp[0])
     ]
 
+
+@jit
+def _canonical_points_cyl(points_cyl: jax.Array) -> jax.Array:
+    two_pi = jnp.asarray(2.0 * np.pi, dtype=jnp.float64)
+    return points_cyl.at[:, 1].set(jnp.fmod(points_cyl[:, 1], two_pi))
+
+
+@jit
+def _cyl_to_cart(points_cyl: jax.Array) -> jax.Array:
+    r, phi, z = points_cyl[:, 0], points_cyl[:, 1], points_cyl[:, 2]
+    return jnp.stack((r * jnp.cos(phi), r * jnp.sin(phi), z), axis=1)
+
+
+@jit
+def _cart_to_cyl(points_cart: jax.Array) -> jax.Array:
+    x, y, z = points_cart[:, 0], points_cart[:, 1], points_cart[:, 2]
+    two_pi = jnp.asarray(2.0 * np.pi, dtype=jnp.float64)
+    phi = jnp.arctan2(y, x)
+    phi = jnp.where(phi < 0.0, phi + two_pi, phi)
+    return jnp.stack((jnp.sqrt(x * x + y * y), phi, z), axis=1)
+
+
+@jit
+def _cart_vectors_to_cyl(vectors: jax.Array, points_cyl: jax.Array) -> jax.Array:
+    phi = points_cyl[:, 1]
+    cos_phi, sin_phi = jnp.cos(phi), jnp.sin(phi)
+    return jnp.stack(
+        (
+            cos_phi * vectors[:, 0] + sin_phi * vectors[:, 1],
+            -sin_phi * vectors[:, 0] + cos_phi * vectors[:, 1],
+            vectors[:, 2],
+        ),
+        axis=1,
+    )
+
+
+@partial(jit, static_argnames=("integrand_key", "diff_mode", "batch_size"))
+def _per_group_unit_field(points, gammas, gammadashs, integrand_key, diff_mode, batch_size: int):
+    unit_current = jnp.ones((1,), dtype=jnp.float64)
+    kernel = _get_kernel(integrand_key, diff_mode)
+
+    def eval_one(coil_pair):
+        gamma, gammadash = coil_pair
+        return kernel(points, gamma[jnp.newaxis, ...], gammadash[jnp.newaxis, ...], unit_current)
+
+    if batch_size <= 0:
+        return jax.vmap(eval_one)((gammas, gammadashs))
+    return jax.lax.map(eval_one, (gammas, gammadashs), batch_size=batch_size)
+
+
+class JaxBiotSavart(Optimizable):
+    r"""Evaluate closed-coil Biot-Savart magnetic fields with JAX.
+
+    Batches ``simsopt.field.Coil`` geometry by quadrature count, computes in
+    ``float64`` on CPU or GPU, and caches outputs against point and coil state
+    through :class:`~simsopt._core.optimizable.Optimizable`. Does not subclass
+    ``simsoptpp.MagneticField``; field-line tracing, interpolation, and field
+    arithmetic remain on :class:`~simsopt.field.BiotSavart`.
+
+    Args:
+        coils (Sequence[Coil]): Closed filamentary coils with geometry in meters
+            and currents in amperes.
+        device (str, jax.Device, or None): Target JAX placement (``None``,
+            ``'cpu'``, ``'gpu'``, ``'cuda'``, or a ``jax.Device``).
+    """
+
+    def __init__(self, coils, device=None):
+        ensure_x64()
+        self._device = resolve_device(device)
+        self._coils = list(coils)
+        self._points_jax = None
+        self._points_cyl_jax = None
+        self._coil_groups = None
+        self._current_values = tuple(float(c.current.get_value()) for c in self._coils)
+        self._field_outputs: dict = {}
+        self.set_points(np.zeros((1, 3), dtype=np.float64))
+        Optimizable.__init__(self, x0=np.asarray([]), depends_on=self._coils)
+
+    @property
+    def coils(self):
+        """list[Coil]: Public copy of the coil list in original order."""
+        return list(self._coils)
+
+    def recompute_bell(self, parent=None) -> None:
+        """Invalidate cached coil geometry and field evaluations on coil changes.
+
+        Args:
+            parent (Optimizable | None): Optional upstream dependency triggering invalidation.
+        """
+        self._coil_groups = None
+        self._field_outputs.clear()
+
+    def _ensure_coil_groups(self):
+        curr_vals = tuple(float(c.current.get_value()) for c in self._coils)
+        if curr_vals != self._current_values:
+            self._coil_groups = None
+            self._field_outputs.clear()
+            self._current_values = curr_vals
+        if self._coil_groups is None:
+            gammas = [np.asarray(c.curve.gamma(), dtype=np.float64) for c in self._coils]
+            gammadashs = [np.asarray(c.curve.gammadash(), dtype=np.float64) for c in self._coils]
+            currents = [float(c.current.get_value()) for c in self._coils]
+            indices_by_nquad: dict[int, list[int]] = {}
+            for idx, gamma in enumerate(gammas):
+                indices_by_nquad.setdefault(gamma.shape[0], []).append(idx)
+            self._coil_groups = [
+                (
+                    to_device_f64(np.stack([gammas[i] for i in indices]), device=self._device, copy_array=False),
+                    to_device_f64(np.stack([gammadashs[i] for i in indices]), device=self._device, copy_array=False),
+                    to_device_f64(np.asarray([currents[i] for i in indices], dtype=np.float64), device=self._device, copy_array=False),
+                    indices,
+                )
+                for indices in sorted(indices_by_nquad.values(), key=lambda grp: grp[0])
+            ]
+            self._current_values = curr_vals
+        return self._coil_groups
+
+    def _require_points(self) -> jax.Array:
+        if self._points_jax is None:
+            raise RuntimeError(
+                f"{type(self).__name__} has no evaluation points after clear_points(); "
+                "call set_points() before evaluating it."
+            )
+        return self._points_jax
+
+    def set_points(self, points) -> JaxBiotSavart:
+        """Set Cartesian evaluation points and clear cached field outputs.
+
+        Args:
+            points (array-like): Cartesian points, shape ``(P, 3)``, in meters.
+
+        Returns:
+            JaxBiotSavart: ``self`` for method chaining.
+        """
+        pts = to_device_f64(points, device=self._device, copy_array=True)
+        if pts.ndim != 2 or pts.shape[1] != 3:
+            raise ValueError(f"Expected points of shape (P, 3), got {pts.shape}.")
+        self._points_jax = pts
+        self._points_cyl_jax = None
+        self._field_outputs.clear()
+        return self
+
+    def set_points_cart(self, points) -> JaxBiotSavart:
+        """Alias for :meth:`set_points` matching ``BiotSavart.set_points_cart``.
+
+        Args:
+            points (array-like): Cartesian points, shape ``(P, 3)``, in meters.
+
+        Returns:
+            JaxBiotSavart: ``self`` for method chaining.
+        """
+        return self.set_points(points)
+
+    def set_points_cyl(self, points_cyl) -> JaxBiotSavart:
+        """Set evaluation points in cylindrical ``(R, phi, Z)`` coordinates.
+
+        Args:
+            points_cyl (array-like): Cylindrical coordinates ``(R, phi, Z)``,
+                shape ``(P, 3)``, in meters and radians. Stored azimuthal angles
+                use ``fmod(phi, 2*pi)`` so on-axis evaluation preserves ``phi``.
+
+        Returns:
+            JaxBiotSavart: ``self`` for method chaining.
+        """
+        pts_cyl = to_device_f64(points_cyl, device=self._device, copy_array=True)
+        if pts_cyl.ndim != 2 or pts_cyl.shape[1] != 3:
+            raise ValueError(f"Expected cylindrical points of shape (P, 3), got {pts_cyl.shape}.")
+        with _device_context(self._device or pts_cyl):
+            canonical_cyl = _canonical_points_cyl(pts_cyl)
+            cart = _cyl_to_cart(canonical_cyl)
+        self._points_cyl_jax = canonical_cyl
+        self._points_jax = cart
+        self._field_outputs.clear()
+        return self
+
+    def get_points_cart_ref(self) -> jax.Array | None:
+        """Return the stored Cartesian point buffer, shape ``(P, 3)``, or ``None``."""
+        return self._points_jax
+
+    def get_points_cart(self) -> np.ndarray:
+        """Return a writable host copy of the Cartesian points, shape ``(P, 3)`` [m]."""
+        return np.array(jax.device_get(self._require_points()), dtype=np.float64, copy=True)
+
+    def _basis_points_cyl(self) -> jax.Array:
+        if self._points_cyl_jax is not None:
+            return self._points_cyl_jax
+        pts = self._require_points()
+        with _device_context(self._device or pts):
+            return _cart_to_cyl(pts)
+
+    def get_points_cyl(self) -> np.ndarray:
+        """Return a writable host copy of cylindrical ``(R, phi, Z)`` points, shape ``(P, 3)``."""
+        return np.array(jax.device_get(self._basis_points_cyl()), dtype=np.float64, copy=True)
+
+    def clear_points(self) -> None:
+        """Clear stored evaluation points and cached field outputs."""
+        self._points_jax = None
+        self._points_cyl_jax = None
+        self._field_outputs.clear()
+
+    def _eval_grouped(self, integrand_key, diff_mode, empty_tail: tuple[int, ...]):
+        points = self._require_points()
+        groups = self._ensure_coil_groups()
+        cache_key = (integrand_key, diff_mode)
+        if cache_key in self._field_outputs:
+            return self._field_outputs[cache_key]
+        if not groups:
+            result = to_device_f64(
+                np.zeros((points.shape[0],) + empty_tail, dtype=np.float64),
+                device=self._device or (points.device if isinstance(points.device, jax.Device) else None),
+            )
+        else:
+            kernel = _get_kernel(integrand_key, diff_mode)
+            with _device_context(self._device or points):
+                result = kernel(points, groups[0][0], groups[0][1], groups[0][2])
+                for gammas, gammadashs, currents, _indices in groups[1:]:
+                    result = _tree_add(result, kernel(points, gammas, gammadashs, currents))
+        self._field_outputs[cache_key] = result
+        return result
+
+    def B(self) -> jax.Array:
+        """Evaluate the Cartesian magnetic field :math:`\\mathbf{B}`, shape ``(P, 3)`` [T]."""
+        return self._eval_grouped(_Integrand.B, _DiffMode.VALUE, (3,))
+
+    def AbsB(self) -> jax.Array:
+        """Evaluate the magnetic-field magnitude :math:`|\\mathbf{B}|`, shape ``(P, 1)`` [T]."""
+        B_val = self.B()
+        with _device_context(self._device or B_val):
+            return jnp.linalg.norm(B_val, axis=1, keepdims=True)
+
+    def B_cyl(self) -> jax.Array:
+        """Evaluate cylindrical components ``(B_R, B_phi, B_Z)``, shape ``(P, 3)`` [T]."""
+        B_val = self.B()
+        pts_cyl = self._basis_points_cyl()
+        with _device_context(self._device or B_val):
+            return _cart_vectors_to_cyl(B_val, pts_cyl)
+
+    def _eval_per_coil_unit(self, integrand_key, diff_mode) -> list[jax.Array]:
+        points = self._require_points()
+        groups = self._ensure_coil_groups()
+        cache_key = ("per_coil", integrand_key, diff_mode)
+        cached = self._field_outputs.get(cache_key)
+        if cached is None:
+            per_coil: list[jax.Array | None] = [None] * len(self._coils)
+            with _device_context(self._device or points):
+                for gammas, gammadashs, _currents, indices in groups:
+                    group_out = _per_group_unit_field(
+                        points, gammas, gammadashs, integrand_key, diff_mode, COIL_CHUNK_SIZE
+                    )
+                    for pos, coil_idx in enumerate(indices):
+                        per_coil[coil_idx] = group_out[pos]
+            cached = tuple(per_coil)
+            self._field_outputs[cache_key] = cached
+        return list(cached)
+
+    def dB_by_dcoilcurrents(self, compute_derivatives: int = 0) -> list[jax.Array]:
+        """Return unit-current magnetic field :math:`\\partial_{I_c} \\mathbf{B}` per coil.
+
+        Args:
+            compute_derivatives (int): Compatibility parameter matching
+                ``BiotSavart.dB_by_dcoilcurrents``; unused.
+
+        Returns:
+            list[jax.Array]: One ``(P, 3)`` array in tesla per ampere for each
+                public coil, regardless of current value or scaling wrappers.
+        """
+        return self._eval_per_coil_unit(_Integrand.B, _DiffMode.VALUE)
+
+    def _add_child(self, child: Optimizable) -> None:
+        # Reject native field sums/scalings without importing simsopt.field (which pulls simsopt.geo).
+        mf_mod = sys.modules.get("simsopt.field.magneticfield")
+        if mf_mod is not None and isinstance(child, mf_mod.MagneticField):
+            self._unsupported_field_arithmetic(child)
+        super()._add_child(child)
+
+    def _unsupported_field_arithmetic(self, other=None) -> NoReturn:
+        raise TypeError(
+            "JaxBiotSavart does not support native field arithmetic (+, *, MagneticFieldSum); "
+            "combine fields in Python objectives or use simsopt.field.BiotSavart."
+        )
+
+    __add__ = _unsupported_field_arithmetic
+    __radd__ = _unsupported_field_arithmetic
+    __mul__ = _unsupported_field_arithmetic
+    __rmul__ = _unsupported_field_arithmetic
+
+    def as_dict(self, serial_objs_dict=None) -> dict:
+        """Serialize coil graph, device platform, and current evaluation points.
+
+        Args:
+            serial_objs_dict (dict | None): GSON shared-reference registry.
+
+        Returns:
+            dict: Serialized representation for SIMSOPT GSON output.
+        """
+        serialized = super().as_dict(serial_objs_dict=serial_objs_dict)
+        serialized["device"] = None if self._device is None else self._device.platform
+        serialized["points"] = None if self._points_jax is None else self.get_points_cart()
+        serialized["points_cyl"] = None if self._points_cyl_jax is None else self.get_points_cyl()
+        return serialized
+
+    @classmethod
+    def from_dict(cls, d, serial_objs_dict, recon_objs):
+        """Reconstruct ``JaxBiotSavart`` and its evaluation points from GSON.
+
+        Args:
+            d (dict): Serialized dictionary payload.
+            serial_objs_dict (dict): GSON shared-reference table.
+            recon_objs (dict): Cache of already reconstructed objects.
+
+        Returns:
+            JaxBiotSavart: Reconstructed field object with restored device and points.
+        """
+        decoder = GSONDecoder()
+        coils = decoder.process_decoded(d["coils"], serial_objs_dict, recon_objs)
+        field = cls(coils, device=d.get("device"))
+        points_cyl = (
+            None
+            if "points_cyl" not in d
+            else decoder.process_decoded(d["points_cyl"], serial_objs_dict, recon_objs)
+        )
+        if points_cyl is not None:
+            field.set_points_cyl(points_cyl)
+        else:
+            points = decoder.process_decoded(d["points"], serial_objs_dict, recon_objs)
+            if points is None:
+                field.clear_points()
+            else:
+                field.set_points(points)
+        return field
+
+    def _with_coils(self, coils) -> JaxBiotSavart:
+        field = type(self)(coils, device=self._device)
+        field._points_jax = self._points_jax
+        field._points_cyl_jax = self._points_cyl_jax
+        return field
+
+    def __copy__(self) -> JaxBiotSavart:
+        """Return a shallow copy sharing coils and current evaluation points."""
+        return self._with_coils(self._coils)
+
+    def __deepcopy__(self, memo) -> JaxBiotSavart:
+        """Deep-copy coils into a new ``JaxBiotSavart`` instance."""
+        return self._with_coils(copy.deepcopy(self._coils, memo))
