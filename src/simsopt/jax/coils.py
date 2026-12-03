@@ -26,6 +26,7 @@ from simsopt.geo.curve import RotatedCurve
 from simsopt.geo.curvexyzfourier import CurveXYZFourier, JaxCurveXYZFourier
 
 from ._device import (
+    _device_context,
     ensure_x64,
     jit,
     resolve_device,
@@ -33,14 +34,17 @@ from ._device import (
     to_device_f64,
     to_device_i32,
 )
+from .biotsavart import biot_savart_B
 
 __all__ = [
     "CoilModel",
     "CoilParams",
     "FourierCoilGroupModel",
+    "biot_savart_B_coils",
     "eval_coil_group",
     "eval_coils",
     "eval_coils_in_order",
+    "get_coils",
     "put_coils",
 ]
 
@@ -229,11 +233,13 @@ class CoilModel:
         coil_order: Original coil indices concatenated in group iteration order.
         max_deriv_order: Highest curve derivative order available (``1..3``).
         layout_signature: Hashable immutable signature of the native
-            ``Optimizable`` DOF layout keyed by coil-sequence position,
-            independent of ``Optimizable.name`` creation counters.
+            ``Optimizable`` DOF layout keyed by coil-sequence position, used to
+            validate :func:`get_coils` independently of ``Optimizable.name``
+            creation counters.
         owner_free_slices: Slot ranges into :attr:`CoilParams.free_dofs` for
             each shared curve/current owner, in first-occurrence order across
-            the coil sequence.
+            the coil sequence; used by :func:`get_coils` to remap free DOFs
+            into the target graph's owner order.
     """
 
     groups: tuple[FourierCoilGroupModel, ...]
@@ -896,3 +902,156 @@ def eval_coils_in_order(
         raise RuntimeError("Coil group mapping did not cover all coils.")
     return tuple(item for item in ordered if item is not None)
 
+
+@jit
+def _biot_savart_B_coils_jit(
+    points: jax.Array,
+    model: CoilModel,
+    params: CoilParams,
+) -> jax.Array:
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(
+            f"Expected points of shape (n_points, 3), got {points.shape}."
+        )
+    group_outputs = eval_coils(model, params)
+    if not group_outputs:
+        # Tie zero output to `points` so outer `jax.jit` preserves device placement.
+        return jax.lax.optimization_barrier(jnp.isfinite(points)).astype(jnp.float64) * 0.0
+    total_b = jnp.zeros((points.shape[0], 3), dtype=jnp.float64)
+    for group_eval in group_outputs:
+        gammas, gammadashs, currents = group_eval[:3]
+        total_b = total_b + biot_savart_B(points, gammas, gammadashs, currents)
+    return total_b
+
+
+def _infer_model_device(model: CoilModel, params: CoilParams) -> jax.Device | None:
+    candidates = [params.free_dofs, *(group.rotmat for group in model.groups[:1])]
+    for arr in candidates:
+        if not isinstance(arr, jax.core.Tracer) and isinstance(arr, jax.Array):
+            devices = arr.devices()
+            if len(devices) == 1:
+                return next(iter(devices))
+    return None
+
+
+def biot_savart_B_coils(
+    points: jax.Array | np.ndarray | Sequence[Sequence[float]],
+    model: CoilModel,
+    params: CoilParams,
+) -> jax.Array:
+    r"""Evaluate total Biot-Savart magnetic field (T) at Cartesian points.
+
+    .. math::
+        \mathbf{B}(\mathbf{x}) = \frac{\mu_0}{4\pi} \sum_{k=1}^{N_{\mathrm{coils}}}
+        I_k \frac{1}{Q_k} \sum_{q=0}^{Q_k - 1}
+        \frac{(\gamma_k(\theta_q) - \mathbf{x}) \times \gamma_k'(\theta_q)}
+        {\|\gamma_k(\theta_q) - \mathbf{x}\|^3}
+
+    Args:
+        points: Cartesian evaluation points (m) of shape ``(n_points, 3)``.
+            JAX-array inputs must already live on the same device as
+            ``(model, params)``; host NumPy arrays and Python sequences are
+            moved onto the model's device automatically.
+        model: Static/device coil model.
+        params: Differentiable coil parameters.
+
+    Returns:
+        Magnetic field array of shape ``(n_points, 3)`` in Tesla (T), ``float64``.
+    """
+    if isinstance(points, (jax.Array, jax.core.Tracer)):
+        pts = to_device_f64(points)
+    else:
+        pts = to_device_f64(points, device=_infer_model_device(model, params))
+    with _device_context(pts):
+        return _biot_savart_B_coils_jit(pts, model, params)
+
+
+def get_coils(
+    model: CoilModel,
+    params: CoilParams,
+    coils: Sequence[Coil],
+) -> list[Coil]:
+    """Write ``params.free_dofs`` back into compatible SIMSOPT coils.
+
+    Validates ``params.free_dofs`` shape, coil count, supported curve/current
+    types, sharing topology, Fourier orders, quadrature points, composed
+    ``RotatedCurve`` rotations, current weights, and free-DOF masks before
+    mutating any coil DOF or invalidating caches. Validation is keyed by
+    coil-sequence position rather than ``Optimizable.name`` creation counters,
+    so freshly reconstructed coils built in any order receive their matching
+    free DOFs and currents; ``params.free_dofs`` is remapped from ``model``'s
+    owner order into the target graph's owner order.
+
+    Args:
+        model: Static/device coil model produced by :func:`put_coils`.
+        params: Coil parameters holding updated ``free_dofs``.
+        coils: Target SIMSOPT coil sequence matching ``model``.
+
+    Returns:
+        List of the updated SIMSOPT :class:`~simsopt.field.coil.Coil` objects.
+
+    Raises:
+        ValueError: If ``params.free_dofs`` shape, ``len(coils)``, or any
+            structural layout property (curve/current types, sharing topology,
+            orders, quadrature points, rotations, current weights, or
+            free-DOF masks) does not match ``model``.
+    """
+    host_free = np.asarray(params.free_dofs, dtype=np.float64)
+    if host_free.ndim != 1 or host_free.shape[0] != model.n_free_dofs:
+        raise ValueError(
+            f"Expected params.free_dofs of shape ({model.n_free_dofs},), "
+            f"got {host_free.shape}."
+        )
+    coils_list = list(coils)
+    if len(coils_list) != model.num_coils:
+        raise ValueError(
+            f"Expected {model.num_coils} coils to match model, "
+            f"got {len(coils_list)}."
+        )
+    for coil_idx, coil in enumerate(coils_list):
+        if type(coil) is not Coil:
+            raise ValueError(
+                f"Expected Coil at index {coil_idx}, got {type(coil).__name__}."
+            )
+
+    root = Optimizable(depends_on=coils_list)
+    try:
+        target_sig, _, target_slices, _ = _compute_layout(
+            coils_list, _free_slices_by_dofs(root), ValueError
+        )
+        _validate_free_dof_coverage(target_slices, int(root.dof_size), ValueError)
+        _validate_free_dof_coverage(
+            model.owner_free_slices, model.n_free_dofs, ValueError
+        )
+        if target_sig != model.layout_signature:
+            raise ValueError(
+                "Target coils do not match CoilModel: curve/current types, "
+                "sharing topology, Fourier orders, quadrature points, "
+                "rotations, current weights, or free-DOF masks differ."
+            )
+        if int(root.dof_size) != model.n_free_dofs:
+            raise ValueError(
+                "Target coils DOF layout or free-status mask does not match "
+                "CoilModel."
+            )
+        remapped = np.empty(model.n_free_dofs, dtype=np.float64)
+        if len(model.owner_free_slices) != len(target_slices):
+            raise ValueError(
+                "Target coils free-DOF slice count does not match CoilModel."
+            )
+        for (model_start, model_stop), (target_start, target_stop) in zip(
+            model.owner_free_slices, target_slices
+        ):
+            if model_stop - model_start != target_stop - target_start:
+                raise ValueError(
+                    "Target coils free-DOF layout does not match CoilModel."
+                )
+            remapped[target_start:target_stop] = host_free[model_start:model_stop]
+        if remapped.size > 0:
+            for opt, (start, stop) in root.dof_indices.items():
+                if stop > start:
+                    opt.local_x = remapped[start:stop]
+    finally:
+        _detach_temp_root(root)
+
+    return coils_list
