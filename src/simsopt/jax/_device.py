@@ -78,6 +78,29 @@ def _copy_numpy_leaves(arg):
     )
 
 
+def _to_device(value, *, np_dtype, jax_dtype, device=None, copy_array: bool = False) -> jax.Array:
+    resolved = resolve_device(device)
+    if isinstance(value, jax.core.Tracer):
+        return value if value.dtype == jax_dtype else jnp.asarray(value, dtype=jax_dtype)
+    if isinstance(value, jax.Array):
+        arr = (
+            jnp.array(value, dtype=jax_dtype, copy=True)
+            if copy_array
+            else jnp.asarray(value, dtype=jax_dtype)
+        )
+        if resolved is not None and arr.device != resolved:
+            arr = jax.device_put(arr, device=resolved)
+        return arr
+    if isinstance(value, (list, tuple)) and any(isinstance(x, jax.Array) for x in jax.tree.leaves(value)):
+        arr = jnp.asarray(_copy_numpy_leaves(value), dtype=jax_dtype)
+        if resolved is not None and not isinstance(arr, jax.core.Tracer) and arr.device != resolved:
+            arr = jax.device_put(arr, device=resolved)
+        return arr
+    # Copy host buffers synchronously so later caller writes cannot race async JAX reads.
+    copied = np.array(value, dtype=np_dtype, copy=True)
+    return jax.device_put(copied, device=resolved) if resolved is not None else jnp.asarray(copied, dtype=jax_dtype)
+
+
 def to_device_f64(value, device=None, *, copy_array: bool = False) -> jax.Array:
     """Enable float64 and place ``value`` as a float64 ``jax.Array`` safely.
 
@@ -90,26 +113,46 @@ def to_device_f64(value, device=None, *, copy_array: bool = False) -> jax.Array:
         jax.Array: Float64 JAX array (or tracer) placed on ``device``.
     """
     ensure_x64()
-    resolved = resolve_device(device)
-    if isinstance(value, jax.core.Tracer):
-        return value if value.dtype == jnp.float64 else jnp.asarray(value, dtype=jnp.float64)
-    if isinstance(value, jax.Array):
-        arr = (
-            jnp.array(value, dtype=jnp.float64, copy=True)
-            if copy_array
-            else jnp.asarray(value, dtype=jnp.float64)
-        )
-        if resolved is not None and arr.device != resolved:
-            arr = jax.device_put(arr, device=resolved)
-        return arr
-    if isinstance(value, (list, tuple)) and any(isinstance(x, jax.Array) for x in jax.tree.leaves(value)):
-        arr = jnp.asarray(_copy_numpy_leaves(value), dtype=jnp.float64)
-        if resolved is not None and not isinstance(arr, jax.core.Tracer) and arr.device != resolved:
-            arr = jax.device_put(arr, device=resolved)
-        return arr
-    # Copy host buffers synchronously so later caller writes cannot race async JAX reads.
-    copied = np.array(value, dtype=np.float64, copy=True)
-    return jax.device_put(copied, device=resolved) if resolved is not None else jnp.asarray(copied, dtype=jnp.float64)
+    return _to_device(value, np_dtype=np.float64, jax_dtype=jnp.float64, device=device, copy_array=copy_array)
+
+
+_INT32_INFO = np.iinfo(np.int32)
+
+
+def to_device_i32(value, device=None, *, copy_array: bool = False) -> jax.Array:
+    """Place ``value`` as a signed int32 ``jax.Array``, checking host bounds first.
+
+    Args:
+        value (array-like): Integer indices, array, JAX array, or tracer.
+        device (str | jax.Device | None): Optional target JAX placement.
+        copy_array (bool): Copy existing ``jax.Array`` buffers before placement.
+
+    Returns:
+        jax.Array: Signed int32 JAX array (or tracer) placed on ``device``.
+    """
+    if not isinstance(value, (jax.Array, jax.core.Tracer)):
+        host = np.asarray(value)
+        if host.size > 0 and (
+            int(np.min(host)) < _INT32_INFO.min or int(np.max(host)) > _INT32_INFO.max
+        ):
+            raise OverflowError(
+                f"Index value outside signed int32 range [{_INT32_INFO.min}, {_INT32_INFO.max}]."
+            )
+    return _to_device(value, np_dtype=np.int32, jax_dtype=jnp.int32, device=device, copy_array=copy_array)
+
+
+def to_device_bool(value, device=None, *, copy_array: bool = False) -> jax.Array:
+    """Place ``value`` as a boolean ``jax.Array`` without float conversion.
+
+    Args:
+        value (array-like): Boolean masks, array, JAX array, or tracer.
+        device (str | jax.Device | None): Optional target JAX placement.
+        copy_array (bool): Copy existing ``jax.Array`` buffers before placement.
+
+    Returns:
+        jax.Array: Boolean JAX array (or tracer) placed on ``device``.
+    """
+    return _to_device(value, np_dtype=np.bool_, jax_dtype=jnp.bool_, device=device, copy_array=copy_array)
 
 
 def jit(fun, **kwargs):
