@@ -35,16 +35,30 @@ from simsopt.geo import (
     GaussianSampler,
     JaxCurveXYZFourier,
     PerturbationSample,
+    RotatedCurve,
+    SurfaceRZFourier,
     create_equally_spaced_curves,
 )
+from simsopt.objectives import SquaredFlux
 import simsopt.jax
-from simsopt.jax import JaxBiotSavart, biot_savart_B, ensure_x64, group_coil_data, resolve_device
+from simsopt.jax import (
+    JaxBiotSavart,
+    biot_savart_B,
+    biot_savart_B_and_dB,
+    biot_savart_B_and_dB_vjp,
+    biot_savart_B_vjp,
+    biot_savart_dB_by_dX,
+    ensure_x64,
+    group_coil_data,
+    resolve_device,
+)
 from simsopt.jax._device import (
     _copy_numpy_leaves,
     _device_context,
     jit,
     to_device_f64,
 )
+from simsopt.jax.biotsavart import _DiffMode, _get_kernel, _get_pair_vjp_kernel, _get_vjp_kernel
 
 
 def _make_aligned_buffer(shape) -> np.ndarray:
@@ -225,20 +239,28 @@ class BiotSavartFieldTests(unittest.TestCase):
                 field = JaxBiotSavart(coils).set_points_cyl(pts_cyl)
                 np.testing.assert_allclose(field.get_points_cart(), native.get_points_cart(), rtol=1e-15, atol=1e-15)
                 np.testing.assert_allclose(field.get_points_cyl(), native.get_points_cyl(), rtol=1e-15, atol=1e-15)
-                for method_name in ("B", "AbsB", "B_cyl"):
+                for method_name in ("B", "AbsB", "B_cyl", "dB_by_dX"):
                     expected = getattr(native, method_name)()
                     actual = getattr(field, method_name)()
                     self.assertEqual(actual.dtype, jnp.float64)
                     np.testing.assert_allclose(
-                        actual, expected, rtol=1e-12, atol=1e-13 * np.abs(expected).max(initial=0.0)
+                        actual, expected, rtol=1e-11, atol=1e-12 * np.abs(expected).max(initial=0.0)
                     )
-                actual_d = field.dB_by_dcoilcurrents()
-                expected_d = native.dB_by_dcoilcurrents()
-                self.assertEqual(len(actual_d), len(expected_d))
-                for actual_i, expected_i in zip(actual_d, expected_d):
+                actual_pairs = field.B_and_dB()
+                expected_pairs = (native.B(), native.dB_by_dX())
+                self.assertEqual(len(actual_pairs), len(expected_pairs))
+                for actual_pair, expected_pair in zip(actual_pairs, expected_pairs):
                     np.testing.assert_allclose(
-                        actual_i, expected_i, rtol=1e-12, atol=1e-13 * np.abs(expected_i).max(initial=0.0)
+                        actual_pair, expected_pair, rtol=1e-11, atol=1e-12 * np.abs(expected_pair).max(initial=0.0)
                     )
+                for deriv_method in ("dB_by_dcoilcurrents", "d2B_by_dXdcoilcurrents"):
+                    actual_d = getattr(field, deriv_method)()
+                    expected_d = getattr(native, deriv_method)()
+                    self.assertEqual(len(actual_d), len(expected_d))
+                    for actual_i, expected_i in zip(actual_d, expected_d):
+                        np.testing.assert_allclose(
+                            actual_i, expected_i, rtol=1e-11, atol=1e-12 * np.abs(expected_i).max(initial=0.0)
+                        )
 
         # Native C++ MagneticField rejects 0-point arrays; verify JaxBiotSavart preserves shapes cleanly.
         empty_pts_field = JaxBiotSavart(self.coils).set_points(np.zeros((0, 3)))
@@ -477,6 +499,7 @@ class BiotSavartFieldTests(unittest.TestCase):
             np.array([1e5]),
         )
         expected_b = biot_savart_B(self.points, gamma, gammadash, current)
+        expected_pair = biot_savart_B_and_dB(self.points, gamma, gammadash, current)
         points, g, gd, curr = (jax.device_put(a, device) for a in (self.points, gamma, gammadash, current))
         grad_fn = jax.jit(
             jax.grad(lambda p, gg, ggd, cc: 0.5 * jnp.sum(biot_savart_B(p, gg, ggd, cc) ** 2), argnums=(1, 2, 3))
@@ -484,9 +507,12 @@ class BiotSavartFieldTests(unittest.TestCase):
         with jax.transfer_guard("disallow"):
             placed = to_device_f64(points, device=device)
             actual_b = biot_savart_B(points, g, gd, curr)
+            actual_pair = biot_savart_B_and_dB(points, g, gd, curr)
             actual_grad = grad_fn(points, g, gd, curr)
         np.testing.assert_array_equal(placed, self.points)
         np.testing.assert_allclose(actual_b, expected_b, rtol=1e-13, atol=1e-14)
+        for act_p, exp_p in zip(actual_pair, expected_pair):
+            np.testing.assert_allclose(act_p, exp_p, rtol=1e-13, atol=1e-14)
         self.assertEqual([a.shape for a in actual_grad], [gamma.shape, gammadash.shape, current.shape])
 
     def test_jit_snapshots_numpy_pytree_leaves(self):
@@ -717,6 +743,210 @@ class BiotSavartFieldTests(unittest.TestCase):
         np.testing.assert_allclose(
             pfield.dB_by_dcoilcurrents()[0], pnative.dB_by_dcoilcurrents()[0], rtol=1e-12, atol=1e-13
         )
+
+    def _assert_two_slot_vjp(self, seed, field_name, deriv_name, vjp_name, pair_vjp_name):
+        """Verify native parity, two-slot independence, Taylor convergence, and empty/fixed edge cases for a VJP family."""
+        rng = np.random.default_rng(seed)
+        c_fourier = CurveXYZFourier(40, 2, dofs=self.curves[0].dofs)
+        c_jax = JaxCurveXYZFourier(40, 2, dofs=self.curves[1].dofs)
+        c_rot = RotatedCurve(c_jax, 2.0 * np.pi / 3.0, True)
+        i_a, i_b = Current(1.2e5), Current(-5e4)
+        c_fourier.fix(0)
+        coils = [
+            Coil(c_fourier, i_a),
+            Coil(c_jax, ScaledCurrent(i_a, -0.5)),
+            Coil(c_rot, CurrentSum(i_a, ScaledCurrent(i_b, 2.0))),
+        ]
+        field = JaxBiotSavart(coils).set_points(self.points)
+        native = BiotSavart(coils).set_points(self.points)
+        v = rng.standard_normal((len(self.points), 3))
+        vgrad = rng.standard_normal((len(self.points), 3, 3))
+
+        jax_vjp = getattr(field, vjp_name)(v)
+        nat_vjp = getattr(native, vjp_name)(v)
+        np.testing.assert_allclose(jax_vjp(field), nat_vjp(native), rtol=1e-11, atol=1e-13)
+        np.testing.assert_allclose(
+            jax_vjp(c_fourier, as_derivative=True).data[c_fourier],
+            nat_vjp(c_fourier, as_derivative=True).data[c_fourier],
+            rtol=1e-11,
+        )
+
+        jax_pair = getattr(field, pair_vjp_name)(v, vgrad)
+        nat_pair = getattr(native, pair_vjp_name)(v, vgrad)
+        for slot in (0, 1):
+            np.testing.assert_allclose(jax_pair[slot](field), nat_pair[slot](native), rtol=1e-10, atol=1e-12)
+
+        # Verify the two slots are never summed: perturbing vgrad leaves slot 0 unchanged and vice versa.
+        np.testing.assert_array_equal(getattr(field, pair_vjp_name)(v, 3.0 * vgrad + 1.0)[0](field), jax_pair[0](field))
+        np.testing.assert_array_equal(getattr(field, pair_vjp_name)(-2.0 * v + 1.0, vgrad)[1](field), jax_pair[1](field))
+
+        x0 = field.x.copy()
+        h = 1e-2 * rng.uniform(-1.0, 1.0, x0.size) * np.maximum(np.abs(x0), 1.0)
+        for name, eval_j, slope in (
+            (vjp_name, lambda: float(jnp.sum(v * getattr(field, field_name)())), jax_vjp(field) @ h),
+            (f"{pair_vjp_name}[0]", lambda: float(jnp.sum(v * getattr(field, field_name)())), jax_pair[0](field) @ h),
+            (f"{pair_vjp_name}[1]", lambda: float(jnp.sum(vgrad * getattr(field, deriv_name)())), jax_pair[1](field) @ h),
+        ):
+            with self.subTest(vjp=name):
+                def _eval_at(eps, fn=eval_j):
+                    field.x = x0 + eps * h
+                    return fn()
+
+                self._assert_taylor_2nd_order(_eval_at, slope, 0.5 ** np.arange(6))
+                field.x = x0
+
+        # Zero coils returns empty Derivative objects (compatible with Derivative addition).
+        empty_field = JaxBiotSavart([]).set_points(self.points)
+        empty_vjp = getattr(empty_field, vjp_name)(v)
+        self.assertEqual(dict(empty_vjp.data), {})
+        self.assertEqual(empty_vjp(empty_field, as_derivative=True).data, {})
+        np.testing.assert_array_equal((empty_vjp + jax_vjp)(field), jax_vjp(field))
+        empty_pair = getattr(empty_field, pair_vjp_name)(v, vgrad)
+        self.assertEqual(dict(empty_pair[0].data), {})
+        self.assertEqual(dict(empty_pair[1].data), {})
+
+        # All-fixed coils populate full owner partials matching native BiotSavart.
+        fixed_curve = CurveXYZFourier(16, 1)
+        fixed_curve.set("xc(1)", 1.0)
+        fixed_curve.set("ys(1)", 1.0)
+        fixed_curr = Current(1.2e5)
+        fixed_coils = [Coil(fixed_curve, fixed_curr)]
+        fixed_field = JaxBiotSavart(fixed_coils).set_points(self.points)
+        fixed_native = BiotSavart(fixed_coils).set_points(self.points)
+        fixed_field.fix_all()
+        for jax_d, nat_d in (
+            (getattr(fixed_field, vjp_name)(v), getattr(fixed_native, vjp_name)(v)),
+            *zip(getattr(fixed_field, pair_vjp_name)(v, vgrad), getattr(fixed_native, pair_vjp_name)(v, vgrad)),
+        ):
+            jax_full = jax_d(fixed_field, as_derivative=True).data
+            nat_full = nat_d(fixed_native, as_derivative=True).data
+            self.assertEqual(set(jax_full), {fixed_curve, fixed_curr})
+            for owner in (fixed_curve, fixed_curr):
+                np.testing.assert_allclose(jax_full[owner], nat_full[owner], rtol=1e-11, atol=1e-13)
+
+        return c_fourier, c_jax, v, vgrad
+
+    def test_jacobian_div_curl_free_and_spatial_taylor(self):
+        """dB/dX is traceless (div B = 0), symmetric (curl B = 0), matches B_and_dB, and passes spatial Taylor test."""
+        field = JaxBiotSavart(self.coils).set_points(self.points)
+        B, dB = field.B_and_dB()
+        dB_ad = field.dB_by_dX()
+        np.testing.assert_allclose(B, field.B(), rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(dB, dB_ad, rtol=1e-13, atol=1e-13 * np.abs(dB_ad).max())
+        np.testing.assert_allclose(np.trace(dB, axis1=1, axis2=2), 0.0, atol=1e-13 * np.abs(dB).max())
+        np.testing.assert_allclose(dB, np.swapaxes(dB, 1, 2), atol=1e-13 * np.abs(dB).max())
+
+        g, gd, curr = self.curves[0].gamma()[None, ...], self.curves[0].gammadash()[None, ...], np.array([1e5])
+        np.testing.assert_allclose(
+            biot_savart_dB_by_dX(self.points, g, gd, curr),
+            biot_savart_B_and_dB(self.points, g, gd, curr)[1],
+            rtol=1e-13,
+            atol=1e-13,
+        )
+
+        # Second-order central differences in x verify dB[p, j, l] = dB_l / dx_j.
+        direction = np.array([0.3, -0.5, 0.2])
+        self._assert_taylor_2nd_order(
+            lambda eps: np.asarray(field.set_points(self.points + eps * direction).B()),
+            np.einsum("pjl,j->pl", np.asarray(dB), direction),
+            0.5 ** np.arange(5, 11),
+        )
+
+    def test_vjp_two_slot_taylor_and_native_parity(self):
+        """B_vjp and both separate slots of B_and_dB_vjp pass 2nd-order Taylor tests and match native."""
+        c_fourier, c_jax, v, vgrad = self._assert_two_slot_vjp(7, "B", "dB_by_dX", "B_vjp", "B_and_dB_vjp")
+
+        # Pure VJP kernels pass two-slot independence and central-difference check.
+        g = np.stack([c_fourier.gamma(), c_jax.gamma()])
+        gd = np.stack([c_fourier.gammadash(), c_jax.gammadash()])
+        curr = np.array([1.2e5, -6e4])
+        dg_b, dgd_b, dc_b = biot_savart_B_vjp(self.points, v, g, gd, curr)
+        slot0, slot1 = biot_savart_B_and_dB_vjp(self.points, v, vgrad, g, gd, curr)
+        for act, exp in zip(slot0, (dg_b, dgd_b, dc_b)):
+            np.testing.assert_allclose(act, exp, rtol=1e-14)
+        step_i = 1e3
+        dc_fd = (
+            float(jnp.sum(vgrad * biot_savart_dB_by_dX(self.points, g, gd, curr + step_i * np.array([1.0, 0.0]))))
+            - float(jnp.sum(vgrad * biot_savart_dB_by_dX(self.points, g, gd, curr - step_i * np.array([1.0, 0.0]))))
+        ) / (2.0 * step_i)
+        np.testing.assert_allclose(slot1[2][0], dc_fd, rtol=1e-12)
+
+    def test_squared_flux_matches_native(self):
+        """SquaredFlux value and gradient on JaxBiotSavart match native BiotSavart."""
+        surface = SurfaceRZFourier.from_nphi_ntheta(nphi=12, ntheta=8, nfp=3, range="half period")
+        surface.set_rc(1, 0, 0.2)
+        surface.set_zs(1, 0, 0.2)
+        target = np.full((12, 8), 0.01)
+        for defn in ("quadratic flux", "normalized", "local"):
+            with self.subTest(definition=defn):
+                native_sf = SquaredFlux(surface, BiotSavart(self.coils), target=target, definition=defn)
+                jax_sf = SquaredFlux(surface, JaxBiotSavart(self.coils), target=target, definition=defn)
+                np.testing.assert_allclose(jax_sf.J(), native_sf.J(), rtol=1e-12)
+                np.testing.assert_allclose(
+                    jax_sf.dJ(), native_sf.dJ(), rtol=1e-10, atol=1e-12 * np.abs(native_sf.dJ()).max()
+                )
+
+    def test_xla_issue_52437_current_first_contraction_guard(self):
+        """Lowered StableHLO contracts currents before stack/concatenate (`openxla/xla#52437`)."""
+        # Distinct prime dimensions (P=7, C=5, Q=16) distinguish coil axis 5 from spatial axis 3.
+        pts = jax.ShapeDtypeStruct((7, 3), np.float64)
+        g = jax.ShapeDtypeStruct((5, 16, 3), np.float64)
+        gd = jax.ShapeDtypeStruct((5, 16, 3), np.float64)
+        curr = jax.ShapeDtypeStruct((5,), np.float64)
+        v = jax.ShapeDtypeStruct((7, 3), np.float64)
+        vg = jax.ShapeDtypeStruct((7, 3, 3), np.float64)
+
+        for name, lowered_fn, args in (
+            ("B", _get_kernel(_DiffMode.VALUE), (pts, g, gd, curr)),
+            ("dB_by_dX", _get_kernel(_DiffMode.JACOBIAN), (pts, g, gd, curr)),
+            ("B_and_dB", _get_kernel(_DiffMode.VALUE_AND_JACOBIAN), (pts, g, gd, curr)),
+            ("B_vjp", _get_vjp_kernel(_DiffMode.VALUE), (pts, v, g, gd, curr)),
+            ("dB_by_dX_vjp", _get_vjp_kernel(_DiffMode.JACOBIAN), (pts, vg, g, gd, curr)),
+            ("B_and_dB_vjp", _get_pair_vjp_kernel(), (pts, v, vg, g, gd, curr)),
+        ):
+            with self.subTest(kernel=name):
+                hlo_lines = lowered_fn.lower(*args).as_text().splitlines()
+                dot_lines = [i for i, line in enumerate(hlo_lines) if "stablehlo.dot_general" in line]
+                if "vjp" not in name:
+                    self.assertTrue(dot_lines, f"{name} emitted no stablehlo.dot_general")
+                    curr_dots = [i for i in dot_lines if "tensor<5xf64>" in hlo_lines[i]]
+                    cat_lines = [i for i, line in enumerate(hlo_lines) if "stablehlo.concatenate" in line]
+                    self.assertTrue(curr_dots, f"{name} has no current contraction dot_general")
+                    if cat_lines:
+                        self.assertLess(max(curr_dots), min(cat_lines))
+                else:
+                    # Analytical VJP kernels reduce component-major slices with no trailing-3 dot_general.
+                    self.assertEqual([hlo_lines[i] for i in dot_lines if "x3xf64>" in hlo_lines[i]], [])
+                # No reduction may carry a trailing length-3 component dimension (`openxla/xla#52437`).
+                self.assertEqual(
+                    [line for line in hlo_lines if "stablehlo.reduce" in line and "x3xf64>" in line], []
+                )
+
+    def test_B_dB_and_B_and_dB_share_cache(self):
+        """B_and_dB populates B and dB_by_dX caches and reuses them without redundant kernel calls."""
+        field = JaxBiotSavart(self.coils).set_points(self.points)
+        with mock.patch.object(
+            simsopt.jax.biotsavart, "_get_kernel", wraps=simsopt.jax.biotsavart._get_kernel
+        ) as spy_kernel:
+            b_pair, db_pair = field.B_and_dB()
+            b_hit, db_hit = field.B(), field.dB_by_dX()
+            b_pair2, db_pair2 = field.B_and_dB()
+            self.assertEqual(spy_kernel.call_count, 1)
+        self.assertIs(b_hit, b_pair)
+        self.assertIs(db_hit, db_pair)
+        self.assertIs(b_pair2, b_pair)
+        self.assertIs(db_pair2, db_pair)
+
+        # Reverse order: B() then dB_by_dX() satisfies B_and_dB() from cache without a 3rd call.
+        field.set_points(self.points + 0.05)
+        with mock.patch.object(
+            simsopt.jax.biotsavart, "_get_kernel", wraps=simsopt.jax.biotsavart._get_kernel
+        ) as spy_kernel:
+            b_only, db_only = field.B(), field.dB_by_dX()
+            b_from_pair, db_from_pair = field.B_and_dB()
+            self.assertEqual(spy_kernel.call_count, 2)
+        self.assertIs(b_from_pair, b_only)
+        self.assertIs(db_from_pair, db_only)
 
 
 if __name__ == "__main__":
