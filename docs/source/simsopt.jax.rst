@@ -12,6 +12,14 @@ simsopt.jax.biotsavart module
    :undoc-members:
    :show-inheritance:
 
+simsopt.jax.coils module
+------------------------
+
+.. automodule:: simsopt.jax.coils
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 Module contents
 ---------------
 
