@@ -1,10 +1,13 @@
-"""Physics-first unittest suite for simsopt.jax.biotsavart kernels and device handling."""
+"""Physics-first unittest suite for simsopt.jax.biotsavart and device handling."""
 
+import copy
 from dataclasses import dataclass
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
@@ -14,10 +17,28 @@ import numpy as np
 from scipy import constants as scipy_constants
 import sympy as sp
 
-from simsopt.field import BiotSavart, Coil, Current
-from simsopt.geo import CurveXYZFourier, create_equally_spaced_curves
+from simsopt import load
+from simsopt.field import BiotSavart, Coil, Current, JaxBiotSavart as FieldJaxBiotSavart, coils_via_symmetries
+from simsopt.field.coil import CurrentSum, ScaledCurrent
+from simsopt.field.magneticfield import MagneticFieldMultiply, MagneticFieldSum
+from simsopt.geo import (
+    CurveFilament,
+    CurveHelical,
+    CurvePerturbed,
+    CurvePlanarFourier,
+    CurveRZFourier,
+    CurveXYZFourier,
+    CurveXYZFourierSymmetries,
+    FramedCurveCentroid,
+    FramedCurveFrenet,
+    FrameRotation,
+    GaussianSampler,
+    JaxCurveXYZFourier,
+    PerturbationSample,
+    create_equally_spaced_curves,
+)
 import simsopt.jax
-from simsopt.jax import biot_savart_B, ensure_x64, group_coil_data, resolve_device
+from simsopt.jax import JaxBiotSavart, biot_savart_B, ensure_x64, group_coil_data, resolve_device
 from simsopt.jax._device import (
     _copy_numpy_leaves,
     _device_context,
@@ -74,7 +95,7 @@ class _OpaqueParams:
         self.values = values
 
 
-class BiotSavartKernelTests(unittest.TestCase):
+class BiotSavartFieldTests(unittest.TestCase):
 
     def setUp(self):
         rng = np.random.default_rng(0)
@@ -83,6 +104,8 @@ class BiotSavartKernelTests(unittest.TestCase):
         )
         for curve in self.curves:
             curve.x = curve.x + 0.02 * rng.standard_normal(curve.x.size)
+        self.currents = [Current(1e5), Current(-4e4)]
+        self.coils = coils_via_symmetries(self.curves, self.currents, 3, True)
         self.points_cyl = np.column_stack(
             (rng.uniform(0.9, 1.1, 7), rng.uniform(-7.0, 7.0, 7), rng.uniform(-0.1, 0.1, 7))
         )
@@ -100,14 +123,16 @@ class BiotSavartKernelTests(unittest.TestCase):
             self.assertLess(err, final_rtol * abs(float(slope)))
 
     def test_circular_loop_on_axis_analytic(self):
-        """Circular loop on-axis B_z matches closed-form Biot-Savart and SymPy integral."""
+        """Circular loop on-axis B_z matches closed-form Biot-Savart and SymPy integral, and B_cyl preserves phi."""
         radius, current = 1.3, 2e5
         curve = CurveXYZFourier(64, 1)
         curve.set("xc(1)", radius)
         curve.set("ys(1)", radius)
         z_vals = np.array([-2.0, -0.4, 0.0, 0.25, 3.0])
-        points = np.column_stack((np.zeros_like(z_vals), np.zeros_like(z_vals), z_vals))
+        phi_vals = np.array([-0.7, 0.0, 1.9, 5.1, 8.0])
+        points_cyl = np.column_stack((np.zeros_like(z_vals), phi_vals, z_vals))
 
+        field = JaxBiotSavart([Coil(curve, Current(current))]).set_points_cyl(points_cyl)
         t_sym, z_sym = sp.symbols("t z", real=True)
         gamma_sym = sp.Matrix([radius * sp.cos(2 * sp.pi * t_sym), radius * sp.sin(2 * sp.pi * t_sym), 0])
         diff_sym = sp.Matrix([0, 0, z_sym]) - gamma_sym
@@ -118,57 +143,225 @@ class BiotSavartKernelTests(unittest.TestCase):
         np.testing.assert_allclose(expected_Bz, analytic_Bz, rtol=1e-14, atol=0)
 
         expected_cart = np.column_stack((np.zeros_like(z_vals), np.zeros_like(z_vals), analytic_Bz))
+        atol_b = 1e-14 * analytic_Bz.max()
+        np.testing.assert_allclose(field.B(), expected_cart, rtol=1e-14, atol=atol_b)
+        np.testing.assert_allclose(field.AbsB(), np.abs(analytic_Bz)[:, None], rtol=1e-14, atol=atol_b)
+        np.testing.assert_allclose(field.B_cyl(), expected_cart, rtol=1e-14, atol=atol_b)
+        np.testing.assert_allclose(field.get_points_cyl()[:, 1], np.fmod(phi_vals, 2.0 * np.pi), rtol=0, atol=1e-15)
+
+        # Pure kernel matches object wrapper and zero-current unit derivative still gives unit-current B.
         B_pure = biot_savart_B(
-            points, curve.gamma()[None, ...], curve.gammadash()[None, ...], np.array([current])
+            field.get_points_cart(), curve.gamma()[None, ...], curve.gammadash()[None, ...], np.array([current])
         )
-        np.testing.assert_allclose(B_pure, expected_cart, rtol=1e-14, atol=1e-14 * analytic_Bz.max())
-
-    def test_group_coil_data_mixed_nquad_and_tiling_matches_native(self):
-        """group_coil_data batches mixed quadrature counts and chunked biot_savart_B matches native."""
-        rng = np.random.default_rng(7)
-        coils = []
-        for idx, nq in enumerate((12, 32, 12, 70)):
-            curve = CurveXYZFourier(nq, 2)
-            for dof, val in (("xc(0)", 1.0 + 0.1 * idx), ("xc(1)", 0.3), ("ys(1)", 0.3), ("zs(2)", 0.05)):
-                curve.set(dof, val)
-            coils.append(Coil(curve, Current((-1) ** idx * (1e4 + 5e3 * idx))))
-
-        groups = group_coil_data(
-            [c.curve.gamma() for c in coils],
-            [c.curve.gammadash() for c in coils],
-            [c.current.get_value() for c in coils],
+        np.testing.assert_allclose(B_pure, expected_cart, rtol=1e-14, atol=atol_b)
+        zero_curr_field = JaxBiotSavart([Coil(curve, Current(0.0))]).set_points_cyl(points_cyl)
+        np.testing.assert_allclose(
+            zero_curr_field.dB_by_dcoilcurrents()[0], expected_cart / current, rtol=1e-14, atol=atol_b / current
         )
-        self.assertEqual([indices for _, _, _, indices in groups], [[0, 2], [1], [3]])
-        self.assertEqual(group_coil_data([], [], []), [])
-        with self.assertRaises(ValueError):
-            group_coil_data([coils[0].curve.gamma()], [], [])
 
-        pts = rng.uniform(-0.3, 0.3, size=(5, 3))
-        B_jax = sum(np.asarray(biot_savart_B(pts, g, gd, c)) for g, gd, c, _ in groups)
-        np.testing.assert_allclose(B_jax, BiotSavart(coils).set_points(pts).B(), rtol=1e-13, atol=1e-14)
+    def test_symmetries_and_current_linearity(self):
+        """B obeys nfp rotation symmetry, stellarator symmetry, and linearity in currents."""
+        field = JaxBiotSavart(self.coils).set_points(self.points)
+        B = np.asarray(field.B())
+        angle = 2.0 * np.pi / 3.0
+        rot = np.array([[np.cos(angle), -np.sin(angle), 0.0], [np.sin(angle), np.cos(angle), 0.0], [0.0, 0.0, 1.0]])
+        flip = np.diag([1.0, -1.0, -1.0])
 
-        # Exercise multi-chunk paths (points, coils, quadrature blocks) against native.
-        big_pts = rng.uniform(-0.2, 0.2, size=(1027, 3))
-        with mock.patch.object(simsopt.jax.biotsavart, "COIL_CHUNK_SIZE", 1), mock.patch.object(
-            simsopt.jax.biotsavart, "QUADRATURE_BLOCK_SIZE", 16
-        ), mock.patch.object(simsopt.jax.biotsavart, "POINT_CHUNK_SIZE", 256):
-            B_chunked = sum(np.asarray(biot_savart_B(big_pts, g, gd, c)) for g, gd, c, _ in groups)
-        np.testing.assert_allclose(B_chunked, BiotSavart(coils).set_points(big_pts).B(), rtol=1e-13, atol=1e-14)
+        for name, transform, sign in (("nfp rotation", rot, 1.0), ("stellarator symmetry", flip, -1.0)):
+            with self.subTest(symmetry=name):
+                mapped = np.asarray(field.set_points(self.points @ transform.T).B())
+                np.testing.assert_allclose(mapped, sign * B @ transform.T, rtol=1e-13, atol=1e-13 * np.abs(B).max())
 
-    def test_device_validation_and_typed_transfers(self):
-        """Device validation, float64 transfers, and ensure_x64 guard behave as expected."""
+        field.set_points(self.points)
+        for cur in self.currents:
+            cur.x = -2.5 * cur.x
+        np.testing.assert_allclose(field.B(), -2.5 * B, rtol=1e-13, atol=1e-13 * np.abs(B).max())
+
+    def test_mixed_coils_nquad_and_tiling_matches_native(self):
+        """B, AbsB, B_cyl, and dB_by_dcoilcurrents match C++ BiotSavart across coil types, nquad, tiling, and empty cases."""
+        rng = np.random.default_rng(2)
+        curves = self.curves
+        sample = PerturbationSample(GaussianSampler(curves[0].quadpoints, 1e-2, 0.2, n_derivs=1), randomgen=rng)
+        rotation = FrameRotation(curves[1].quadpoints, 1)
+        rotation.x = [0.2, -0.1, 0.05]
+        symmetric = CurveXYZFourierSymmetries(40, 1, nfp=3, stellsym=True, ntor=1)
+        symmetric.x = [1.6, 0.05, 0.05, 0.05]
+        planar = CurvePlanarFourier(40, 1)
+        planar.x = [0.3, 0.02, 0.01, 1.0, 0.1, 0.0, 0.0, 0.0, 0.0, 0.8]
+        rz = CurveRZFourier(40, 1, 3, True)
+        rz.x = [1.8, 0.05, 0.05]
+        first, second = Current(1e5), Current(-3e4)
+        mixed = [
+            Coil(CurvePerturbed(curves[0], sample), first),
+            Coil(JaxCurveXYZFourier(40, 2, dofs=curves[0].dofs), Current(2e4)),
+            Coil(CurveFilament(FramedCurveCentroid(curves[1], rotation), 0.01, 0.02), CurrentSum(first, ScaledCurrent(second, -1.0))),
+            Coil(CurvePerturbed(CurveFilament(FramedCurveFrenet(curves[1], rotation), -0.01, 0.02), sample), ScaledCurrent(second, -2.0)),
+            Coil(symmetric, Current(3e4)),
+            Coil(planar, Current(-2e4)),
+            Coil(rz, Current(1e4)),
+            Coil(CurveHelical(40, 1, 5, 2, 1.0, 0.45), Current(5e3)),
+            Coil(curves[0], Current(0.0)),
+        ]
+
+        # Exercise mixed nquad > 64, > 64 coils in one group (coil tiling), and points > 256 (point tiling).
+        fine = create_equally_spaced_curves(2, 3, stellsym=True, R0=1.0, R1=0.4, order=2, numquadpoints=100)
+        fine[1] = CurveXYZFourier(150, 2, dofs=fine[1].dofs)
+        many_coils = [Coil(fine[0], Current(1e4 * (1 + (i % 5)))) for i in range(70)] + [
+            Coil(fine[1], Current(1e4 * (1 + (i % 5)))) for i in range(10)
+        ]
+        many_points_cyl = np.column_stack(
+            (rng.uniform(0.9, 1.1, 1100), rng.uniform(0.0, 7.0, 1100), rng.uniform(-0.1, 0.1, 1100))
+        )
+
+        variants = {
+            "stellarator-symmetric": (self.coils, self.points_cyl),
+            "mixed curve and current types": (mixed, self.points_cyl),
+            "tiling 80 coils (70+10) x 100/150 nodes x 1100 points": (many_coils, many_points_cyl),
+            "zero coils": ([], self.points_cyl),
+        }
+        for name, (coils, pts_cyl) in variants.items():
+            with self.subTest(variant=name):
+                native = BiotSavart(coils).set_points_cyl(pts_cyl)
+                field = JaxBiotSavart(coils).set_points_cyl(pts_cyl)
+                np.testing.assert_allclose(field.get_points_cart(), native.get_points_cart(), rtol=1e-15, atol=1e-15)
+                np.testing.assert_allclose(field.get_points_cyl(), native.get_points_cyl(), rtol=1e-15, atol=1e-15)
+                for method_name in ("B", "AbsB", "B_cyl"):
+                    expected = getattr(native, method_name)()
+                    actual = getattr(field, method_name)()
+                    self.assertEqual(actual.dtype, jnp.float64)
+                    np.testing.assert_allclose(
+                        actual, expected, rtol=1e-12, atol=1e-13 * np.abs(expected).max(initial=0.0)
+                    )
+                actual_d = field.dB_by_dcoilcurrents()
+                expected_d = native.dB_by_dcoilcurrents()
+                self.assertEqual(len(actual_d), len(expected_d))
+                for actual_i, expected_i in zip(actual_d, expected_d):
+                    np.testing.assert_allclose(
+                        actual_i, expected_i, rtol=1e-12, atol=1e-13 * np.abs(expected_i).max(initial=0.0)
+                    )
+
+        # Native C++ MagneticField rejects 0-point arrays; verify JaxBiotSavart preserves shapes cleanly.
+        empty_pts_field = JaxBiotSavart(self.coils).set_points(np.zeros((0, 3)))
+        for method_name, shape in (("B", (0, 3)), ("AbsB", (0, 1)), ("B_cyl", (0, 3))):
+            self.assertEqual(getattr(empty_pts_field, method_name)().shape, shape)
+        self.assertEqual([a.shape for a in empty_pts_field.dB_by_dcoilcurrents()], [(0, 3)] * len(self.coils))
+
+    def test_field_follows_changes_and_copy(self):
+        """Field and its shallow copy invalidate caches on point, DOF, fixed-DOF, and current updates."""
+        sample = PerturbationSample(
+            GaussianSampler(self.curves[0].quadpoints, 1e-2, 0.2, n_derivs=1), randomgen=np.random.default_rng(3)
+        )
+        coils = coils_via_symmetries([CurvePerturbed(self.curves[0], sample), self.curves[1]], self.currents, 3, True)
+        field = JaxBiotSavart(coils).set_points(self.points)
+        copied = copy.copy(field)
+        # Empty coils deepcopy cleanly; native C++ Coil objects are not picklable.
+        self.assertEqual(copy.deepcopy(JaxBiotSavart([], device="cpu").set_points(self.points)).B().shape, (len(self.points), 3))
+        with self.assertRaises(TypeError):
+            copy.deepcopy(field)
+
+        field.coils.append(coils[0])
+        self.assertEqual(len(field.coils), len(coils))
+        changes = {
+            "none": lambda: None,
+            "set_points": lambda: field.set_points(jnp.asarray(self.points[::-1])),
+            "set_points_cyl": lambda: field.set_points_cyl(field.get_points_cyl() + [0.05, 0.1, 0.02]),
+            "field.x": lambda: setattr(field, "x", 1.01 * field.x),
+            "curve.x": lambda: setattr(self.curves[1], "x", self.curves[1].x + 2e-3),
+            "current.x": lambda: setattr(self.currents[0], "x", [2.5e5]),
+            "fix DOF": lambda: self.curves[1].fix(0),
+            "set fixed DOF": lambda: self.curves[1].set(0, self.curves[1].get(0) + 5e-3),
+            "current scale": lambda: setattr(coils[-1].current, "scale", 1.5),
+        }
+        for name, apply in changes.items():
+            apply()
+            for label, f in (("field", field), ("copy", copied)):
+                with self.subTest(change=name, target=label):
+                    np.testing.assert_allclose(f.B(), BiotSavart(coils).set_points(f.get_points_cart()).B(), rtol=1e-12, atol=1e-14)
+
+    def test_async_mutation_safety(self):
+        """Mutating caller NumPy or aliased CPU device_put buffers does not alter held points or fields."""
+        native_b = BiotSavart(self.coils).set_points(self.points).B()
+        for kind in ("NumPy", "JAX device_put"):
+            with self.subTest(buffer=kind):
+                buf = _make_aligned_buffer(self.points.shape)
+                buf[:] = self.points
+                passed = buf if kind == "NumPy" else jax.device_put(buf, resolve_device("cpu"))
+                field = JaxBiotSavart(self.coils, device="cpu").set_points_cart(passed)
+                buf += 0.3
+                np.testing.assert_array_equal(field.get_points_cart(), self.points)
+                np.testing.assert_allclose(field.B(), native_b, rtol=1e-12, atol=1e-14)
+
+        # Pure kernel snapshots aligned NumPy inputs safely.
+        pts_buf, g_buf, gd_buf, i_buf = (
+            _make_aligned_buffer(s) for s in (self.points.shape, (1, 40, 3), (1, 40, 3), (1,))
+        )
+        pts_buf[:], g_buf[0], gd_buf[0], i_buf[0] = self.points, self.curves[0].gamma(), self.curves[0].gammadash(), 1e5
+        expected = BiotSavart([Coil(self.curves[0], Current(1e5))]).set_points(self.points).B()
+        held = biot_savart_B(pts_buf, g_buf, gd_buf, i_buf)
+        pts_buf += 1.0
+        g_buf += 1.0
+        gd_buf += 1.0
+        i_buf[:] = 0.0
+        np.testing.assert_allclose(held, expected, rtol=1e-12, atol=1e-14)
+
+        # Returned dB_by_dcoilcurrents list and arrays survive subsequent point changes.
+        field = JaxBiotSavart(self.coils).set_points(self.points)
+        held_list = field.dB_by_dcoilcurrents()
+        snap0 = np.array(held_list[0], copy=True)
+        held_list[0] = None
+        field.set_points(self.points + 0.25)
+        self.assertIsNotNone(field.dB_by_dcoilcurrents()[0])
+        np.testing.assert_allclose(field.set_points(self.points).dB_by_dcoilcurrents()[0], snap0, rtol=1e-14)
+
+    def test_save_load_and_clear_points(self):
+        """GSON save/load preserves points, cylindrical phi, device, B, and cleared-points state."""
+        pts_cyl = np.vstack([self.points_cyl, [[0.0, 0.7, 0.2]]])
+        for dev in (None, "cpu"):
+            with self.subTest(device=dev), TemporaryDirectory() as tmp:
+                field = JaxBiotSavart(self.coils, device=dev).set_points_cyl(pts_cyl)
+                path = Path(tmp) / "field.json"
+                field.save(path)
+                loaded = load(path)
+                np.testing.assert_array_equal(loaded.get_points_cart(), field.get_points_cart())
+                np.testing.assert_allclose(loaded.get_points_cyl(), field.get_points_cyl(), rtol=1e-15, atol=1e-15)
+                np.testing.assert_allclose(loaded.B(), field.B(), rtol=1e-14, atol=1e-16)
+                np.testing.assert_allclose(loaded.B_cyl(), field.B_cyl(), rtol=1e-14, atol=1e-16)
+                if dev == "cpu":
+                    self.assertEqual(loaded._device.platform, "cpu")
+                field.clear_points()
+                self.assertIsNone(field.get_points_cart_ref())
+                field.save(path)
+                for f in (field, load(path)):
+                    with self.assertRaises(RuntimeError):
+                        f.B()
+
+    def test_field_arithmetic_and_device_validation(self):
+        """Unsupported native field arithmetic raises TypeError; device and float64 transfer validation works."""
+        field = JaxBiotSavart(self.coils)
+        for name, op in (
+            ("add", lambda: field + field),
+            ("radd", lambda: BiotSavart(self.coils) + field),
+            ("mul", lambda: field * 2.0),
+            ("rmul", lambda: 2.0 * field),
+            ("MagneticFieldSum", lambda: MagneticFieldSum([BiotSavart(self.coils), field])),
+            ("MagneticFieldMultiply", lambda: MagneticFieldMultiply(2.0, field)),
+        ):
+            with self.subTest(op=name), self.assertRaises(TypeError):
+                op()
+
         for bad in ("tpu", "invalid", 123):
             with self.subTest(bad_device=bad), self.assertRaises(ValueError):
                 resolve_device(bad)
 
         self.assertEqual(to_device_f64([1.0, 2.0], device="cpu").dtype, jnp.float64)
-
-        # Mixed [jax.Array, aligned NumPy] sequence snapshots the NumPy leaf before async stack.
         mixed_buf = _make_aligned_buffer((4096,))
         mixed_buf[:] = np.arange(4096.0)
         mixed_placed = to_device_f64([jnp.zeros(4096, dtype=jnp.float64), mixed_buf], device="cpu")
         mixed_buf[:] = -999.0
         np.testing.assert_array_equal(np.asarray(mixed_placed)[1], np.arange(4096.0))
+        self.assertEqual(group_coil_data([], [], []), [])
+        with self.assertRaises(ValueError):
+            group_coil_data([self.curves[0].gamma()], [], [])
 
         fake_config = mock.Mock(values={"jax_enable_x64": False})
         with mock.patch.object(simsopt.jax._device.jax, "config", fake_config):
@@ -177,6 +370,7 @@ class BiotSavartKernelTests(unittest.TestCase):
 
     def test_fresh_process_isolation_and_standalone_x64(self):
         """Importing core simsopt stays isolated; standalone simsopt.jax enables float64 without simsopt.geo or field."""
+        self.assertIs(FieldJaxBiotSavart, JaxBiotSavart)
         env = {**os.environ, "JAX_PLATFORMS": "cpu"}
 
         iso_proc = subprocess.run(
@@ -233,21 +427,46 @@ class BiotSavartKernelTests(unittest.TestCase):
         self.assertIn("RuntimeError", gpu_err_proc.stderr)
 
     def test_imports_do_not_initialize_xla_with_invalid_platform(self):
-        """Fresh simsopt.jax import preserves JAX platform settings without initializing XLA."""
+        """Fresh imports avoid XLA init, standalone simsopt.jax keeps platform flags, and explicit device overrides default."""
         env = {k: v for k, v in os.environ.items() if k not in ("JAX_PLATFORMS", "JAX_PLATFORM_NAME")}
         env["JAX_PLATFORM_NAME"] = "tpu"
         script = (
-            "import json, sys, jax; sys.modules['desc'] = None; import simsopt.jax; "
+            "import json, sys, jax; sys.modules['desc'] = None; import simsopt.{module}; "
             "from jax._src import xla_bridge; "
             "fn = getattr(xla_bridge, 'backends_are_initialized', None); "
             "init = fn() if callable(fn) else bool(getattr(xla_bridge, '_backends', ())); "
-            "print(json.dumps({'initialized': bool(init), 'platform': jax.config.values.get('jax_platform_name', '')}))"
+            "print(json.dumps({{'initialized': bool(init), 'platform': jax.config.values.get('jax_platform_name', '')}}))"
         )
-        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        data = json.loads(proc.stdout.strip().splitlines()[-1])
-        self.assertFalse(data["initialized"])
-        self.assertEqual(data["platform"], "tpu")
+        for module in ("field", "jax"):
+            with self.subTest(module=module):
+                proc = subprocess.run(
+                    [sys.executable, "-c", script.format(module=module)], env=env, capture_output=True, text=True
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                data = json.loads(proc.stdout.strip().splitlines()[-1])
+                self.assertFalse(data["initialized"])
+                if module == "jax":
+                    self.assertEqual(data["platform"], "tpu")
+
+        # Explicit device= on JaxBiotSavart overrides a locked default device (e.g. simsopt.geo.jit CPU default).
+        two_dev_env = {**os.environ, "JAX_PLATFORMS": "cpu"}
+        two_dev_env["XLA_FLAGS"] = (
+            two_dev_env.get("XLA_FLAGS", "").strip() + " --xla_force_host_platform_device_count=2"
+        ).strip()
+        two_dev_script = (
+            "import jax, numpy as np\n"
+            "from simsopt.geo import CurveXYZFourier\n"
+            "from simsopt.field import Coil, Current, JaxBiotSavart\n"
+            "dev0, dev1 = jax.devices('cpu')[:2]\n"
+            "jax.config.update('jax_default_device', dev0)\n"
+            "c = CurveXYZFourier(16, 1); c.set('xc(0)', 1.0); c.set('xc(1)', 0.3); c.set('zs(1)', 0.3)\n"
+            "bs = JaxBiotSavart([Coil(c, Current(1e5))], device=dev1).set_points(np.array([[1.1, 0.0, 0.05]]))\n"
+            "outs = [bs.B(), bs.AbsB(), bs.B_cyl(), *bs.dB_by_dcoilcurrents()]\n"
+            "bad = [o.device for o in outs if o.device != dev1]\n"
+            "if bad: raise SystemExit(f'wrong devices: {bad}')\n"
+        )
+        dev_proc = subprocess.run([sys.executable, "-c", two_dev_script], env=two_dev_env, capture_output=True, text=True)
+        self.assertEqual(dev_proc.returncode, 0, dev_proc.stderr)
 
     def test_on_device_kernels_do_not_transfer_host_data(self):
         """On-device kernels and transfers run under transfer_guard('disallow') without host-to-device copies."""
@@ -427,6 +646,77 @@ class BiotSavartKernelTests(unittest.TestCase):
         # Direct forward-mode jvp on biot_savart_B is documented as unsupported due to custom_vjp.
         with self.assertRaises(TypeError):
             jax.jvp(biot_savart_B, (pts, g, gd, curr), (hp, hg, hgd, hc))
+
+    def test_caching_cyl_points_and_current_only_refresh(self):
+        """JaxBiotSavart caches derived cylindrical points without altering GSON and keeps geometry on current-only edits."""
+        field = JaxBiotSavart(self.coils).set_points(self.points)
+        with mock.patch.object(
+            simsopt.jax.biotsavart, "_cart_to_cyl", wraps=simsopt.jax.biotsavart._cart_to_cyl
+        ) as spy_cyl:
+            b_cyl_1 = field.B_cyl()
+            pts_cyl_1 = field.get_points_cyl()
+            b_cyl_2 = field.B_cyl()
+            self.assertEqual(spy_cyl.call_count, 1)
+        np.testing.assert_array_equal(np.asarray(b_cyl_1), np.asarray(b_cyl_2))
+        np.testing.assert_allclose(
+            pts_cyl_1, BiotSavart(self.coils).set_points(self.points).get_points_cyl(), rtol=1e-15, atol=1e-15
+        )
+        # Derived cylindrical cache must not change GSON serialization semantics.
+        self.assertIsNone(field.as_dict(serial_objs_dict={})["points_cyl"])
+
+        # Current-only updates preserve device geometry buffers and unit-current caches.
+        with mock.patch.object(
+            simsopt.jax.biotsavart, "_per_group_unit_field", wraps=simsopt.jax.biotsavart._per_group_unit_field
+        ) as spy_unit:
+            unit_before = field.dB_by_dcoilcurrents()
+            self.assertEqual(spy_unit.call_count, 1)
+            gammas_buf_before, gammadashs_buf_before = field._coil_groups[0][:2]
+
+            for label, mutate in (
+                ("current.x", lambda: setattr(self.currents[0], "x", [2.2e5])),
+                ("current.scale", lambda: setattr(self.coils[-1].current, "scale", 1.7)),
+            ):
+                with self.subTest(edit=label):
+                    mutate()
+                    np.testing.assert_allclose(
+                        field.B(), BiotSavart(self.coils).set_points(self.points).B(), rtol=1e-12, atol=1e-14
+                    )
+                    self.assertIs(field._coil_groups[0][0], gammas_buf_before)
+                    self.assertIs(field._coil_groups[0][1], gammadashs_buf_before)
+                    unit_after = field.dB_by_dcoilcurrents()
+                    self.assertEqual(spy_unit.call_count, 1)
+                    np.testing.assert_array_equal(np.asarray(unit_after[0]), np.asarray(unit_before[0]))
+
+            # Geometry edit invalidates both device geometry buffers and unit-current cache.
+            self.curves[0].x = self.curves[0].x + 3e-3
+            unit_after_geom = field.dB_by_dcoilcurrents()
+            self.assertEqual(spy_unit.call_count, 2)
+            self.assertIsNot(field._coil_groups[0][0], gammas_buf_before)
+            np.testing.assert_allclose(
+                unit_after_geom[0],
+                BiotSavart(self.coils).set_points(self.points).dB_by_dcoilcurrents()[0],
+                rtol=1e-11,
+                atol=1e-12,
+            )
+
+        # Unnotified CurvePerturbed.resample() followed by a ScaledCurrent.scale edit must still see fresh geometry.
+        pc = CurvePerturbed(
+            self.curves[0],
+            PerturbationSample(
+                GaussianSampler(self.curves[0].quadpoints, 1e-2, 0.2, n_derivs=1), randomgen=np.random.default_rng(0)
+            ),
+        )
+        pcoil = Coil(pc, ScaledCurrent(Current(1e5), 1.0))
+        pfield = JaxBiotSavart([pcoil]).set_points(self.points)
+        _ = pfield.B()
+        _ = pfield.dB_by_dcoilcurrents()
+        pc.resample()
+        pcoil.current.scale = 2.0
+        pnative = BiotSavart([pcoil]).set_points(self.points)
+        np.testing.assert_allclose(pfield.B(), pnative.B(), rtol=1e-12, atol=1e-13)
+        np.testing.assert_allclose(
+            pfield.dB_by_dcoilcurrents()[0], pnative.dB_by_dcoilcurrents()[0], rtol=1e-12, atol=1e-13
+        )
 
 
 if __name__ == "__main__":

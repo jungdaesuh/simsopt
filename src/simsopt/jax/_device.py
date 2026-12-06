@@ -78,12 +78,13 @@ def _copy_numpy_leaves(arg):
     )
 
 
-def to_device_f64(value, device=None) -> jax.Array:
+def to_device_f64(value, device=None, *, copy_array: bool = False) -> jax.Array:
     """Enable float64 and place ``value`` as a float64 ``jax.Array`` safely.
 
     Args:
         value (array-like): Input array, scalar, sequence, JAX array, or tracer.
         device (str | jax.Device | None): Optional target JAX placement.
+        copy_array (bool): Copy existing ``jax.Array`` buffers before placement.
 
     Returns:
         jax.Array: Float64 JAX array (or tracer) placed on ``device``.
@@ -93,7 +94,11 @@ def to_device_f64(value, device=None) -> jax.Array:
     if isinstance(value, jax.core.Tracer):
         return value if value.dtype == jnp.float64 else jnp.asarray(value, dtype=jnp.float64)
     if isinstance(value, jax.Array):
-        arr = jnp.asarray(value, dtype=jnp.float64)
+        arr = (
+            jnp.array(value, dtype=jnp.float64, copy=True)
+            if copy_array
+            else jnp.asarray(value, dtype=jnp.float64)
+        )
         if resolved is not None and arr.device != resolved:
             arr = jax.device_put(arr, device=resolved)
         return arr
