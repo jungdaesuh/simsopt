@@ -26,11 +26,36 @@ _MU0_OVER_4PI = _scipy_constants.mu_0 / (4.0 * np.pi)
 COIL_CHUNK_SIZE = 64
 QUADRATURE_BLOCK_SIZE = 64
 POINT_CHUNK_SIZE = 256
+_HESSIAN_POINT_CHUNK_DIVISOR = 8
+_SYM6_PAIRS = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
+_SYM6_UNPACK_INDEX = ((0, 1, 2), (1, 3, 4), (2, 4, 5))
+
+
+def hessian_point_chunk_size(point_chunk_size: int) -> int:
+    """Return the spatial-Hessian point tile size for a value tile size.
+
+    Analytical spatial-Hessian kernels materialize 6 symmetric derivative pairs
+    (18 components for ``d2B/dXdX``) per point-quadrature pair, so they tile
+    points at one eighth of ``point_chunk_size`` (or ``0`` when tiling is disabled).
+
+    Args:
+        point_chunk_size (int): Value/Jacobian point tile size (non-positive disables tiling).
+
+    Returns:
+        int: Derived point tile size for spatial-Hessian kernels (``0`` if disabled).
+    """
+    return 0 if point_chunk_size <= 0 else max(1, point_chunk_size // _HESSIAN_POINT_CHUNK_DIVISOR)
+
+
+class _Integrand(Enum):
+    B = "B"
+    A = "A"
 
 
 class _DiffMode(Enum):
     VALUE = "value"
     JACOBIAN = "jacobian"
+    HESSIAN = "hessian"
     VALUE_AND_JACOBIAN = "value_and_jacobian"
 
 
@@ -210,6 +235,39 @@ def _biot_savart_dB_integrand(x, gammas, gammadashs):
     return _biot_savart_B_and_dB_integrand(x, gammas, gammadashs)[3:]
 
 
+def _biot_savart_d2B_sym6_integrand(x, gammas, gammadashs):
+    """Symmetric 6-pair (18-component) analytical spatial Hessian integrand for ``B``."""
+    rx, ry, rz = x[0] - gammas[..., 0], x[1] - gammas[..., 1], x[2] - gammas[..., 2]
+    r_inv = lax.rsqrt(rx * rx + ry * ry + rz * rz)
+    r_inv2 = r_inv * r_inv
+    r_inv5 = (r_inv2 * r_inv) * r_inv2
+    m3_r5 = jnp.asarray(-3.0, dtype=jnp.float64) * r_inv5
+    f15_r7 = jnp.asarray(15.0, dtype=jnp.float64) * (r_inv5 * r_inv2)
+
+    tx, ty, tz = gammadashs[..., 0], gammadashs[..., 1], gammadashs[..., 2]
+    cx, cy, cz = ty * rz - tz * ry, tz * rx - tx * rz, tx * ry - ty * rx
+    # Compute all 6 unique symmetric pairs directly (never Laplace-eliminate zz).
+    r_arr = (rx, ry, rz)
+    t_cross_e = ((None, tz, -ty), (-tz, None, tx), (ty, -tx, None))
+    out = []
+    for i, j in _SYM6_PAIRS:
+        ri, rj = r_arr[i], r_arr[j]
+        f3 = f15_r7 * ri * rj + (m3_r5 if i == j else 0.0)
+        for comp_idx, cl in enumerate((cx, cy, cz)):
+            t_ej, t_ei = t_cross_e[j][comp_idx], t_cross_e[i][comp_idx]
+            term12 = t_ej * ri if t_ej is not None else None
+            if t_ei is not None:
+                term12 = (t_ei * rj) if term12 is None else (term12 + t_ei * rj)
+            out.append(f3 * cl if term12 is None else (m3_r5 * term12 + f3 * cl))
+    return tuple(out)
+
+
+def _unpack_sym6_hessian(flat18: jax.Array) -> jax.Array:
+    """Unpack 6 symmetric derivative pairs ``(..., 18)`` into ``(..., 3, 3, 3)``."""
+    sym6 = jnp.reshape(flat18, flat18.shape[:-1] + (6, 3))
+    return sym6[..., jnp.asarray(_SYM6_UNPACK_INDEX, dtype=jnp.int32), :]
+
+
 def _biot_savart_B_vjp_points_integrand(x, v, gammas, gammadashs):
     """Pullback integrand of ``v . B(x)`` w.r.t. ``x`` via translation invariance ``d_x = -d_gamma``."""
     rx, ry, rz = x[0] - gammas[..., 0], x[1] - gammas[..., 1], x[2] - gammas[..., 2]
@@ -312,6 +370,65 @@ def _biot_savart_B_and_dB_vjp_coils_block(p_pts, p_v, p_vg, g_blk, gd_blk):
     r_inv7_15 = jnp.asarray(15.0, dtype=jnp.float64) * (r_inv5 * r_inv2)
     return _B_vjp_slot(rx, ry, rz, r_inv3, r_inv5_3, tx, ty, tz, p_v) + _dB_vjp_slot(
         rx, ry, rz, r_inv3, r_inv5_3, r_inv7_15, tx, ty, tz, p_vg
+    )
+
+
+def _A_vjp_slot(rx, ry, rz, r_inv, r_inv3, tx, ty, tz, p_v):
+    """Analytical ``A`` pullback slot from precomputed displacement scalars."""
+    vx, vy, vz = p_v[None, None, :, 0], p_v[None, None, :, 1], p_v[None, None, :, 2]
+    vt = (vx * tx + vy * ty + vz * tz) * r_inv3
+    return (
+        jnp.sum(vx * r_inv, axis=2),
+        jnp.sum(vy * r_inv, axis=2),
+        jnp.sum(vz * r_inv, axis=2),
+        jnp.sum(rx * vt, axis=2),
+        jnp.sum(ry * vt, axis=2),
+        jnp.sum(rz * vt, axis=2),
+    )
+
+
+def _dA_vjp_slot(rx, ry, rz, r_inv3, r_inv5_3, tx, ty, tz, p_vg):
+    """Analytical ``dA/dX`` pullback slot from precomputed displacement scalars."""
+    r_arr = (rx, ry, rz)
+    utx = uty = utz = dot_sum = jnp.zeros_like(rx)
+    vt_list = []
+    for k in range(3):
+        vkx, vky, vkz = p_vg[None, None, :, k, 0], p_vg[None, None, :, k, 1], p_vg[None, None, :, k, 2]
+        rk_r3 = r_arr[k] * r_inv3
+        utx, uty, utz = utx - vkx * rk_r3, uty - vky * rk_r3, utz - vkz * rk_r3
+        vtk = vkx * tx + vky * ty + vkz * tz
+        vt_list.append(vtk)
+        dot_sum = dot_sum + vtk * r_arr[k]
+    s_r5 = dot_sum * r_inv5_3
+    return tuple(
+        jnp.sum(comp, axis=2)
+        for comp in (
+            utx,
+            uty,
+            utz,
+            vt_list[0] * r_inv3 - rx * s_r5,
+            vt_list[1] * r_inv3 - ry * s_r5,
+            vt_list[2] * r_inv3 - rz * s_r5,
+        )
+    )
+
+
+def _biot_savart_A_vjp_coils_block(p_pts, p_v, g_blk, gd_blk):
+    rx, ry, rz, r_inv, _r2, r_inv3, tx, ty, tz = _vjp_block_geom(p_pts, g_blk, gd_blk)
+    return _A_vjp_slot(rx, ry, rz, r_inv, r_inv3, tx, ty, tz, p_v)
+
+
+def _biot_savart_dA_vjp_coils_block(p_pts, p_vg, g_blk, gd_blk):
+    rx, ry, rz, _r1, r_inv2, r_inv3, tx, ty, tz = _vjp_block_geom(p_pts, g_blk, gd_blk)
+    r_inv5_3 = jnp.asarray(3.0, dtype=jnp.float64) * (r_inv3 * r_inv2)
+    return _dA_vjp_slot(rx, ry, rz, r_inv3, r_inv5_3, tx, ty, tz, p_vg)
+
+
+def _biot_savart_A_and_dA_vjp_coils_block(p_pts, p_v, p_vg, g_blk, gd_blk):
+    rx, ry, rz, r_inv, r_inv2, r_inv3, tx, ty, tz = _vjp_block_geom(p_pts, g_blk, gd_blk)
+    r_inv5_3 = jnp.asarray(3.0, dtype=jnp.float64) * (r_inv3 * r_inv2)
+    return _A_vjp_slot(rx, ry, rz, r_inv, r_inv3, tx, ty, tz, p_v) + _dA_vjp_slot(
+        rx, ry, rz, r_inv3, r_inv5_3, tx, ty, tz, p_vg
     )
 
 
@@ -420,6 +537,69 @@ def _tile_coil_quad_vjp(
     return acc0[0] if num_slots == 1 else acc0
 
 
+def _make_A_gemm_kernel(diff_mode, coil_cs: int, quad_bs: int, point_cs: int):
+    """Build a bilinear GEMM-factored vector-potential kernel (never splits ``x - gamma``)."""
+    out_tail = (3,) if diff_mode is _DiffMode.VALUE else ((3, 3) if diff_mode is _DiffMode.JACOBIAN else (3, 3, 3))
+    kernel_point_cs = hessian_point_chunk_size(point_cs) if diff_mode is _DiffMode.HESSIAN else point_cs
+    cq_bs = coil_cs * quad_bs if (coil_cs > 0 and quad_bs > 0) else 0
+
+    def kernel(points, gammas, gammadashs, currents):
+        n_points = points.shape[0]
+        n_coils, n_quad, _ = gammas.shape
+        if n_points == 0 or n_coils == 0 or n_quad == 0:
+            return jnp.zeros((n_points,) + out_tail, dtype=jnp.float64)
+
+        n_nodes = n_coils * n_quad
+        scale = jnp.asarray(_MU0_OVER_4PI / n_quad, dtype=jnp.float64)
+        g_flat = jnp.reshape(gammas, (n_nodes, 3))
+        wt = jnp.reshape(gammadashs * currents[:, None, None], (n_nodes, 3))
+
+        def chunk_fn(p_blk):
+            def dot_wt(mat, wt_b):
+                return lax.dot_general(mat, wt_b, (((1,), (0,)), ((), ())), precision=lax.Precision.HIGHEST)
+
+            def reduce_nodes(g_b, wt_b):
+                rx = p_blk[:, None, 0] - g_b[None, :, 0]
+                ry = p_blk[:, None, 1] - g_b[None, :, 1]
+                rz = p_blk[:, None, 2] - g_b[None, :, 2]
+                r_inv = lax.rsqrt(rx * rx + ry * ry + rz * rz)
+                if diff_mode is _DiffMode.VALUE:
+                    return dot_wt(r_inv, wt_b)
+                r_inv2 = r_inv * r_inv
+                r_inv3 = r_inv2 * r_inv
+                if diff_mode is _DiffMode.JACOBIAN:
+                    neg_r3 = -r_inv3
+                    return jnp.stack((dot_wt(rx * neg_r3, wt_b), dot_wt(ry * neg_r3, wt_b), dot_wt(rz * neg_r3, wt_b)), axis=1)
+                if diff_mode is _DiffMode.HESSIAN:
+                    # Compute all 6 symmetric pairs directly (never Laplace-eliminate zz).
+                    t3_r5 = jnp.asarray(3.0, dtype=jnp.float64) * (r_inv3 * r_inv2)
+                    h_list = (
+                        t3_r5 * rx * rx - r_inv3,
+                        t3_r5 * rx * ry,
+                        t3_r5 * rx * rz,
+                        t3_r5 * ry * ry - r_inv3,
+                        t3_r5 * ry * rz,
+                        t3_r5 * rz * rz - r_inv3,
+                    )
+                    sym6 = jnp.stack([dot_wt(h_ij, wt_b) for h_ij in h_list], axis=1)
+                    return sym6[:, jnp.asarray(_SYM6_UNPACK_INDEX, dtype=jnp.int32), :]
+                raise ValueError(f"Unsupported diff mode for A: {diff_mode!r}")
+
+            acc = _block_sum(
+                (g_flat, wt),
+                axis=0,
+                block_size=cq_bs,
+                zero=jnp.zeros((p_blk.shape[0],) + out_tail, dtype=jnp.float64),
+                reduce_block=reduce_nodes,
+            )
+            return scale * acc
+
+        return _point_chunk_reduce(points, chunk_fn, kernel_point_cs)
+
+    kernel.__name__ = f"biotsavart_A_{diff_mode.value}"
+    return jit(kernel)
+
+
 def _coil_chunk_quad_sum(
     x, gammas, gammadashs, currents, *, coil_cs: int, quad_bs: int, integrand, num_components: int = 3, zero=None, finalize=None
 ):
@@ -451,6 +631,12 @@ _B_MODE_SPECS = {
         lambda: jnp.zeros((3, 3), dtype=jnp.float64),
         lambda w, scale: scale * jnp.reshape(jnp.stack(w), (3, 3)),
     ),
+    _DiffMode.HESSIAN: (
+        _biot_savart_d2B_sym6_integrand,
+        18,
+        lambda: jnp.zeros((3, 3, 3), dtype=jnp.float64),
+        lambda w, scale: _unpack_sym6_hessian(scale * jnp.stack(w)),
+    ),
     _DiffMode.VALUE_AND_JACOBIAN: (
         _biot_savart_B_and_dB_integrand,
         12,
@@ -461,11 +647,14 @@ _B_MODE_SPECS = {
 
 
 @lru_cache(maxsize=64)
-def _make_kernel(diff_mode, coil_cs: int, quad_bs: int, point_cs: int):
+def _make_kernel(integrand_key, diff_mode, coil_cs: int, quad_bs: int, point_cs: int):
     """Build and JIT-compile a Biot-Savart kernel for the requested tiling."""
+    if integrand_key is _Integrand.A:
+        return _make_A_gemm_kernel(diff_mode, coil_cs, quad_bs, point_cs)
     if diff_mode not in _B_MODE_SPECS:
         raise ValueError(f"Unsupported diff mode: {diff_mode!r}")
     integrand, num_components, zero_fn, finalize_fn = _B_MODE_SPECS[diff_mode]
+    kernel_point_cs = hessian_point_chunk_size(point_cs) if diff_mode is _DiffMode.HESSIAN else point_cs
 
     def eval_forward(points, gammas, gammadashs, currents):
         return _point_chunk_reduce(
@@ -484,10 +673,10 @@ def _make_kernel(diff_mode, coil_cs: int, quad_bs: int, point_cs: int):
                     finalize=finalize_fn,
                 )
             )(chunk),
-            point_cs,
+            kernel_point_cs,
         )
 
-    if diff_mode is _DiffMode.VALUE:
+    if integrand_key is _Integrand.B and diff_mode is _DiffMode.VALUE:
 
         def eval_points_vjp(points, cotangent, gammas, gammadashs, currents):
             return _point_chunk_reduce_many(
@@ -534,25 +723,28 @@ def _make_kernel(diff_mode, coil_cs: int, quad_bs: int, point_cs: int):
     else:
         kernel = eval_forward
 
-    kernel.__name__ = f"biotsavart_B_{diff_mode.value}"
+    kernel.__name__ = f"biotsavart_{integrand_key.value}_{diff_mode.value}"
     return jit(kernel)
 
 
-def _get_kernel(diff_mode):
-    return _make_kernel(diff_mode, COIL_CHUNK_SIZE, QUADRATURE_BLOCK_SIZE, POINT_CHUNK_SIZE)
+def _get_kernel(integrand_key, diff_mode):
+    return _make_kernel(integrand_key, diff_mode, COIL_CHUNK_SIZE, QUADRATURE_BLOCK_SIZE, POINT_CHUNK_SIZE)
 
 
 _VJP_BLOCKS = {
-    _DiffMode.VALUE: (1, _biot_savart_B_vjp_coils_block),
-    _DiffMode.JACOBIAN: (1, _biot_savart_dB_vjp_coils_block),
-    _DiffMode.VALUE_AND_JACOBIAN: (2, _biot_savart_B_and_dB_vjp_coils_block),
+    (_Integrand.B, _DiffMode.VALUE): (1, _biot_savart_B_vjp_coils_block),
+    (_Integrand.B, _DiffMode.JACOBIAN): (1, _biot_savart_dB_vjp_coils_block),
+    (_Integrand.B, _DiffMode.VALUE_AND_JACOBIAN): (2, _biot_savart_B_and_dB_vjp_coils_block),
+    (_Integrand.A, _DiffMode.VALUE): (1, _biot_savart_A_vjp_coils_block),
+    (_Integrand.A, _DiffMode.JACOBIAN): (1, _biot_savart_dA_vjp_coils_block),
+    (_Integrand.A, _DiffMode.VALUE_AND_JACOBIAN): (2, _biot_savart_A_and_dA_vjp_coils_block),
 }
 
 
 @lru_cache(maxsize=64)
-def _make_vjp_kernel(diff_mode, coil_cs: int, quad_bs: int, point_cs: int):
+def _make_vjp_kernel(integrand_key, diff_mode, coil_cs: int, quad_bs: int, point_cs: int):
     """Build and JIT-compile an analytical single- or two-slot coil VJP kernel."""
-    num_slots, reduce_block = _VJP_BLOCKS[diff_mode]
+    num_slots, reduce_block = _VJP_BLOCKS[(integrand_key, diff_mode)]
 
     if num_slots == 1:
 
@@ -584,16 +776,16 @@ def _make_vjp_kernel(diff_mode, coil_cs: int, quad_bs: int, point_cs: int):
                 reduce_p_block=reduce_block,
             )
 
-    kernel.__name__ = f"biotsavart_B_{diff_mode.value}_vjp"
+    kernel.__name__ = f"biotsavart_{integrand_key.value}_{diff_mode.value}_vjp"
     return jit(kernel)
 
 
-def _get_vjp_kernel(diff_mode):
-    return _make_vjp_kernel(diff_mode, COIL_CHUNK_SIZE, QUADRATURE_BLOCK_SIZE, POINT_CHUNK_SIZE)
+def _get_vjp_kernel(integrand_key, diff_mode):
+    return _make_vjp_kernel(integrand_key, diff_mode, COIL_CHUNK_SIZE, QUADRATURE_BLOCK_SIZE, POINT_CHUNK_SIZE)
 
 
-def _get_pair_vjp_kernel():
-    return _get_vjp_kernel(_DiffMode.VALUE_AND_JACOBIAN)
+def _get_pair_vjp_kernel(integrand_key):
+    return _get_vjp_kernel(integrand_key, _DiffMode.VALUE_AND_JACOBIAN)
 
 
 def _eval_public_kernel(kernel, *args):
@@ -630,7 +822,7 @@ def biot_savart_B(points, gammas, gammadashs, currents) -> jax.Array:
     Returns:
         jax.Array: Magnetic field :math:`\mathbf{B}`, shape ``(P, 3)`` [T].
     """
-    return _eval_public_kernel(_get_kernel(_DiffMode.VALUE), points, gammas, gammadashs, currents)
+    return _eval_public_kernel(_get_kernel(_Integrand.B, _DiffMode.VALUE), points, gammas, gammadashs, currents)
 
 
 def biot_savart_dB_by_dX(points, gammas, gammadashs, currents) -> jax.Array:
@@ -645,7 +837,76 @@ def biot_savart_dB_by_dX(points, gammas, gammadashs, currents) -> jax.Array:
     Returns:
         jax.Array: Spatial Jacobian, shape ``(P, 3, 3)`` [T/m], derivative axis before field component.
     """
-    return _eval_public_kernel(_get_kernel(_DiffMode.JACOBIAN), points, gammas, gammadashs, currents)
+    return _eval_public_kernel(_get_kernel(_Integrand.B, _DiffMode.JACOBIAN), points, gammas, gammadashs, currents)
+
+
+def biot_savart_d2B_by_dXdX(points, gammas, gammadashs, currents) -> jax.Array:
+    r"""Evaluate the spatial Hessian :math:`\partial_i \partial_j B_l` over :func:`hessian_point_chunk_size` tiles.
+
+    Args:
+        points (array-like): Evaluation points, shape ``(P, 3)`` [m].
+        gammas (array-like): Coil centerlines, shape ``(C, Q, 3)`` [m].
+        gammadashs (array-like): Coil parameter derivatives, shape ``(C, Q, 3)`` [m].
+        currents (array-like): Coil currents, shape ``(C,)`` [A].
+
+    Returns:
+        jax.Array: Spatial Hessian, shape ``(P, 3, 3, 3)`` [:math:`\mathrm{T/m^2}`].
+    """
+    return _eval_public_kernel(_get_kernel(_Integrand.B, _DiffMode.HESSIAN), points, gammas, gammadashs, currents)
+
+
+def biot_savart_A(points, gammas, gammadashs, currents) -> jax.Array:
+    r"""Evaluate the Coulomb-gauge vector potential :math:`\mathbf{A}` for one rectangular coil group.
+
+    Computes the discretized Coulomb-gauge vector potential (Jackson,
+    *Classical Electrodynamics*, §5.4, eq. 5.32) over ``Q`` uniform samples of
+    :math:`\phi \in [0, 1)` using CODATA 2022 :math:`\mu_0` from ``scipy.constants.mu_0``:
+
+    .. math::
+
+        \mathbf{A}(\mathbf{x}) = \frac{\mu_0}{4\pi} \sum_{c=1}^{C} I_c \frac{1}{Q}
+        \sum_{q=1}^{Q} \frac{\boldsymbol{\gamma}'_{c,q}}{|\mathbf{x} - \boldsymbol{\gamma}_{c,q}|}.
+
+    Args:
+        points (array-like): Evaluation points, shape ``(P, 3)`` [m].
+        gammas (array-like): Coil centerlines, shape ``(C, Q, 3)`` [m].
+        gammadashs (array-like): Coil parameter derivatives, shape ``(C, Q, 3)`` [m].
+        currents (array-like): Coil currents, shape ``(C,)`` [A].
+
+    Returns:
+        jax.Array: Magnetic vector potential :math:`\mathbf{A}`, shape ``(P, 3)`` [T*m].
+    """
+    return _eval_public_kernel(_get_kernel(_Integrand.A, _DiffMode.VALUE), points, gammas, gammadashs, currents)
+
+
+def biot_savart_dA_by_dX(points, gammas, gammadashs, currents) -> jax.Array:
+    r"""Evaluate the spatial Jacobian :math:`(\nabla \mathbf{A})_{p,j,l} = \partial_j A_l`.
+
+    Args:
+        points (array-like): Evaluation points, shape ``(P, 3)`` [m].
+        gammas (array-like): Coil centerlines, shape ``(C, Q, 3)`` [m].
+        gammadashs (array-like): Coil parameter derivatives, shape ``(C, Q, 3)`` [m].
+        currents (array-like): Coil currents, shape ``(C,)`` [A].
+
+    Returns:
+        jax.Array: Spatial Jacobian, shape ``(P, 3, 3)`` [T], derivative axis before potential component.
+    """
+    return _eval_public_kernel(_get_kernel(_Integrand.A, _DiffMode.JACOBIAN), points, gammas, gammadashs, currents)
+
+
+def biot_savart_d2A_by_dXdX(points, gammas, gammadashs, currents) -> jax.Array:
+    r"""Evaluate the spatial Hessian :math:`\partial_i \partial_j A_l` over :func:`hessian_point_chunk_size` tiles.
+
+    Args:
+        points (array-like): Evaluation points, shape ``(P, 3)`` [m].
+        gammas (array-like): Coil centerlines, shape ``(C, Q, 3)`` [m].
+        gammadashs (array-like): Coil parameter derivatives, shape ``(C, Q, 3)`` [m].
+        currents (array-like): Coil currents, shape ``(C,)`` [A].
+
+    Returns:
+        jax.Array: Spatial Hessian, shape ``(P, 3, 3, 3)`` [T/m].
+    """
+    return _eval_public_kernel(_get_kernel(_Integrand.A, _DiffMode.HESSIAN), points, gammas, gammadashs, currents)
 
 
 def biot_savart_B_and_dB(points, gammas, gammadashs, currents) -> tuple[jax.Array, jax.Array]:
@@ -661,7 +922,7 @@ def biot_savart_B_and_dB(points, gammas, gammadashs, currents) -> tuple[jax.Arra
         tuple[jax.Array, jax.Array]: ``(B, dB_by_dX)``, shapes ``(P, 3)`` [T] and ``(P, 3, 3)`` [T/m].
     """
     return _eval_public_kernel(
-        _get_kernel(_DiffMode.VALUE_AND_JACOBIAN), points, gammas, gammadashs, currents
+        _get_kernel(_Integrand.B, _DiffMode.VALUE_AND_JACOBIAN), points, gammas, gammadashs, currents
     )
 
 
@@ -679,7 +940,7 @@ def biot_savart_B_vjp(points, v, gammas, gammadashs, currents) -> tuple[jax.Arra
         tuple[jax.Array, jax.Array, jax.Array]: ``(d_gammas, d_gammadashs, d_currents)`` with
             shapes ``(C, Q, 3)``, ``(C, Q, 3)``, and ``(C,)``.
     """
-    return _eval_public_kernel(_get_vjp_kernel(_DiffMode.VALUE), points, v, gammas, gammadashs, currents)
+    return _eval_public_kernel(_get_vjp_kernel(_Integrand.B, _DiffMode.VALUE), points, v, gammas, gammadashs, currents)
 
 
 def biot_savart_B_and_dB_vjp(
@@ -701,7 +962,7 @@ def biot_savart_B_and_dB_vjp(
             each with shapes ``(C, Q, 3)``, ``(C, Q, 3)``, and ``(C,)``.
     """
     return _eval_public_kernel(
-        _get_pair_vjp_kernel(), points, v, vgrad, gammas, gammadashs, currents
+        _get_pair_vjp_kernel(_Integrand.B), points, v, vgrad, gammas, gammadashs, currents
     )
 
 
@@ -774,15 +1035,23 @@ def _cart_vectors_to_cyl(vectors: jax.Array, points_cyl: jax.Array) -> jax.Array
     )
 
 
-def _per_coil_batch_size() -> int:
+@jit
+def _grad_abs_b_from_b_and_db(B: jax.Array, dB: jax.Array) -> jax.Array:
+    # Zero field yields 0/0 = NaN, matching C++ MagneticField._GradAbsB_impl.
+    return jnp.einsum("pjl,pl->pj", dB, B, precision=lax.Precision.HIGHEST) / jnp.linalg.norm(B, axis=1, keepdims=True)
+
+
+def _per_coil_batch_size(diff_mode) -> int:
     """Bound concurrent coils in ``_per_group_unit_field`` to cap device temp memory."""
-    return 0 if COIL_CHUNK_SIZE <= 0 else max(1, COIL_CHUNK_SIZE // 2)
+    if COIL_CHUNK_SIZE <= 0:
+        return 0
+    return max(1, COIL_CHUNK_SIZE // (4 if diff_mode is _DiffMode.HESSIAN else 2))
 
 
-@partial(jit, static_argnames=("diff_mode", "batch_size"))
-def _per_group_unit_field(points, gammas, gammadashs, diff_mode, batch_size: int):
+@partial(jit, static_argnames=("integrand_key", "diff_mode", "batch_size"))
+def _per_group_unit_field(points, gammas, gammadashs, integrand_key, diff_mode, batch_size: int):
     unit_current = jnp.ones((1,), dtype=jnp.float64)
-    kernel = _get_kernel(diff_mode)
+    kernel = _get_kernel(integrand_key, diff_mode)
 
     def eval_one(coil_pair):
         gamma, gammadash = coil_pair
@@ -961,10 +1230,10 @@ class JaxBiotSavart(Optimizable):
         self._derived_points_cyl_jax = None
         self._field_outputs.clear()
 
-    def _eval_grouped(self, diff_mode, empty_tail):
+    def _eval_grouped(self, integrand_key, diff_mode, empty_tail):
         points = self._require_points()
         groups = self._ensure_coil_groups()
-        cache_key = diff_mode
+        cache_key = (integrand_key, diff_mode)
         if cache_key in self._field_outputs:
             return self._field_outputs[cache_key]
         if not groups:
@@ -977,7 +1246,7 @@ class JaxBiotSavart(Optimizable):
             else:
                 result = to_device_f64(np.zeros((points.shape[0],) + empty_tail, dtype=np.float64), device=dev)
         else:
-            kernel = _get_kernel(diff_mode)
+            kernel = _get_kernel(integrand_key, diff_mode)
             with _device_context(self._device or points):
                 result = kernel(points, groups[0][0], groups[0][1], groups[0][2])
                 for gammas, gammadashs, currents, _indices in groups[1:]:
@@ -992,23 +1261,39 @@ class JaxBiotSavart(Optimizable):
 
     def B(self) -> jax.Array:
         """Evaluate the Cartesian magnetic field :math:`\\mathbf{B}`, shape ``(P, 3)`` [T]."""
-        return self._eval_grouped(_DiffMode.VALUE, (3,))
+        return self._eval_grouped(_Integrand.B, _DiffMode.VALUE, (3,))
 
     def dB_by_dX(self) -> jax.Array:
         """Evaluate the spatial Jacobian :math:`\\nabla \\mathbf{B}`, shape ``(P, 3, 3)`` [T/m]."""
-        return self._eval_grouped(_DiffMode.JACOBIAN, (3, 3))
+        return self._eval_grouped(_Integrand.B, _DiffMode.JACOBIAN, (3, 3))
+
+    def d2B_by_dXdX(self) -> jax.Array:
+        """Evaluate the spatial Hessian :math:`\\nabla \\nabla \\mathbf{B}`, shape ``(P, 3, 3, 3)`` [T/m^2]."""
+        return self._eval_grouped(_Integrand.B, _DiffMode.HESSIAN, (3, 3, 3))
 
     def B_and_dB(self) -> tuple[jax.Array, jax.Array]:
         """Evaluate :math:`(\\mathbf{B}, \\nabla \\mathbf{B})`, shapes ``(P, 3)`` [T] and ``(P, 3, 3)`` [T/m]."""
         self._require_points()
         self._ensure_coil_groups()
-        b_key, db_key = _DiffMode.VALUE, _DiffMode.JACOBIAN
+        b_key, db_key = (_Integrand.B, _DiffMode.VALUE), (_Integrand.B, _DiffMode.JACOBIAN)
         if b_key in self._field_outputs and db_key in self._field_outputs:
             return self._field_outputs[b_key], self._field_outputs[db_key]
-        b_val, db_val = self._eval_grouped(_DiffMode.VALUE_AND_JACOBIAN, ((3,), (3, 3)))
+        b_val, db_val = self._eval_grouped(_Integrand.B, _DiffMode.VALUE_AND_JACOBIAN, ((3,), (3, 3)))
         self._field_outputs[b_key], self._field_outputs[db_key] = b_val, db_val
-        self._field_outputs.pop(_DiffMode.VALUE_AND_JACOBIAN, None)
+        self._field_outputs.pop((_Integrand.B, _DiffMode.VALUE_AND_JACOBIAN), None)
         return b_val, db_val
+
+    def A(self) -> jax.Array:
+        """Evaluate the Cartesian vector potential :math:`\\mathbf{A}`, shape ``(P, 3)`` [T*m]."""
+        return self._eval_grouped(_Integrand.A, _DiffMode.VALUE, (3,))
+
+    def dA_by_dX(self) -> jax.Array:
+        """Evaluate the spatial Jacobian :math:`\\nabla \\mathbf{A}`, shape ``(P, 3, 3)`` [T]."""
+        return self._eval_grouped(_Integrand.A, _DiffMode.JACOBIAN, (3, 3))
+
+    def d2A_by_dXdX(self) -> jax.Array:
+        """Evaluate the spatial Hessian :math:`\\nabla \\nabla \\mathbf{A}`, shape ``(P, 3, 3, 3)`` [T/m]."""
+        return self._eval_grouped(_Integrand.A, _DiffMode.HESSIAN, (3, 3, 3))
 
     def AbsB(self) -> jax.Array:
         """Evaluate the magnetic-field magnitude :math:`|\\mathbf{B}|`, shape ``(P, 1)`` [T]."""
@@ -1016,21 +1301,37 @@ class JaxBiotSavart(Optimizable):
         with _device_context(self._device or B_val):
             return jnp.linalg.norm(B_val, axis=1, keepdims=True)
 
+    def GradAbsB(self) -> jax.Array:
+        """Evaluate :math:`\\nabla |\\mathbf{B}|` in Cartesian coordinates, shape ``(P, 3)`` [T/m]."""
+        B_val, dB_val = self.B_and_dB()
+        with _device_context(self._device or B_val):
+            return _grad_abs_b_from_b_and_db(B_val, dB_val)
+
     def B_cyl(self) -> jax.Array:
         """Evaluate cylindrical components ``(B_R, B_phi, B_Z)``, shape ``(P, 3)`` [T]."""
         return self._to_cyl(self.B())
 
-    def _eval_per_coil_unit(self, diff_mode) -> list[jax.Array]:
+    def A_cyl(self) -> jax.Array:
+        """Evaluate cylindrical components ``(A_R, A_phi, A_Z)``, shape ``(P, 3)`` [T*m]."""
+        return self._to_cyl(self.A())
+
+    def GradAbsB_cyl(self) -> jax.Array:
+        """Evaluate cylindrical components of :math:`\\nabla |\\mathbf{B}|`, shape ``(P, 3)`` [T/m]."""
+        return self._to_cyl(self.GradAbsB())
+
+    def _eval_per_coil_unit(self, integrand_key, diff_mode) -> list[jax.Array]:
         points = self._require_points()
         groups = self._ensure_coil_groups()
-        cache_key = ("per_coil", diff_mode)
+        cache_key = ("per_coil", integrand_key, diff_mode)
         cached = self._field_outputs.get(cache_key)
         if cached is None:
             per_coil: list[jax.Array | None] = [None] * len(self._coils)
-            batch_size = _per_coil_batch_size()
+            batch_size = _per_coil_batch_size(diff_mode)
             with _device_context(self._device or points):
                 for gammas, gammadashs, _currents, indices in groups:
-                    group_out = _per_group_unit_field(points, gammas, gammadashs, diff_mode, batch_size)
+                    group_out = _per_group_unit_field(
+                        points, gammas, gammadashs, integrand_key, diff_mode, batch_size
+                    )
                     for pos, coil_idx in enumerate(indices):
                         per_coil[coil_idx] = group_out[pos]
             cached = tuple(per_coil)
@@ -1039,11 +1340,27 @@ class JaxBiotSavart(Optimizable):
 
     def dB_by_dcoilcurrents(self, compute_derivatives: int = 0) -> list[jax.Array]:
         """Return unit-current magnetic field :math:`\\partial_{I_c} \\mathbf{B}` per coil, shapes ``(P, 3)`` [T/A]."""
-        return self._eval_per_coil_unit(_DiffMode.VALUE)
+        return self._eval_per_coil_unit(_Integrand.B, _DiffMode.VALUE)
 
     def d2B_by_dXdcoilcurrents(self, compute_derivatives: int = 1) -> list[jax.Array]:
         """Return unit-current spatial Jacobian :math:`\\partial_{I_c} \\nabla \\mathbf{B}` per coil, shapes ``(P, 3, 3)`` [T/(m*A)]."""
-        return self._eval_per_coil_unit(_DiffMode.JACOBIAN)
+        return self._eval_per_coil_unit(_Integrand.B, _DiffMode.JACOBIAN)
+
+    def d3B_by_dXdXdcoilcurrents(self, compute_derivatives: int = 2) -> list[jax.Array]:
+        """Return unit-current spatial Hessian :math:`\\partial_{I_c} \\nabla\\nabla \\mathbf{B}` per coil, shapes ``(P, 3, 3, 3)`` [T/(m^2*A)]."""
+        return self._eval_per_coil_unit(_Integrand.B, _DiffMode.HESSIAN)
+
+    def dA_by_dcoilcurrents(self, compute_derivatives: int = 0) -> list[jax.Array]:
+        """Return unit-current vector potential :math:`\\partial_{I_c} \\mathbf{A}` per coil, shapes ``(P, 3)`` [T*m/A]."""
+        return self._eval_per_coil_unit(_Integrand.A, _DiffMode.VALUE)
+
+    def d2A_by_dXdcoilcurrents(self, compute_derivatives: int = 1) -> list[jax.Array]:
+        """Return unit-current Jacobian :math:`\\partial_{I_c} \\nabla \\mathbf{A}` per coil, shapes ``(P, 3, 3)`` [T/A]."""
+        return self._eval_per_coil_unit(_Integrand.A, _DiffMode.JACOBIAN)
+
+    def d3A_by_dXdXdcoilcurrents(self, compute_derivatives: int = 2) -> list[jax.Array]:
+        """Return unit-current Hessian :math:`\\partial_{I_c} \\nabla\\nabla \\mathbf{A}` per coil, shapes ``(P, 3, 3, 3)`` [T/(m*A)]."""
+        return self._eval_per_coil_unit(_Integrand.A, _DiffMode.HESSIAN)
 
     def _group_cotangents_to_derivatives(self, groups, device_slots) -> tuple[Derivative, ...]:
         """Copy grouped device cotangents to host once and pull back through public coils."""
@@ -1065,19 +1382,19 @@ class JaxBiotSavart(Optimizable):
             derivatives.append(acc)
         return tuple(derivatives)
 
-    def _vjp_single(self, diff_mode, cotangent, expected_tail: tuple[int, ...]) -> Derivative:
+    def _vjp_single(self, integrand_key, diff_mode, cotangent, expected_tail: tuple[int, ...]) -> Derivative:
         points = self._require_points()
         groups = self._ensure_coil_groups()
         cot = to_device_f64(cotangent, device=self._device)
         expected_shape = (points.shape[0],) + expected_tail
         if cot.shape != expected_shape:
             raise ValueError(f"Expected cotangent shape {expected_shape}, got {cot.shape}.")
-        vjp_kernel = _get_vjp_kernel(diff_mode)
+        vjp_kernel = _get_vjp_kernel(integrand_key, diff_mode)
         with _device_context(self._device or points):
             slot = [vjp_kernel(points, cot, g, gd, curr) for g, gd, curr, _ in groups]
         return self._group_cotangents_to_derivatives(groups, (slot,))[0]
 
-    def _vjp_pair(self, v, vgrad) -> tuple[Derivative, Derivative]:
+    def _vjp_pair(self, integrand_key, v, vgrad) -> tuple[Derivative, Derivative]:
         points = self._require_points()
         groups = self._ensure_coil_groups()
         v_arr = to_device_f64(v, device=self._device)
@@ -1086,7 +1403,7 @@ class JaxBiotSavart(Optimizable):
             raise ValueError(f"Expected value cotangent shape {(points.shape[0], 3)}, got {v_arr.shape}.")
         if vg_arr.shape != (points.shape[0], 3, 3):
             raise ValueError(f"Expected Jacobian cotangent shape {(points.shape[0], 3, 3)}, got {vg_arr.shape}.")
-        pair_vjp = _get_pair_vjp_kernel()
+        pair_vjp = _get_pair_vjp_kernel(integrand_key)
         with _device_context(self._device or points):
             paired = [pair_vjp(points, v_arr, vg_arr, g, gd, curr) for g, gd, curr, _ in groups]
         val_slot = [slot0 for slot0, _slot1 in paired]
@@ -1096,11 +1413,19 @@ class JaxBiotSavart(Optimizable):
 
     def B_vjp(self, v) -> Derivative:
         """Vector-Jacobian product of :math:`\\mathbf{B}` w.r.t. coil DOFs for cotangent ``v`` of shape ``(P, 3)``."""
-        return self._vjp_single(_DiffMode.VALUE, v, (3,))
+        return self._vjp_single(_Integrand.B, _DiffMode.VALUE, v, (3,))
 
     def B_and_dB_vjp(self, v, vgrad) -> tuple[Derivative, Derivative]:
         """Separate VJPs ``(B_vjp, dB_vjp)`` for cotangents ``v`` ``(P, 3)`` and ``vgrad`` ``(P, 3, 3)``."""
-        return self._vjp_pair(v, vgrad)
+        return self._vjp_pair(_Integrand.B, v, vgrad)
+
+    def A_vjp(self, v) -> Derivative:
+        """Vector-Jacobian product of :math:`\\mathbf{A}` w.r.t. coil DOFs for cotangent ``v`` of shape ``(P, 3)``."""
+        return self._vjp_single(_Integrand.A, _DiffMode.VALUE, v, (3,))
+
+    def A_and_dA_vjp(self, v, vgrad) -> tuple[Derivative, Derivative]:
+        """Separate VJPs ``(A_vjp, dA_vjp)`` for cotangents ``v`` ``(P, 3)`` and ``vgrad`` ``(P, 3, 3)``."""
+        return self._vjp_pair(_Integrand.A, v, vgrad)
 
     def _add_child(self, child: Optimizable) -> None:
         # Reject native field sums/scalings without importing simsopt.field (which pulls simsopt.geo).
