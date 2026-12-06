@@ -23,15 +23,26 @@ from simsopt.field.coil import Coil, Current, CurrentSum, ScaledCurrent
 from simsopt.geo.curve import RotatedCurve
 from simsopt.geo.curvexyzfourier import CurveXYZFourier, JaxCurveXYZFourier
 
-from ._device import ensure_x64, jit, resolve_device, to_device_bool, to_device_f64, to_device_i32
+from ._device import (
+    _device_context,
+    ensure_x64,
+    jit,
+    resolve_device,
+    to_device_bool,
+    to_device_f64,
+    to_device_i32,
+)
+from .biotsavart import biot_savart_B
 
 __all__ = [
     "JaxCoilModel",
     "JaxCoilParams",
     "JaxFourierCoilGroupModel",
+    "biot_savart_B_coils",
     "eval_coil_group",
     "eval_coils",
     "eval_coils_in_order",
+    "get_coils",
     "put_coils",
 ]
 
@@ -532,6 +543,26 @@ def put_coils(
     return model, JaxCoilParams(free_dofs=to_device_f64(free_dofs_host, device=resolved_device))
 
 
+def _eval_coil_group_derivs(
+    group: JaxFourierCoilGroupModel, params: JaxCoilParams, deriv_count: int
+) -> tuple[jax.Array, jax.Array]:
+    """Evaluate the first ``deriv_count`` curve derivative orders and currents for one group."""
+    _check_free_dofs(params.free_dofs, group.n_free_dofs)
+    if params.free_dofs.size == 0:
+        curve_dofs, full_currents = group.fixed_curve_dofs, group.fixed_current_dofs
+    else:
+        curve_dofs = jnp.where(group.curve_free_mask, params.free_dofs[group.curve_free_idx], group.fixed_curve_dofs)
+        full_currents = jnp.where(
+            group.current_free_mask, params.free_dofs[group.current_free_idx], group.fixed_current_dofs
+        )
+
+    coeffs = curve_dofs.reshape(curve_dofs.shape[0], 3, 2 * group.order + 1)
+    einsum_spec = "ncd,kdq->knqc" if group.shared_basis else "ncd,kndq->knqc"
+    base_evals = jnp.einsum(einsum_spec, coeffs, group.basis_derivs[:deriv_count])
+    coil_evals = jnp.einsum("kcqi,cij->kcqj", base_evals[:, group.base_curve_of_coil, :, :], group.rotmat)
+    return coil_evals, group.current_matrix @ full_currents
+
+
 @jit
 def eval_coil_group(group: JaxFourierCoilGroupModel, params: JaxCoilParams) -> tuple[jax.Array, ...]:
     """Evaluate positions [m], derivatives, and currents [A] for one group.
@@ -544,20 +575,7 @@ def eval_coil_group(group: JaxFourierCoilGroupModel, params: JaxCoilParams) -> t
         ``(gammas, gammadashs, currents[, gammadashdashs[, gammadashdashdashs]])``
         with curve arrays of shape ``(C_g, Q, 3)`` [m] and ``currents`` of shape ``(C_g,)`` [A].
     """
-    _check_free_dofs(params.free_dofs, group.n_free_dofs)
-    if params.free_dofs.size == 0:
-        curve_dofs, full_currents = group.fixed_curve_dofs, group.fixed_current_dofs
-    else:
-        curve_dofs = jnp.where(group.curve_free_mask, params.free_dofs[group.curve_free_idx], group.fixed_curve_dofs)
-        full_currents = jnp.where(
-            group.current_free_mask, params.free_dofs[group.current_free_idx], group.fixed_current_dofs
-        )
-
-    coeffs = curve_dofs.reshape(curve_dofs.shape[0], 3, 2 * group.order + 1)
-    einsum_spec = "ncd,kdq->knqc" if group.shared_basis else "ncd,kndq->knqc"
-    base_evals = jnp.einsum(einsum_spec, coeffs, group.basis_derivs)
-    coil_evals = jnp.einsum("kcqi,cij->kcqj", base_evals[:, group.base_curve_of_coil, :, :], group.rotmat)
-    currents = group.current_matrix @ full_currents
+    coil_evals, currents = _eval_coil_group_derivs(group, params, group.max_deriv_order + 1)
     return (coil_evals[0], coil_evals[1], currents, *(coil_evals[k] for k in range(2, group.max_deriv_order + 1)))
 
 
@@ -596,3 +614,158 @@ def eval_coils_in_order(model: JaxCoilModel, params: JaxCoilParams) -> tuple[tup
     if any(item is None for item in ordered):
         raise RuntimeError("Coil group mapping did not cover all coils.")
     return tuple(item for item in ordered if item is not None)
+
+
+@jit
+def _biot_savart_B_coils_jit(points: jax.Array, model: JaxCoilModel, params: JaxCoilParams) -> jax.Array:
+    if points.ndim != 2 or points.shape[1] != 3:
+        raise ValueError(f"Expected points of shape (n_points, 3), got {points.shape}.")
+    _check_free_dofs(params.free_dofs, model.n_free_dofs)
+    if not model.groups:
+        # Tie zero output to `points` so outer `jax.jit` preserves device placement.
+        return jax.lax.optimization_barrier(jnp.isfinite(points)).astype(jnp.float64) * 0.0
+    total_b = jnp.zeros((points.shape[0], 3), dtype=jnp.float64)
+    for group in model.groups:
+        # Biot-Savart only needs gamma and gammadash; slice basis_derivs[:2] to skip higher derivs.
+        coil_evals, currents = _eval_coil_group_derivs(group, params, 2)
+        total_b = total_b + biot_savart_B(points, coil_evals[0], coil_evals[1], currents)
+    return total_b
+
+
+def _infer_model_device(model: JaxCoilModel, params: JaxCoilParams) -> jax.Device | None:
+    for arr in (params.free_dofs, *(group.rotmat for group in model.groups[:1])):
+        if not isinstance(arr, jax.core.Tracer) and isinstance(arr, jax.Array):
+            devices = arr.devices()
+            if len(devices) == 1:
+                return next(iter(devices))
+    return None
+
+
+def biot_savart_B_coils(
+    points: jax.Array | np.ndarray | Sequence[Sequence[float]], model: JaxCoilModel, params: JaxCoilParams
+) -> jax.Array:
+    r"""Evaluate total Biot-Savart magnetic field [T] at Cartesian points ``(P, 3)`` [m].
+
+    .. math::
+
+        \mathbf{B}(\mathbf{x}) = \frac{\mu_0}{4\pi} \sum_{k=1}^{N_{\mathrm{coils}}}
+        I_k \frac{1}{Q_k} \sum_{q=0}^{Q_k - 1}
+        \frac{\boldsymbol{\gamma}_k'(\theta_q) \times (\mathbf{x} - \boldsymbol{\gamma}_k(\theta_q))}
+        {|\mathbf{x} - \boldsymbol{\gamma}_k(\theta_q)|^3}
+
+    JAX-array ``points`` must match ``(model, params)``'s device; host NumPy arrays
+    and sequences are placed onto the model's device automatically.
+
+    Args:
+        points: Cartesian evaluation points, shape ``(P, 3)`` [m].
+        model: Static/device coil model.
+        params: Differentiable coil parameters.
+
+    Returns:
+        Magnetic field array, shape ``(P, 3)`` [T], ``float64``.
+    """
+    pts = (
+        to_device_f64(points)
+        if isinstance(points, (jax.Array, jax.core.Tracer))
+        else to_device_f64(points, device=_infer_model_device(model, params))
+    )
+    with _device_context(pts):
+        return _biot_savart_B_coils_jit(pts, model, params)
+
+
+def _validate_fixed_values(model: JaxCoilModel, entries: tuple[_CoilEntry, ...]) -> None:
+    """Verify fixed curve DOFs and fixed currents on target coils match ``model``."""
+    for group in model.groups:
+        curve_free = np.asarray(group.curve_free_mask, dtype=bool)
+        if not np.all(curve_free):
+            fixed_curves = np.asarray(group.fixed_curve_dofs, dtype=np.float64)
+            base_of_coil = np.asarray(group.base_curve_of_coil, dtype=np.int64)
+            for local_i, orig_idx in enumerate(group.coil_indices):
+                b_idx = int(base_of_coil[local_i])
+                fixed_mask = ~curve_free[b_idx]
+                if fixed_mask.any():
+                    target_full_x = np.asarray(entries[orig_idx][1].local_full_x, dtype=np.float64)
+                    if not np.array_equal(target_full_x[fixed_mask], fixed_curves[b_idx, fixed_mask]):
+                        raise ValueError(
+                            f"Target coil {orig_idx} fixed curve DOF values do not match JaxCoilModel; "
+                            "call put_coils again after changing fixed values."
+                        )
+        curr_free = np.asarray(group.current_free_mask, dtype=bool)
+        if not np.all(curr_free):
+            fixed_currs = np.asarray(group.fixed_current_dofs, dtype=np.float64)
+            seen_dofs: set[Any] = set()
+            target_base_currents: list[Current] = []
+            for orig_idx in group.coil_indices:
+                for dofs_key, (curr_obj, _) in entries[orig_idx][3].items():
+                    if dofs_key not in seen_dofs:
+                        seen_dofs.add(dofs_key)
+                        target_base_currents.append(curr_obj)
+            if len(target_base_currents) != fixed_currs.shape[0]:
+                raise ValueError("Target coils fixed current layout does not match JaxCoilModel.")
+            for j, curr_obj in enumerate(target_base_currents):
+                if not curr_free[j] and float(curr_obj.get_value()) != float(fixed_currs[j]):
+                    raise ValueError(
+                        "Target coil fixed current values do not match JaxCoilModel; "
+                        "call put_coils again after changing fixed values."
+                    )
+
+
+def get_coils(model: JaxCoilModel, params: JaxCoilParams, coils: Sequence[Coil]) -> list[Coil]:
+    """Validate target coils positionally and write ``params.free_dofs`` back into ``coils``.
+
+    Validates parameter shape, coil count, types, sharing topology, orders, quadrature
+    points, rotations, current weights, free-DOF masks, and fixed curve/current values
+    before mutating any coil, remapping ``params.free_dofs`` from ``model``'s owner
+    order into the target graph's order regardless of ``Optimizable.name`` creation counters.
+
+    Args:
+        model: Static/device coil model produced by :func:`put_coils`.
+        params: Coil parameters holding updated ``free_dofs``.
+        coils: Compatible target SIMSOPT coil sequence.
+
+    Returns:
+        List of the updated SIMSOPT :class:`~simsopt.field.coil.Coil` objects.
+
+    Raises:
+        ValueError: If ``params.free_dofs`` shape, coil count, structural layout, or
+            fixed curve/current values differ.
+    """
+    host_free = np.asarray(params.free_dofs, dtype=np.float64)
+    _check_free_dofs(host_free, model.n_free_dofs)
+    coils_list = list(coils)
+    if len(coils_list) != model.num_coils:
+        raise ValueError(f"Expected {model.num_coils} coils to match model, got {len(coils_list)}.")
+    for coil_idx, coil in enumerate(coils_list):
+        if type(coil) is not Coil:
+            raise ValueError(f"Expected Coil at index {coil_idx}, got {type(coil).__name__}.")
+
+    root = Optimizable(depends_on=coils_list)
+    try:
+        target_sig, _, target_slices, target_entries = _compute_layout(
+            coils_list, _free_slices_by_dofs(root), ValueError
+        )
+        _validate_free_dof_coverage(target_slices, int(root.dof_size), ValueError)
+        _validate_free_dof_coverage(model.owner_free_slices, model.n_free_dofs, ValueError)
+        if target_sig != model.layout_signature:
+            raise ValueError(
+                "Target coils do not match JaxCoilModel: curve/current types, sharing topology, "
+                "Fourier orders, quadrature points, rotations, current weights, or free-DOF masks differ."
+            )
+        if int(root.dof_size) != model.n_free_dofs:
+            raise ValueError("Target coils DOF layout or free-status mask does not match JaxCoilModel.")
+        if len(model.owner_free_slices) != len(target_slices):
+            raise ValueError("Target coils free-DOF slice count does not match JaxCoilModel.")
+        _validate_fixed_values(model, target_entries)
+        remapped = np.empty(model.n_free_dofs, dtype=np.float64)
+        for (m_start, m_stop), (t_start, t_stop) in zip(model.owner_free_slices, target_slices):
+            if m_stop - m_start != t_stop - t_start:
+                raise ValueError("Target coils free-DOF layout does not match JaxCoilModel.")
+            remapped[t_start:t_stop] = host_free[m_start:m_stop]
+        if remapped.size > 0:
+            for opt, (start, stop) in root.dof_indices.items():
+                if stop > start:
+                    opt.local_x = remapped[start:stop]
+    finally:
+        _detach_temp_root(root)
+
+    return coils_list
