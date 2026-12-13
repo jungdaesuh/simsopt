@@ -11,6 +11,26 @@ from functools import partial
 __all__ = ['BoozerSurface']
 
 
+def _boozer_newton_solve_persists(success, final_norm, initial_norm):
+    """Decide whether a Newton-type iterate may replace the starting surface.
+
+    The next solve starts from whatever surface, iota and G this solve leaves
+    behind. A converged iterate is kept. A non-converged iterate is kept only if
+    its convergence norm is finite and no larger than the starting norm, so a
+    loosely converged step still advances the start point while a blow-up does
+    not.
+
+    Args:
+        success (bool): Whether the solver met its tolerance.
+        final_norm (float): Convergence norm at the final iterate.
+        initial_norm (float): Convergence norm at the starting point.
+
+    Returns:
+        bool: True if the final iterate should be written to the surface.
+    """
+    return bool(success or (np.isfinite(final_norm) and final_norm <= initial_norm))
+
+
 class BoozerSurface(Optimizable):
     r"""
     The BoozerSurface class computes a flux surface of a BiotSavart magnetic field where the angles
@@ -509,6 +529,9 @@ class BoozerSurface(Optimizable):
         val, dval, d2val = self.boozer_penalty_constraints_vectorized(x, derivatives=2, constraint_weight=constraint_weight, optimize_G=G is not None, weight_inv_modB=weight_inv_modB)
 
         norm = np.linalg.norm(dval)
+        initial_norm = norm
+        initial_dofs = s.get_dofs().copy()
+        initial_iota, initial_G = iota, G
         while i < maxiter and norm > tol:
             d2val += stab*np.identity(d2val.shape[0])
             dx = np.linalg.solve(d2val, dval)
@@ -523,20 +546,28 @@ class BoozerSurface(Optimizable):
         # We use the gradient norm as a proxy for the residual norm
         r = dval  # Use gradient as residual representation
 
-        P, L, U = lu(d2val)
+        # lu() rejects a non-finite Hessian; a diverged solve has no usable factor.
+        PLU = lu(d2val) if np.all(np.isfinite(d2val)) else None
         res = {
             "residual": r, "jacobian": dval, "hessian": d2val, "iter": i, "success": norm <= tol, "G": None,
-            "PLU": (P, L, U), "vjp": partial(boozer_surface_dlsqgrad_dcoils_vjp, weight_inv_modB=weight_inv_modB),
+            "PLU": PLU, "vjp": partial(boozer_surface_dlsqgrad_dcoils_vjp, weight_inv_modB=weight_inv_modB),
             "type": "ls", "weight_inv_modB": weight_inv_modB
         }
-        if G is None:
-            s.set_dofs(x[:-1])
-            iota = x[-1]
+        if _boozer_newton_solve_persists(res['success'], norm, initial_norm):
+            if G is None:
+                s.set_dofs(x[:-1])
+                iota = x[-1]
+            else:
+                s.set_dofs(x[:-2])
+                iota = x[-2]
+                G = x[-1]
+                res['G'] = G
         else:
-            s.set_dofs(x[:-2])
-            iota = x[-2]
-            G = x[-1]
+            # Restore the start point; the factor belongs to the rejected iterate.
+            s.set_dofs(initial_dofs)
+            iota, G = initial_iota, initial_G
             res['G'] = G
+            res['PLU'] = None
         res['iota'] = iota
 
         self.res = res
@@ -585,6 +616,8 @@ class BoozerSurface(Optimizable):
         else:
             x = np.concatenate((s.get_dofs(), [iota, G]))
         norm = 1e10
+        initial_dofs = s.get_dofs().copy()
+        initial_iota, initial_G = iota, G
         if method == 'manual':
             i = 0
             lam = 1.
@@ -593,7 +626,10 @@ class BoozerSurface(Optimizable):
             b = J.T@r
             JTJ = J.T@J
             norm = np.linalg.norm(b)
+            initial_norm = norm
             while i < maxiter and norm > tol:
+                if not (np.all(np.isfinite(JTJ)) and np.all(np.isfinite(b))):
+                    break
                 dx = np.linalg.solve(JTJ + lam * np.diag(np.diag(JTJ)), b)
                 x -= dx
                 r, J = self._get_residual_vector_and_jacobian(
@@ -606,14 +642,21 @@ class BoozerSurface(Optimizable):
             resdict = {
                 "residual": r, "gradient": b, "jacobian": JTJ, "success": norm <= tol
             }
-            if G is None:
-                s.set_dofs(x[:-1])
-                iota = x[-1]
+            if _boozer_newton_solve_persists(resdict['success'], norm, initial_norm):
+                if G is None:
+                    s.set_dofs(x[:-1])
+                    iota = x[-1]
+                else:
+                    s.set_dofs(x[:-2])
+                    iota = x[-2]
+                    G = x[-1]
+                    resdict['G'] = G
             else:
-                s.set_dofs(x[:-2])
-                iota = x[-2]
-                G = x[-1]
-                resdict['G'] = G
+                s.set_dofs(initial_dofs)
+                iota = initial_iota
+                if G is not None:
+                    G = initial_G
+                    resdict['G'] = G
             resdict['s'] = s
             resdict['iota'] = iota
             return resdict
@@ -631,14 +674,24 @@ class BoozerSurface(Optimizable):
             "info": res, "residual": res.fun, "gradient": res.grad, "jacobian": res.jac, "success": res.status > 0,
             "G": None,
         }
-        if G is None:
-            s.set_dofs(res.x[:-1])
-            iota = res.x[-1]
+        # least_squares bounds its own trust-region steps, so only a non-finite
+        # result counts as divergence here.
+        if np.all(np.isfinite(res.x)):
+            if G is None:
+                s.set_dofs(res.x[:-1])
+                iota = res.x[-1]
+            else:
+                s.set_dofs(res.x[:-2])
+                iota = res.x[-2]
+                G = res.x[-1]
+                resdict['G'] = G
         else:
-            s.set_dofs(res.x[:-2])
-            iota = res.x[-2]
-            G = res.x[-1]
-            resdict['G'] = G
+            s.set_dofs(initial_dofs)
+            iota = initial_iota
+            resdict['success'] = False
+            if G is not None:
+                G = initial_G
+                resdict['G'] = G
         resdict['s'] = s
         resdict['iota'] = iota
 
@@ -730,6 +783,9 @@ class BoozerSurface(Optimizable):
             xl = np.concatenate((s.get_dofs(), [iota], lm))
         val, dval = self.boozer_exact_constraints(xl, derivatives=1, optimize_G=G is not None)
         norm = np.linalg.norm(val)
+        initial_norm = norm
+        initial_dofs = s.get_dofs().copy()
+        initial_iota, initial_G = iota, G
         i = 0
         while i < maxiter and norm > tol:
             if s.stellsym:
@@ -756,7 +812,13 @@ class BoozerSurface(Optimizable):
         res = {
             "residual": val, "jacobian": dval, "iter": i, "success": norm <= tol, "lm": lm, "G": None,
         }
-        if G is not None:
+        if not _boozer_newton_solve_persists(res['success'], norm, initial_norm):
+            s.set_dofs(initial_dofs)
+            iota = initial_iota
+            if G is not None:
+                G = initial_G
+                res['G'] = G
+        elif G is not None:
             s.set_dofs(xl[:-4])
             iota = xl[-4]
             G = xl[-3]
