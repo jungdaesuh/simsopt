@@ -371,6 +371,28 @@ class Testing(unittest.TestCase):
             self.assertLess(err_new, 0.3 * err, f"New error should be less than 0.3 * old error: {err_new} < {0.3 * err}")
             err = err_new
 
+    def test_curve_surface_distance_follows_the_surface(self):
+        base_curves, base_currents, ma, nfp, bs = get_data("ncsx", coil_order=10)
+        curves = [c.curve for c in bs.coils]
+        surface = SurfaceRZFourier.from_nphi_ntheta(nfp=3, nphi=32, ntheta=32, ntor=0)
+        surface.set('rc(0,0)', 1.6)
+        surface.set('rc(1,0)', 0.05)
+        surface.set('zs(1,0)', 0.05)
+        J = CurveSurfaceDistance(curves, surface, 0.2)
+        self.assertEqual(J.J(), 0.0)
+        far = J.shortest_distance()
+        # the surface grows towards the coils; only the surface DOFs change
+        surface.set('rc(1,0)', 0.4)
+        surface.set('zs(1,0)', 0.4)
+        fresh = CurveSurfaceDistance(curves, surface, 0.2)
+        self.assertGreater(fresh.J(), 0.0)
+        # the two objects compile their own kernels, so allow rounding differences
+        np.testing.assert_allclose(J.J(), fresh.J(), rtol=1e-12)
+        self.assertEqual(sorted(J.candidates), sorted(fresh.candidates))
+        self.assertEqual(J.shortest_distance(), fresh.shortest_distance())
+        self.assertLess(J.shortest_distance(), far)
+        np.testing.assert_allclose(J.dJ(), fresh.dJ(), rtol=1e-12, atol=1e-14)
+
     def test_linking_number(self):
         for downsample in [1, 2, 5]:
             for use_jax_curve in [False, True]:
