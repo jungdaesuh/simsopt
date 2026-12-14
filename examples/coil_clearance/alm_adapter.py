@@ -1,0 +1,1448 @@
+"""The coil-clearance drivers' only door to simsopt-alm.
+
+A driver describes its problem as an :class:`AlmProblem`: raw signed rows in
+physical units (``g <= 0`` feasible) at each DOF vector, plus a snapshot and a
+restore of its own state. This module scales the rows through
+``constraint_table`` (one scale per row, the same in both stages), builds the
+PHR augmented Lagrangian with simsopt-alm's public algebra, runs
+``simsopt_alm.minimize_alm`` under the campaign continuation policy, and
+writes and resumes the ALM state file. No simsopt-alm type crosses its
+interface.
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import math
+import os
+import tempfile
+import types
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Final, List, Union
+
+import numpy as np
+
+import constraint_table
+import simsopt_alm
+from simsopt_alm import (
+    ALMLoopState,
+    ALMOuterBoundary,
+    ALMOuterStepEvent,
+    ALMSettings,
+    augmented_inequality_objective,
+    normalize_alm_constraints,
+)
+from simsopt_alm.checkpoint import (
+    ALMFeasibleIncumbentSnapshot,
+    ALMTransitionSnapshot,
+    alm_checkpointing,
+    transition_snapshot,
+)
+from simsopt_alm.errors import UnusableEvaluation
+from simsopt_alm.history import ALMHistoryRecorder
+from simsopt_alm.measurement import alm_penalty_schedule_tolerances, measure_alm_state
+from simsopt_alm.policy import (
+    ALMContinue,
+    ALMConverge,
+    ALMDualUpdateStep,
+    ALMHold,
+    ALMInnerPlan,
+    ALMInnerPlanView,
+    ALMPostInnerView,
+    ALMPreInnerView,
+    ALMRaisePenalty,
+    ALMStalledTrialView,
+    ALMStepDecision,
+    DefaultContinuationPolicy,
+)
+
+JSON = Union[None, bool, int, float, str, List["JSON"], Mapping[str, "JSON"]]
+
+ALM_SCHEMA_VERSION: Final[str] = "alm_normalized_constraints_v2"
+ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION: Final[str] = "coil_clearance_alm_transition_v1"
+DEFAULT_LBFGSB_MAXCOR: Final[int] = 40
+
+_POSITIVE_MIN: Final[float] = 1e-12
+_POSITIVE_MAX: Final[float] = 1e6
+_STATE_FILE_NAME: Final[str] = "alm_state.partial.json"
+# The iteration-0 checkpoint's action; a run resumed from it starts outer 1.
+_INITIAL_ACTION: Final[str] = "initial_state"
+# Accepted points whose evaluation stays available to callbacks and checkpoints.
+_RECENT_POINTS: Final[int] = 64
+
+
+# --- Small local utilities ---------------------------------------------------
+
+
+def _finite_alm_value(name: str, value: object) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a real number; got {value!r}")
+    value_f = float(value)
+    if not math.isfinite(value_f):
+        raise ValueError(f"{name} must be finite; got {value!r}")
+    return value_f
+
+
+def _finite_alm_value_or_none(name: str, value: object) -> float | None:
+    return None if value is None else _finite_alm_value(name, value)
+
+
+def _finite_alm_integer(name: str, value: object) -> int:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
+        raise ValueError(f"{name} must be an int; got {value!r}")
+    return int(value)
+
+
+def _finite_alm_integer_or_none(name: str, value: object) -> int | None:
+    return None if value is None else _finite_alm_integer(name, value)
+
+
+def _read_only(array: np.ndarray) -> np.ndarray:
+    owned = np.array(array, dtype=np.float64)
+    owned.setflags(write=False)
+    return owned
+
+
+def _owned_copy(value: object) -> JSON:
+    """A plain JSON copy: arrays and tuples become lists, mappings dicts."""
+    if isinstance(value, np.ndarray):
+        return _owned_copy(value.tolist())
+    if isinstance(value, np.generic):
+        return _owned_copy(value.item())
+    if isinstance(value, Mapping):
+        return {str(key): _owned_copy(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_owned_copy(item) for item in value]
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    raise ValueError(f"value of type {type(value).__name__} is not JSON data")
+
+
+def _as_float_list(values: object) -> list[float]:
+    return [float(value) for value in np.asarray(values, dtype=np.float64).reshape(-1)]
+
+
+def _optional_array_to_float_list(values: object) -> list[float] | None:
+    return None if values is None else _as_float_list(values)
+
+
+def _checked_stage(stage: object) -> constraint_table.Stage:
+    if not isinstance(stage, str) or stage not in constraint_table.STAGE_ROWS:
+        raise ValueError(f"stage must be 'stage2' or 'single_stage'; got {stage!r}")
+    return "stage2" if stage == "stage2" else "single_stage"
+
+
+def _float_array(name: str, value: object, shape: tuple[int, ...]) -> np.ndarray:
+    """``value`` as an owned float64 array of ``shape``; the dtype and ndim are
+    checked before any element is read, so an empty bool array is rejected."""
+    raw = np.asarray(value)
+    if raw.dtype.kind not in "fiu":
+        raise ValueError(f"{name} must hold real numbers; got dtype {raw.dtype}")
+    if raw.shape != shape:
+        raise ValueError(f"{name} must have shape {shape}; got {raw.shape}")
+    return np.array(raw, dtype=np.float64)
+
+
+def require_positive_alm_threshold(name: str, value: object) -> float:
+    """``value`` as a float, finite and in [1e-12, 1e6]; else ``ValueError`` naming ``name``."""
+    value_f = _finite_alm_value(name, value)
+    if not _POSITIVE_MIN <= value_f <= _POSITIVE_MAX:
+        raise ValueError(f"{name} must lie in [1e-12, 1e6]; got {value!r}")
+    return value_f
+
+
+def upper_bound_residual(m: float, b: float) -> float:
+    return float(max(float(m) - float(b), 0.0))
+
+
+def zero_gradient_like(x: object) -> np.ndarray:
+    return np.zeros_like(np.asarray(x, dtype=np.float64))
+
+
+# --- Controls and CLI ----------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class AlmControls:
+    max_outer_iterations: int
+    penalty_init: float
+    penalty_scale: float
+    penalty_max: float
+    penalty_sufficient_decrease_tau: float
+    feasibility_tol: float
+    stationarity_tol: float
+    trust_radius_init: float
+    trust_radius_min: float
+    trust_radius_shrink: float
+    trust_radius_grow: float
+    max_inner_attempts: int
+    max_subproblem_continuations: int
+    smoothing: Mapping[str, float]  # "distance", "curvature", and Stage 2 "self_distance"
+    inner_chunk_maxiter: int
+    dual_update_every_round: bool
+    fresh_rejection_reference: bool
+    max_step_displacement_mm: float
+    max_step_displacement_mm_cap: float
+    maxiter: int
+    maxcor: int
+    ftol: float
+    gtol: float
+
+
+@dataclasses.dataclass(frozen=True)
+class _Flag:
+    flag: str
+    field: str  # AlmControls field; "smoothing" for a width
+    kind: str  # the valid range, see _checked_flag_value
+    stage2: int | float | bool | None  # None: not a Stage 2 flag
+    single_stage: int | float | bool | None  # None: not a single-stage flag
+
+
+_FLAGS: Final[tuple[_Flag, ...]] = (
+    _Flag("--maxcor", "maxcor", "maxcor", DEFAULT_LBFGSB_MAXCOR, DEFAULT_LBFGSB_MAXCOR),
+    _Flag("--ftol", "ftol", "positive", 1e-15, 1e-15),
+    _Flag("--gtol", "gtol", "positive", 1e-15, 1e-15),
+    _Flag("--alm-max-outer-iters", "max_outer_iterations", "int_positive", 10, 10),
+    _Flag("--alm-penalty-init", "penalty_init", "positive", 0.1, 1.0),
+    _Flag("--alm-penalty-scale", "penalty_scale", "above_one", 2.0, 10.0),
+    _Flag("--alm-penalty-max", "penalty_max", "penalty_max", 1e8, 1e8),
+    _Flag(
+        "--alm-penalty-sufficient-decrease-tau",
+        "penalty_sufficient_decrease_tau",
+        "open_unit",
+        None,
+        0.5,
+    ),
+    _Flag("--alm-feas-tol", "feasibility_tol", "positive", 1e-6, 1e-6),
+    _Flag("--alm-stationarity-tol", "stationarity_tol", "positive", 1e-6, 1e-6),
+    _Flag("--alm-trust-radius-init", "trust_radius_init", "nonnegative", 0.05, 0.05),
+    _Flag("--alm-trust-radius-min", "trust_radius_min", "positive", 1e-4, 1e-4),
+    _Flag("--alm-trust-radius-shrink", "trust_radius_shrink", "open_unit", 0.5, 0.5),
+    _Flag("--alm-trust-radius-grow", "trust_radius_grow", "above_one", 1.5, 1.5),
+    _Flag("--alm-max-inner-attempts", "max_inner_attempts", "int_positive", 4, 4),
+    _Flag(
+        "--alm-max-subproblem-continuations",
+        "max_subproblem_continuations",
+        "int_nonnegative",
+        20,
+        20,
+    ),
+    _Flag("--alm-distance-smoothing", "smoothing", "width", 0.005, 0.005),
+    _Flag("--alm-curvature-smoothing", "smoothing", "width", 0.25, 0.05),
+    _Flag("--alm-self-distance-smoothing", "smoothing", "width", 0.00025, None),
+    _Flag("--alm-inner-chunk-maxiter", "inner_chunk_maxiter", "int_nonnegative", None, 0),
+    _Flag("--alm-dual-update-every-round", "dual_update_every_round", "switch", None, False),
+    _Flag("--alm-fresh-rejection-reference", "fresh_rejection_reference", "switch", None, False),
+    _Flag("--alm-max-step-displacement-mm", "max_step_displacement_mm", "nonnegative", None, 1.0),
+    _Flag("--alm-max-step-displacement-mm-cap", "max_step_displacement_mm_cap", "step_cap", None, 4.0),
+)
+# Controls a stage does not expose as flags: Stage 2 runs neither chunked inner
+# solves nor the geometric trust box, and keeps simsopt-alm's ALGENCAN tau.
+_FIXED_CONTROLS: Final[Mapping[str, Mapping[str, int | float | bool]]] = types.MappingProxyType(
+    {
+        "stage2": types.MappingProxyType(
+            {
+                "penalty_sufficient_decrease_tau": ALMSettings().penalty_sufficient_decrease_tau,
+                "inner_chunk_maxiter": 0,
+                "dual_update_every_round": False,
+                "fresh_rejection_reference": False,
+                "max_step_displacement_mm": 0.0,
+                "max_step_displacement_mm_cap": 0.0,
+            }
+        ),
+        "single_stage": types.MappingProxyType({}),
+    }
+)
+
+
+def _stage_default(flag: _Flag, stage: constraint_table.Stage) -> int | float | bool | None:
+    return flag.stage2 if stage == "stage2" else flag.single_stage
+
+
+def _dest(flag: str) -> str:
+    return flag.removeprefix("--").replace("-", "_")
+
+
+def _smoothing_key(flag: str) -> str:
+    return flag.removeprefix("--alm-").removesuffix("-smoothing").replace("-", "_")
+
+
+def add_alm_arguments(parser: argparse.ArgumentParser, *, stage: constraint_table.Stage) -> None:
+    stage = _checked_stage(stage)
+    for flag in _FLAGS:
+        default = _stage_default(flag, stage)
+        if default is None:
+            continue
+        if flag.kind == "switch":
+            parser.add_argument(flag.flag, action="store_true", default=default)
+        else:
+            value_type = int if isinstance(default, int) else float
+            parser.add_argument(flag.flag, type=value_type, default=default)
+
+
+def _checked_flag_value(
+    flag: str, kind: str, value: object, controls: Mapping[str, object]
+) -> int | float | bool:
+    """``value`` checked against the range ``kind`` names; ``ValueError`` names ``flag``."""
+    if kind == "switch":
+        if type(value) is not bool:
+            raise ValueError(f"{flag} must be a bool; got {value!r}")
+        return value
+    if kind in ("maxcor", "int_positive", "int_nonnegative"):
+        value_i = _finite_alm_integer(flag, value)
+        low, high = {"maxcor": (1, 1000), "int_positive": (1, None), "int_nonnegative": (0, None)}[kind]
+        if value_i < low or (high is not None and value_i > high):
+            raise ValueError(f"{flag} must be an int in [{low}, {high or 'inf'}]; got {value!r}")
+        return value_i
+    if kind == "width":
+        return require_positive_alm_threshold(flag, value)
+    value_f = _finite_alm_value(flag, value)
+    lower = {
+        "penalty_max": controls.get("penalty_init"),
+        "step_cap": controls.get("max_step_displacement_mm"),
+    }.get(kind)
+    out_of_range = {
+        "nonnegative": value_f < 0.0,
+        "positive": value_f <= 0.0,
+        "above_one": value_f <= 1.0,
+        "open_unit": not 0.0 < value_f < 1.0,
+        "penalty_max": lower is not None and value_f < float(lower),
+        "step_cap": lower is not None and value_f < float(lower),
+    }[kind]
+    if out_of_range:
+        raise ValueError(f"{flag} is out of range ({kind}); got {value!r}")
+    return value_f
+
+
+def _validated_controls(values: Mapping[str, object], stage: constraint_table.Stage) -> AlmControls:
+    """Every control checked in flag order; a breach names its flag."""
+    checked: dict[str, object] = {}
+    widths: dict[str, float] = {}
+    smoothing = values.get("smoothing")
+    if not isinstance(smoothing, Mapping):
+        raise ValueError(f"smoothing must be a mapping; got {smoothing!r}")
+    expected_widths = {
+        _smoothing_key(flag.flag)
+        for flag in _FLAGS
+        if flag.field == "smoothing" and _stage_default(flag, stage) is not None
+    }
+    if set(smoothing) != expected_widths:
+        raise ValueError(f"smoothing keys must be {sorted(expected_widths)}; got {sorted(smoothing)}")
+    for flag in _FLAGS:
+        if flag.field == "smoothing":
+            key = _smoothing_key(flag.flag)
+            if key in expected_widths:
+                widths[key] = require_positive_alm_threshold(flag.flag, smoothing[key])
+            continue
+        checked[flag.field] = _checked_flag_value(flag.flag, flag.kind, values.get(flag.field), checked)
+    maxiter = _finite_alm_integer("--maxiter", values.get("maxiter"))
+    if maxiter < 1:
+        raise ValueError(f"--maxiter must be an int >= 1; got {maxiter!r}")
+    return AlmControls(**checked, smoothing=types.MappingProxyType(widths), maxiter=maxiter)
+
+
+def alm_controls_from_args(args: argparse.Namespace, *, stage: constraint_table.Stage) -> AlmControls:
+    stage = _checked_stage(stage)
+    values: dict[str, object] = dict(_FIXED_CONTROLS[stage])
+    widths: dict[str, object] = {}
+    for flag in _FLAGS:
+        if _stage_default(flag, stage) is None:
+            continue
+        if not hasattr(args, _dest(flag.flag)):
+            raise ValueError(f"{flag.flag} is missing from the parsed arguments")
+        value = getattr(args, _dest(flag.flag))
+        if flag.field == "smoothing":
+            widths[_smoothing_key(flag.flag)] = value
+        else:
+            values[flag.field] = value
+    values["smoothing"] = widths
+    values["maxiter"] = getattr(args, "maxiter", None)
+    return _validated_controls(values, stage)
+
+
+def _controls_values(controls: AlmControls) -> dict[str, object]:
+    return {field.name: getattr(controls, field.name) for field in dataclasses.fields(controls)}
+
+
+def _alm_settings(controls: AlmControls, stage: constraint_table.Stage, geometric_box: bool) -> ALMSettings:
+    """``ALMSettings`` for ``controls``. With the geometric box the radius is in
+    millimetres of coil displacement (``dof_scale`` maps one unit to 1 mm)."""
+    damped = stage == "single_stage" and controls.dual_update_every_round and controls.inner_chunk_maxiter > 0
+    if geometric_box:
+        trust_radius_init: float | None = controls.max_step_displacement_mm
+        trust_radius_max: float | None = controls.max_step_displacement_mm_cap
+    else:
+        trust_radius_init = controls.trust_radius_init if controls.trust_radius_init > 0.0 else None
+        trust_radius_max = None
+    return ALMSettings(
+        max_outer_iterations=controls.max_outer_iterations,
+        max_subproblem_continuations=controls.max_subproblem_continuations,
+        penalty_init=controls.penalty_init,
+        penalty_scale=controls.penalty_scale,
+        penalty_max=controls.penalty_max,
+        feasibility_tol=controls.feasibility_tol,
+        stationarity_tol=controls.stationarity_tol,
+        trust_radius_init=trust_radius_init,
+        trust_radius_min=controls.trust_radius_min,
+        trust_radius_shrink=controls.trust_radius_shrink,
+        trust_radius_grow=controls.trust_radius_grow,
+        max_inner_attempts=controls.max_inner_attempts,
+        penalty_sufficient_decrease_tau=controls.penalty_sufficient_decrease_tau,
+        trust_radius_max=trust_radius_max,
+        multiplier_decay_damping=0.5 if damped else None,
+    )
+
+
+def _inner_options(controls: AlmControls) -> dict[str, int | float]:
+    # Each L-BFGS-B tolerance is passed by name; no top-level ``tol``.
+    return {
+        "maxiter": controls.maxiter,
+        "maxcor": controls.maxcor,
+        "ftol": controls.ftol,
+        "gtol": controls.gtol,
+    }
+
+
+# --- Campaign continuation policy ----------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class _InnerProfile:
+    name: str
+    maxiter_cap: int | None
+    maxls_cap: int | None
+    ftol_floor: float | None
+    default_maxls: int = 20
+
+
+_UNBOUNDED_PROFILE: Final = _InnerProfile("unbounded", None, None, None)
+# Boxed inner solves get capped work: an infeasible start may use more
+# iterations and line-search steps than a feasible one, a continuation fewer
+# than a first solve.
+_BOXED_PROFILES: Final[Mapping[tuple[bool, bool], _InnerProfile]] = types.MappingProxyType(
+    {
+        (False, False): _InnerProfile("boxed_infeasible_initial", 150, 50, 1e-13, 50),
+        (False, True): _InnerProfile("boxed_infeasible_continuation", 100, 50, 1e-13, 50),
+        (True, False): _InnerProfile("boxed_feasible_initial", 100, 40, 1e-11, 40),
+        (True, True): _InnerProfile("boxed_feasible_continuation", 80, 40, 1e-11, 40),
+    }
+)
+
+
+def _select_inner_profile(view: ALMInnerPlanView) -> _InnerProfile:
+    if view.attempt_radius is None:
+        return _UNBOUNDED_PROFILE
+    return _BOXED_PROFILES[(bool(view.start_feasible), view.continuation_iteration > 0)]
+
+
+def _staged_inner_options(view: ALMInnerPlanView, profile: _InnerProfile) -> dict[str, object]:
+    """simsopt-alm's staged options (validated, ``gtol`` staged to the outer
+    stationarity target) with the profile's ``maxls`` as the default."""
+    opts = dict(view.inner_options)
+    opts.setdefault("maxls", profile.default_maxls)
+    return dict(
+        DefaultContinuationPolicy()
+        .inner_plan(dataclasses.replace(view, inner_options=types.MappingProxyType(opts)))
+        .options
+    )
+
+
+def _build_inner_options(view: ALMInnerPlanView, profile: _InnerProfile) -> dict[str, object]:
+    options = _staged_inner_options(view, profile)
+    if profile.maxiter_cap is None or profile.maxls_cap is None or profile.ftol_floor is None:
+        return options
+    options["maxiter"] = min(int(options.get("maxiter", profile.maxiter_cap)), profile.maxiter_cap)
+    options["maxls"] = min(int(options["maxls"]), profile.maxls_cap)
+    options["ftol"] = max(float(options.get("ftol", 1e-15)), profile.ftol_floor)
+    # Function evaluations: two per line-search step, at least 20.
+    maxfun_cap = max(20, 2 * int(options["maxiter"]) * max(2, int(options["maxls"])))
+    requested_maxfun = options.get("maxfun")
+    options["maxfun"] = (
+        maxfun_cap if requested_maxfun is None else min(max(1, int(requested_maxfun)), maxfun_cap)
+    )
+    return options
+
+
+def _every_round_dual_update(view: ALMPostInnerView, decision: ALMStepDecision) -> ALMStepDecision:
+    """End each round with the PHR multiplier update ``max(0, lambda + rho g)``
+    (ALGENCAN), where the default would hold, raise the penalty alone, or
+    re-solve a hard-feasible round with unchanged multipliers."""
+    measured = view.inner.measured
+    if isinstance(decision, ALMHold):
+        return ALMDualUpdateStep(penalty_reason=None, feasible_stall_count=decision.feasible_stall_count)
+    if (
+        isinstance(decision, ALMRaisePenalty)
+        and decision.action == "penalty_increase"
+        and not decision.signal_mismatch_repair
+    ):
+        return ALMDualUpdateStep(
+            penalty_reason="penalty_increase", feasible_stall_count=decision.feasible_stall_count
+        )
+    if (
+        isinstance(decision, ALMContinue)
+        and not decision.signal_mismatch_repair
+        and not measured.signal_mismatch_active
+        and measured.routing_state.hard_max_violation <= measured.effective_feasibility_tol
+    ):
+        return ALMDualUpdateStep(penalty_reason=None, feasible_stall_count=decision.feasible_stall_count)
+    return decision
+
+
+@dataclasses.dataclass(frozen=True)
+class _CampaignContinuationPolicy:
+    """The default decisions plus capped boxed inner work, a grown radius on a
+    falsely successful stalled trial and on every subproblem continuation,
+    optional inner chunks and the optional every-round dual update."""
+
+    inner_chunk_maxiter: int | None = None
+    dual_update_every_round: bool = False
+    default: DefaultContinuationPolicy = DefaultContinuationPolicy()
+
+    def inner_plan(self, view: ALMInnerPlanView) -> ALMInnerPlan:
+        if self.inner_chunk_maxiter is not None:
+            options = dict(view.inner_options)
+            options["maxiter"] = min(
+                int(options.get("maxiter", self.inner_chunk_maxiter)), self.inner_chunk_maxiter
+            )
+            view = dataclasses.replace(view, inner_options=types.MappingProxyType(options))
+        if view.attempt_radius is None:
+            return self.default.inner_plan(view)
+        profile = _select_inner_profile(view)
+        return ALMInnerPlan(
+            profile=profile.name, options=types.MappingProxyType(_build_inner_options(view, profile))
+        )
+
+    def retry_stalled_trial(self, view: ALMStalledTrialView) -> float | None:
+        if (
+            view.inner_false_success
+            and view.attempt_radius is not None
+            and view.attempt_index < view.settings.max_inner_attempts
+        ):
+            return view.settings.grown_trust_radius(view.attempt_radius)
+        return self.default.retry_stalled_trial(view)
+
+    def before_inner(self, view: ALMPreInnerView) -> ALMConverge | None:
+        return self.default.before_inner(view)
+
+    def after_inner(self, view: ALMPostInnerView) -> ALMStepDecision:
+        decision = self.default.after_inner(view)
+        if self.dual_update_every_round:
+            decision = _every_round_dual_update(view, decision)
+        if not isinstance(decision, ALMContinue) or decision.trust_radius is None:
+            return decision
+        # Growth never passes trust_radius_max; the floor covers a radius
+        # still below trust_radius_min after growing.
+        return dataclasses.replace(
+            decision,
+            trust_radius=max(
+                view.settings.trust_radius_min, view.settings.grown_trust_radius(decision.trust_radius)
+            ),
+        )
+
+
+# --- One evaluation's ALM algebra ----------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class RawEvaluation:
+    base_value: float
+    base_grad: np.ndarray  # (n,)
+    row_names: tuple[str, ...]
+    values: np.ndarray  # (m,) raw signed, physical units, <= 0 feasible
+    grads: np.ndarray  # (m, n)
+    hard_values: np.ndarray  # (m,) raw value that certifies feasibility
+    dual_update_values: np.ndarray  # (m,) raw value used for the multiplier update
+    thresholds: Mapping[str, float]  # thresholds in force at x (live rows included)
+    rejected: bool
+    diagnostics: Mapping[str, JSON]
+
+
+@dataclasses.dataclass(frozen=True)
+class AugmentedTerms:
+    total: float
+    grad: np.ndarray
+    scales: np.ndarray
+    scale_sources: tuple[str, ...]
+    normalized_values: np.ndarray
+    normalized_grads: np.ndarray
+    positive_shift: np.ndarray
+    term_by_row: np.ndarray
+    dual_update: np.ndarray
+
+
+@dataclasses.dataclass(frozen=True)
+class _CheckedRaw:
+    base_value: float
+    base_grad: np.ndarray
+    values: np.ndarray
+    grads: np.ndarray
+    hard_values: np.ndarray
+    dual_update_values: np.ndarray
+
+
+def _checked_raw(
+    raw: object, row_names: tuple[str, ...] | None, n: int | None
+) -> tuple[RawEvaluation, _CheckedRaw]:
+    """Shapes, dtypes and row names of ``raw``; a breach is a ``ValueError``."""
+    if not isinstance(raw, RawEvaluation):
+        raise ValueError(f"evaluate must return a RawEvaluation; got {type(raw).__name__}")
+    if row_names is not None and tuple(raw.row_names) != row_names:
+        raise ValueError(f"raw.row_names {tuple(raw.row_names)!r} differ from the problem rows {row_names!r}")
+    m = len(raw.row_names)
+    if isinstance(raw.base_value, (bool, np.bool_)) or not isinstance(
+        raw.base_value, (int, float, np.integer, np.floating)
+    ):
+        raise ValueError(f"raw.base_value must be a real number; got {raw.base_value!r}")
+    if n is None:
+        n = int(np.shape(raw.base_grad)[0]) if np.ndim(raw.base_grad) == 1 else -1
+    if type(raw.rejected) is not bool:
+        raise ValueError(f"raw.rejected must be a bool; got {raw.rejected!r}")
+    if not isinstance(raw.diagnostics, Mapping) or not isinstance(raw.thresholds, Mapping):
+        raise ValueError("raw.diagnostics and raw.thresholds must be mappings")
+    return raw, _CheckedRaw(
+        base_value=float(raw.base_value),
+        base_grad=_float_array("raw.base_grad", raw.base_grad, (n,)),
+        values=_float_array("raw.values", raw.values, (m,)),
+        grads=_float_array("raw.grads", raw.grads, (m, n)),
+        hard_values=_float_array("raw.hard_values", raw.hard_values, (m,)),
+        dual_update_values=_float_array("raw.dual_update_values", raw.dual_update_values, (m,)),
+    )
+
+
+def _checked_multipliers_penalty(
+    multipliers: object, penalty: object, m: int
+) -> tuple[np.ndarray, float | np.ndarray]:
+    multiplier_array = _float_array("multipliers", multipliers, (m,))
+    if not np.all(np.isfinite(multiplier_array)) or np.any(multiplier_array < 0.0):
+        raise ValueError(f"multipliers must be finite and >= 0; got {multiplier_array!r}")
+    penalty_raw = np.asarray(penalty)
+    if penalty_raw.shape == ():
+        penalty_value: float | np.ndarray = _finite_alm_value("penalty", penalty_raw.item())
+        if penalty_value <= 0.0:
+            raise ValueError(f"penalty must be > 0; got {penalty!r}")
+        return multiplier_array, penalty_value
+    penalty_array = _float_array("penalty", penalty, (m,))
+    if not np.all(np.isfinite(penalty_array)) or np.any(penalty_array <= 0.0):
+        raise ValueError(f"penalty must be finite and > 0; got {penalty_array!r}")
+    return multiplier_array, penalty_array
+
+
+def _augmented(
+    raw: RawEvaluation,
+    stage: constraint_table.Stage,
+    multipliers: object,
+    penalty: object,
+    activity_tolerances: Mapping[str, float] | None,
+    *,
+    checked: _CheckedRaw | None = None,
+) -> tuple[AugmentedTerms, dict[str, object]]:
+    """The terms and the simsopt-alm evaluation dict of ``raw``."""
+    if checked is None:
+        raw, checked = _checked_raw(raw, None, None)
+    for name, array in (
+        ("raw.base_grad", checked.base_grad),
+        ("raw.values", checked.values),
+        ("raw.grads", checked.grads),
+        ("raw.hard_values", checked.hard_values),
+        ("raw.dual_update_values", checked.dual_update_values),
+    ):
+        if not np.all(np.isfinite(array)):
+            raise ValueError(f"{name} must be finite")
+    if not math.isfinite(checked.base_value):
+        raise ValueError(f"raw.base_value must be finite; got {checked.base_value!r}")
+    resolved = constraint_table.resolve_rows(
+        stage, raw.row_names, raw.thresholds, activity_tolerances=activity_tolerances
+    )
+    m = len(resolved.names)
+    multiplier_array, penalty_value = _checked_multipliers_penalty(multipliers, penalty, m)
+    grads = list(checked.grads)
+    surrogate = normalize_alm_constraints(
+        checked.values,
+        grads,
+        np.maximum(checked.hard_values, 0.0),
+        resolved.activity_tolerances,
+        resolved.scales,
+    )
+    hard = normalize_alm_constraints(
+        checked.hard_values, grads, checked.dual_update_values, resolved.activity_tolerances, resolved.scales
+    )
+    normalized_values = surrogate["normalized_signed_values"]
+    normalized_grads = surrogate["normalized_constraint_grads"]
+    evaluation = augmented_inequality_objective(
+        checked.base_value,
+        checked.base_grad,
+        normalized_values,
+        normalized_grads,
+        multiplier_array,
+        penalty_value,
+    )
+    normalized_hard_violation = surrogate["normalized_feasibility_values"]
+    normalized_dual = hard["normalized_feasibility_values"]
+    # The PHR first-order multiplier update on the dual-update channel.
+    dual_update = np.maximum(
+        0.0, multiplier_array + np.asarray(penalty_value, dtype=np.float64) * normalized_dual
+    )
+    max_violation = float(np.max(normalized_hard_violation, initial=0.0))
+    evaluation.update(
+        {
+            "feasibility_values": normalized_hard_violation,
+            "dual_update_values": normalized_dual,
+            "hard_signed_constraint_values": hard["normalized_signed_values"],
+            "hard_violation_values": normalized_hard_violation,
+            "surrogate_signed_constraint_values": normalized_values,
+            "hard_dual_update_values": normalized_dual,
+            "max_violation": max_violation,
+            "max_feasibility_violation": max_violation,
+            "constraint_scales": np.array(resolved.scales),
+            "constraint_activity_tolerances": surrogate["normalized_activity_tolerances"],
+            "raw_constraint_values": checked.values.copy(),
+            "raw_hard_violation_values": np.maximum(checked.hard_values, 0.0),
+            "coil_clearance_diagnostics": _owned_copy(raw.diagnostics),
+        }
+    )
+    terms = AugmentedTerms(
+        total=float(evaluation["total"]),
+        grad=_read_only(evaluation["grad"]),
+        scales=resolved.scales,
+        scale_sources=resolved.sources,
+        normalized_values=_read_only(normalized_values),
+        normalized_grads=_read_only(np.reshape(normalized_grads, checked.grads.shape)),
+        positive_shift=_read_only(evaluation["positive_shift_values"]),
+        term_by_row=_read_only(evaluation["augmented_term_by_constraint"]),
+        dual_update=_read_only(dual_update),
+    )
+    return terms, evaluation
+
+
+def augmented_terms(
+    raw: RawEvaluation,
+    stage: constraint_table.Stage,
+    multipliers: np.ndarray,
+    penalty: float | np.ndarray,
+    *,
+    activity_tolerances: Mapping[str, float] | None = None,
+) -> AugmentedTerms:
+    """PHR augmented-Lagrangian terms of one raw evaluation, its rows scaled by
+    ``constraint_table.resolve_rows``. ``activity_tolerances`` (physical units)
+    pass through to it under the rule :class:`AlmProblem` states."""
+    return _augmented(raw, _checked_stage(stage), multipliers, penalty, activity_tolerances)[0]
+
+
+# --- The run -------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class AlmProblem:
+    """One ALM problem in raw physical units.
+
+    ``activity_tolerances`` maps rows of ``row_names`` to finite positive
+    tolerances in physical units; the problem keeps a read-only copy. None
+    gives every row ``constraint_table.ACTIVITY_TOLERANCE_FRACTION * scale``.
+    A Stage 2 mapping needs a key for every row; in a single-stage mapping a
+    row without a key gets that fraction of its scale.
+    ``constraint_table.resolve_rows`` owns this rule, and ``run_alm`` applies
+    it before any DOF moves.
+    """
+
+    stage: constraint_table.Stage
+    x0: np.ndarray
+    dof_names: tuple[str, ...]
+    row_names: tuple[str, ...]
+    evaluate: Callable[[np.ndarray], RawEvaluation]
+    snapshot_state: Callable[[], object]
+    restore_state: Callable[[object], None]
+    base_bounds: tuple[tuple[float | None, float | None], ...] | None = None
+    dof_scale: np.ndarray | None = None
+    activity_tolerances: Mapping[str, float] | None = None
+
+    def __post_init__(self) -> None:
+        # A non-mapping value stays as given; run_alm rejects it.
+        if isinstance(self.activity_tolerances, Mapping):
+            object.__setattr__(
+                self, "activity_tolerances", types.MappingProxyType(dict(self.activity_tolerances))
+            )
+
+
+@dataclasses.dataclass(frozen=True)
+class AlmCheckpoint:
+    payload: Mapping[str, JSON]  # the alm_state.partial.json content
+
+
+@dataclasses.dataclass(frozen=True)
+class AlmCallbacks:
+    on_accepted: Callable[[np.ndarray, AugmentedTerms], None] | None = None
+    on_outer_boundary: Callable[[AlmCheckpoint], None] | None = None
+    on_inner_iterate: Callable[[np.ndarray], None] | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class AlmOutcome:
+    stage: constraint_table.Stage
+    x: np.ndarray
+    success: bool
+    converged_to_tolerances: bool
+    termination_reason: str
+    outer_iterations: int
+    nit: int
+    row_names: tuple[str, ...]
+    raw_values: np.ndarray
+    normalized_values: np.ndarray
+    scales: np.ndarray
+    scale_sources: tuple[str, ...]
+    multipliers: np.ndarray
+    penalty: float | np.ndarray
+    restored_best_feasible: bool
+    best_feasible_x: np.ndarray | None
+    history: tuple[Mapping[str, JSON], ...]
+
+    def results_fields(self) -> dict[str, JSON]:
+        return {
+            "ALM_SCHEMA_VERSION": ALM_SCHEMA_VERSION,
+            "ALM_SCALE_RULES_DIGEST": constraint_table.scale_rules_digest(self.stage),
+            "ALM_SUCCESS": bool(self.success),
+            "ALM_CONVERGED_TO_TOLERANCES": bool(self.converged_to_tolerances),
+            "ALM_TERMINATION_REASON": self.termination_reason,
+            "ALM_OUTER_ITERATIONS": int(self.outer_iterations),
+            "ALM_NIT": int(self.nit),
+            "ALM_CONSTRAINT_NAMES": list(self.row_names),
+            "ALM_RAW_CONSTRAINT_VALUES": _as_float_list(self.raw_values),
+            "ALM_NORMALIZED_CONSTRAINT_VALUES": _as_float_list(self.normalized_values),
+            "ALM_CONSTRAINT_SCALES": _as_float_list(self.scales),
+            "ALM_CONSTRAINT_SCALE_SOURCES": list(self.scale_sources),
+            "ALM_MULTIPLIERS": _as_float_list(self.multipliers),
+            "ALM_PENALTY": _owned_copy(self.penalty),
+            "ALM_RESTORED_BEST_FEASIBLE": bool(self.restored_best_feasible),
+            "ALM_BEST_FEASIBLE_X": _optional_array_to_float_list(self.best_feasible_x),
+            "ALM_HISTORY_LENGTH": len(self.history),
+        }
+
+
+_HISTORY_FIELDS: Final[tuple[str, ...]] = (
+    "outer_iteration",
+    "inner_success",
+    "signal_mismatch_active",
+    "multiplier_cap_binding",
+    "hard_positive_shift_zero",
+    "meaningful_progress",
+    "infeasible_stall",
+    "inner_iterations",
+    "inner_attempts",
+    "active_violation_index",
+    "action",
+    "penalty",
+    "constraint_scales",
+    "trust_radius",
+)
+
+
+def _history_entries(recorder: ALMHistoryRecorder) -> tuple[Mapping[str, JSON], ...]:
+    return tuple(
+        types.MappingProxyType({key: _owned_copy(entry.get(key)) for key in _HISTORY_FIELDS})
+        for entry in recorder.history()
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class _CheckedProblem:
+    stage: constraint_table.Stage
+    x0: np.ndarray
+    rows: tuple[str, ...]
+    blocks: tuple[str, ...]
+    sources: tuple[str, ...]
+    dof_scale: np.ndarray | None
+    base_bounds: tuple[tuple[float | None, float | None], ...] | None
+
+
+def _checked_problem(problem: AlmProblem) -> _CheckedProblem:
+    """The checks of the valid-input contract, in order, before any DOF moves."""
+    if not isinstance(problem, AlmProblem):
+        raise ValueError(f"problem must be an AlmProblem; got {type(problem).__name__}")
+    stage = _checked_stage(problem.stage)
+    # 1. DOFs: dtype and ndim before any element is read.
+    x_raw = np.asarray(problem.x0)
+    if x_raw.dtype.kind not in "fiu" or x_raw.ndim != 1:
+        raise ValueError(f"x0 must be a 1-D real array; got dtype {x_raw.dtype}, shape {x_raw.shape}")
+    x0 = np.array(x_raw, dtype=np.float64)
+    if x0.size == 0 or not np.all(np.isfinite(x0)):
+        raise ValueError(f"x0 must be non-empty and finite; got {x0!r}")
+    dof_names = problem.dof_names
+    if not isinstance(dof_names, (tuple, list)) or len(dof_names) != x0.size:
+        raise ValueError(f"dof_names must be a sequence of {x0.size} names; got {dof_names!r}")
+    # 2. Rows: a materialized sequence, never a one-shot iterator.
+    if not isinstance(problem.row_names, (tuple, list)):
+        raise ValueError(f"row_names must be a tuple or list; got {type(problem.row_names).__name__}")
+    rows = tuple(problem.row_names)
+    if not rows:
+        raise ValueError("row_names: the ALM route needs at least one row")
+    for name, function in (
+        ("evaluate", problem.evaluate),
+        ("snapshot_state", problem.snapshot_state),
+        ("restore_state", problem.restore_state),
+    ):
+        if not callable(function):
+            raise ValueError(f"{name} must be callable; got {function!r}")
+    # 3. Scales: one finite positive DOF scale per DOF, and the row table's
+    # own checks of the rows and activity tolerances (unit thresholds).
+    dof_scale = None
+    if problem.dof_scale is not None:
+        dof_scale = _float_array("dof_scale", problem.dof_scale, x0.shape)
+        for index, value in enumerate(dof_scale):
+            require_positive_alm_threshold(f"dof_scale[{index}]", value)
+    resolved = constraint_table.resolve_rows(
+        stage, rows, {name: 1.0 for name in rows}, activity_tolerances=problem.activity_tolerances
+    )
+    base_bounds = None
+    if problem.base_bounds is not None:
+        if not isinstance(problem.base_bounds, (tuple, list)) or len(problem.base_bounds) != x0.size:
+            raise ValueError(
+                f"base_bounds must hold {x0.size} (lower, upper) pairs; got {problem.base_bounds!r}"
+            )
+        pairs = []
+        for index, pair in enumerate(problem.base_bounds):
+            if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                raise ValueError(f"base_bounds[{index}] must be a (lower, upper) pair; got {pair!r}")
+            lower = _finite_alm_value_or_none(f"base_bounds[{index}][0]", pair[0])
+            upper = _finite_alm_value_or_none(f"base_bounds[{index}][1]", pair[1])
+            if lower is not None and upper is not None and lower > upper:
+                raise ValueError(f"base_bounds[{index}] has lower > upper; got {pair!r}")
+            pairs.append((lower, upper))
+        base_bounds = tuple(pairs)
+    return _CheckedProblem(stage, x0, rows, resolved.blocks, resolved.sources, dof_scale, base_bounds)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Point:
+    raw: RawEvaluation
+    terms: AugmentedTerms
+
+
+class _Evaluator:
+    """``minimize_alm``'s evaluator over ``problem.evaluate``. A trial whose
+    raw evaluation is rejected or non-finite raises ``UnusableEvaluation`` (the
+    solver rejects the trial; at an outer iterate it propagates); a malformed
+    evaluation raises a plain ``ValueError``. Recent accepted candidates keep
+    their evaluation for callbacks and checkpoints."""
+
+    def __init__(self, problem: AlmProblem, checked: _CheckedProblem) -> None:
+        self._problem = problem
+        self._checked = checked
+        self._recent: OrderedDict[bytes, _Point] = OrderedDict()
+        self._live_key: bytes | None = None
+
+    def raw(self, x: np.ndarray) -> tuple[RawEvaluation, _CheckedRaw]:
+        x_owned = np.array(x, dtype=np.float64)
+        self._live_key = None
+        raw = self._problem.evaluate(x_owned.copy())
+        self._live_key = x_owned.tobytes()
+        raw, checked = _checked_raw(raw, self._checked.rows, x_owned.size)
+        if raw.rejected:
+            raise UnusableEvaluation("the evaluation rejected this point")
+        finite = math.isfinite(checked.base_value) and all(
+            bool(np.all(np.isfinite(array)))
+            for array in (
+                checked.base_grad,
+                checked.values,
+                checked.grads,
+                checked.hard_values,
+                checked.dual_update_values,
+            )
+        )
+        live_thresholds = [raw.thresholds.get(name) for name in self._checked.rows]
+        if not finite or any(
+            isinstance(value, float) and not math.isfinite(value) for value in live_thresholds
+        ):
+            raise UnusableEvaluation("the evaluation is not finite at this point")
+        return raw, checked
+
+    def augmented(
+        self, x: np.ndarray, multipliers: object, penalty: object
+    ) -> tuple[AugmentedTerms, dict[str, object]]:
+        raw, checked = self.raw(x)
+        terms, evaluation = _augmented(
+            raw, self._checked.stage, multipliers, penalty, self._problem.activity_tolerances, checked=checked
+        )
+        key = np.asarray(x, dtype=np.float64).tobytes()
+        self._recent[key] = _Point(raw, terms)
+        self._recent.move_to_end(key)
+        while len(self._recent) > _RECENT_POINTS:
+            self._recent.popitem(last=False)
+        return terms, evaluation
+
+    def __call__(
+        self, x: np.ndarray, multipliers: np.ndarray, penalty: float | np.ndarray
+    ) -> dict[str, object]:
+        return self.augmented(x, multipliers, penalty)[1]
+
+    def point(self, x: np.ndarray) -> _Point | None:
+        return self._recent.get(np.asarray(x, dtype=np.float64).tobytes())
+
+    def snapshot_inner(self, x: np.ndarray) -> object | None:
+        """The caller's state for inner iterate ``x`` when ``x`` equals, bit for
+        bit, the last point this evaluator evaluated (so the caller's DOFs are
+        at ``x``). Otherwise None: simsopt-alm skips this inner iterate as an
+        incumbent and keeps the previous one; the step itself stands."""
+        if self._live_key == np.asarray(x, dtype=np.float64).tobytes():
+            return self._problem.snapshot_state()
+        return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _Resume:
+    snapshot: ALMTransitionSnapshot
+    x: np.ndarray
+    scales: tuple[float, ...]
+
+
+class _Run:
+    """One ``run_alm`` call after its inputs passed their checks."""
+
+    def __init__(
+        self,
+        problem: AlmProblem,
+        checked: _CheckedProblem,
+        controls: AlmControls,
+        callbacks: AlmCallbacks,
+    ) -> None:
+        self.problem = problem
+        self.checked = checked
+        self.callbacks = callbacks
+        self.settings = _alm_settings(controls, checked.stage, checked.dof_scale is not None)
+        self.policy = _CampaignContinuationPolicy(
+            inner_chunk_maxiter=controls.inner_chunk_maxiter or None,
+            dual_update_every_round=controls.dual_update_every_round,
+        )
+        self.inner_options = _inner_options(controls)
+        self.evaluator = _Evaluator(problem, checked)
+        self.recorder = ALMHistoryRecorder.from_settings(self.settings)
+        self.digest = constraint_table.scale_rules_digest(checked.stage)
+        self.best_feasible_x: np.ndarray | None = None
+
+    def scales_at(self, x: np.ndarray, boundary: ALMOuterBoundary | None) -> list[float]:
+        point = self.evaluator.point(x)
+        if point is not None:
+            return _as_float_list(point.terms.scales)
+        best = None if boundary is None else boundary.state.best_feasible
+        if best is not None and np.array_equal(best.x, x):
+            return _as_float_list(best.evaluation["constraint_scales"])
+        raise KeyError("no evaluation is recorded at the checkpoint x")
+
+    def payload(self, snapshot: ALMTransitionSnapshot, boundary: ALMOuterBoundary | None) -> dict[str, JSON]:
+        x = np.asarray(snapshot.x, dtype=np.float64)
+        best = snapshot.best_feasible
+        return {
+            "schema_version": ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION,
+            "alm_schema_version": ALM_SCHEMA_VERSION,
+            "stage": self.checked.stage,
+            "constraint_names": list(self.checked.rows),
+            "constraint_blocks": list(self.checked.blocks),
+            "constraint_scales": self.scales_at(x, boundary),
+            "constraint_scale_sources": list(self.checked.sources),
+            "scale_rules_digest": self.digest,
+            "multipliers": list(snapshot.multipliers),
+            "penalty": float(snapshot.penalty),
+            "trust_radius": snapshot.trust_radius,
+            "x": list(snapshot.x),
+            "history": [dict(entry) for entry in _history_entries(self.recorder)],
+            "best_feasible": None
+            if best is None
+            else {
+                "x": list(best.x),
+                "evaluation": _owned_copy(best.evaluation),
+                "multipliers": list(best.multipliers),
+                "penalty": float(best.penalty),
+            },
+            "inner_options": _owned_copy(self.inner_options),
+            "resume_policy": {
+                key: _owned_copy(getattr(snapshot, key)) for key, _kind in _RESUME_POLICY_FIELDS
+            },
+        }
+
+    def on_boundary(self, inner_options: Mapping[str, object] | None, boundary: ALMOuterBoundary) -> None:
+        on_outer_boundary = self.callbacks.on_outer_boundary
+        if on_outer_boundary is not None:
+            snapshot = transition_snapshot(boundary, inner_options)
+            on_outer_boundary(AlmCheckpoint(payload=types.MappingProxyType(self.payload(snapshot, boundary))))
+
+    def on_step(self, event: ALMOuterStepEvent) -> None:
+        self.recorder.record(event)
+        best = event.after.best_feasible
+        if best is not None:
+            self.best_feasible_x = _read_only(best.x)
+
+    def on_accepted(self, x: np.ndarray) -> None:
+        if self.callbacks.on_accepted is not None:
+            point = self.evaluator.point(x)
+            if point is None:
+                raise KeyError("no evaluation is recorded at the accepted x")
+            self.callbacks.on_accepted(_read_only(x), point.terms)
+
+    def initial_checkpoint(self) -> None:
+        """Publish the iteration-0 checkpoint at x0 (projected onto the bounds)."""
+        x0 = self.checked.x0
+        if self.checked.base_bounds is not None:
+            lower = np.array([-np.inf if lo is None else lo for lo, _ in self.checked.base_bounds])
+            upper = np.array([np.inf if hi is None else hi for _, hi in self.checked.base_bounds])
+            x0 = np.clip(x0, lower, upper)
+        multipliers = np.zeros(len(self.checked.rows))
+        penalty = self.settings.penalty_init
+        self.evaluator.augmented(x0, multipliers, penalty)
+        feasibility_tol, stationarity_tol = alm_penalty_schedule_tolerances(self.settings, penalty)
+        boundary = ALMOuterBoundary(
+            completed_outer_iterations=0,
+            completed_action=_INITIAL_ACTION,
+            termination_reason=None,
+            constraint_names=self.checked.rows,
+            constraint_blocks=self.checked.blocks,
+            accepted_state=None,
+            geometry_identity=None,
+            state=ALMLoopState(
+                x=x0,
+                multipliers=multipliers,
+                penalty=penalty,
+                update_feasibility_tol=feasibility_tol,
+                update_stationarity_tol=stationarity_tol,
+                trust_radius=self.settings.trust_radius_init,
+                best_feasible=None,
+                total_inner_iterations=0,
+                last_cap_binding_active=False,
+                cap_binding_detected=False,
+                cap_binding_indices=(),
+                penalty_cap_reached=False,
+                penalty_cap_requested=None,
+                sufficient_decrease_measure=None,
+                sufficient_decrease_multipliers=None,
+                sufficient_decrease_penalty=None,
+            ),
+        )
+        self.on_boundary(self.inner_options, boundary)
+
+    def check_resume_scales(self, resume: _Resume) -> None:
+        """The scales at the restored DOFs must equal the stored ones bit for bit."""
+        raw, _checked = self.evaluator.raw(resume.x)
+        resolved = constraint_table.resolve_rows(
+            self.checked.stage,
+            raw.row_names,
+            raw.thresholds,
+            activity_tolerances=self.problem.activity_tolerances,
+        )
+        for name, stored, current in zip(self.checked.rows, resume.scales, resolved.scales):
+            if np.float64(stored).tobytes() != np.float64(current).tobytes():
+                raise ValueError(
+                    f"resume scale of row {name!r} differs at the restored DOFs: stored {stored!r}, now {float(current)!r}"
+                )
+
+    def execute(self, resume: _Resume | None) -> AlmOutcome:
+        if resume is None:
+            if self.callbacks.on_outer_boundary is not None:
+                self.initial_checkpoint()
+            checkpointing = alm_checkpointing(self.inner_options)
+        else:
+            self.check_resume_scales(resume)
+            best = resume.snapshot.best_feasible
+            if best is not None:
+                self.best_feasible_x = _read_only(np.array(best.x, dtype=np.float64))
+            checkpointing = alm_checkpointing(self.inner_options, resume.snapshot)
+        loop_inner_options = checkpointing.inner_options
+        result = simsopt_alm.minimize_alm(
+            self.checked.x0 if resume is None else resume.x,
+            self.checked.rows,
+            self.evaluator,
+            self.settings,
+            None if loop_inner_options is None else dict(loop_inner_options),
+            inner_callback=self.callbacks.on_inner_iterate,
+            accepted_callback=self.on_accepted,
+            snapshot_accepted_state_fn=self.problem.snapshot_state,
+            restore_incumbent_state_fn=self.problem.restore_state,
+            constraint_blocks=self.checked.blocks,
+            base_bounds=None if self.checked.base_bounds is None else list(self.checked.base_bounds),
+            resume_from=checkpointing.resume_from,
+            on_outer_step=self.on_step,
+            on_outer_boundary=lambda boundary: self.on_boundary(loop_inner_options, boundary),
+            continuation_policy=self.policy,
+            snapshot_inner_state_fn=self.evaluator.snapshot_inner,
+            dof_scale=self.checked.dof_scale,
+        )
+        # Terminal diagnostics from a fresh evaluation at the returned x.
+        terms, evaluation = self.evaluator.augmented(result.x, result.multipliers, result.penalty)
+        measurement = measure_alm_state(
+            evaluation,
+            multipliers=result.multipliers,
+            penalty=result.penalty,
+            settings=self.settings,
+            x=result.x,
+            base_bounds=None if self.checked.base_bounds is None else list(self.checked.base_bounds),
+            constraint_names=self.checked.rows,
+            constraint_blocks=self.checked.blocks,
+        )
+        point = self.evaluator.point(result.x)
+        best_x = _read_only(result.x) if result.restored_best_feasible else self.best_feasible_x
+        return AlmOutcome(
+            stage=self.checked.stage,
+            x=_read_only(result.x),
+            success=bool(result.success),
+            converged_to_tolerances=bool(measurement.kkt_point),
+            termination_reason=str(result.termination_reason),
+            outer_iterations=int(result.outer_iterations),
+            nit=int(result.nit),
+            row_names=self.checked.rows,
+            raw_values=_read_only(point.raw.values),
+            normalized_values=terms.normalized_values,
+            scales=terms.scales,
+            scale_sources=terms.scale_sources,
+            multipliers=_read_only(result.multipliers),
+            penalty=float(result.penalty),
+            restored_best_feasible=bool(result.restored_best_feasible),
+            best_feasible_x=best_x,
+            history=_history_entries(self.recorder),
+        )
+
+
+def _restore_after_failure(problem: AlmProblem, state_before: object, error: BaseException) -> None:
+    """Put the entry state back; a failing restore raises with ``error`` as its cause."""
+    try:
+        problem.restore_state(state_before)
+    except BaseException as restore_error:
+        raise restore_error from error
+
+
+def run_alm(
+    problem: AlmProblem,
+    controls: AlmControls,
+    *,
+    callbacks: AlmCallbacks = AlmCallbacks(),
+    resume: Mapping[str, JSON] | None = None,
+) -> AlmOutcome:
+    """Run the campaign ALM on ``problem``. Inputs are checked before any DOF
+    moves; any failure afterwards restores the entry state and re-raises.
+
+    ``resume`` is a state file this function's checkpoints wrote; the caller
+    starts ``problem`` at its ``x``. The resumed run carries the stored loop
+    state and best-feasible incumbent (x, evaluation, multipliers, penalty).
+    The caller's own state at that incumbent is not in the file: if the
+    resumed run ends on it, simsopt-alm returns its x without calling
+    ``restore_state``, and the closing evaluation at the returned x moves the
+    caller there through ``problem.evaluate``.
+    """
+    checked = _checked_problem(problem)
+    if not isinstance(controls, AlmControls):
+        raise ValueError(f"controls must be AlmControls; got {type(controls).__name__}")
+    controls = _validated_controls(_controls_values(controls), checked.stage)
+    if checked.dof_scale is not None and controls.max_step_displacement_mm <= 0.0:
+        raise ValueError("dof_scale needs --alm-max-step-displacement-mm > 0 (the geometric trust box)")
+    if not isinstance(callbacks, AlmCallbacks):
+        raise ValueError(f"callbacks must be AlmCallbacks; got {type(callbacks).__name__}")
+    for name in ("on_accepted", "on_outer_boundary", "on_inner_iterate"):
+        function = getattr(callbacks, name)
+        if function is not None and not callable(function):
+            raise ValueError(f"callbacks.{name} must be callable or None; got {function!r}")
+    run = _Run(problem, checked, controls, callbacks)
+    parsed_resume = None if resume is None else _parsed_resume(resume, checked, run.inner_options)
+    state_before = problem.snapshot_state()
+    try:
+        return run.execute(parsed_resume)
+    except BaseException as error:
+        _restore_after_failure(problem, state_before, error)
+        raise
+
+
+# --- State file ------------------------------------------------------------------
+
+
+_TOP_LEVEL_FIELDS: Final[tuple[str, ...]] = (
+    "schema_version",
+    "alm_schema_version",
+    "stage",
+    "constraint_names",
+    "constraint_blocks",
+    "constraint_scales",
+    "constraint_scale_sources",
+    "scale_rules_digest",
+    "multipliers",
+    "penalty",
+    "trust_radius",
+    "x",
+    "history",
+    "best_feasible",
+    "inner_options",
+    "resume_policy",
+)
+# The loop state a resume restores beyond x, multipliers, penalty and radius.
+_RESUME_POLICY_FIELDS: Final[tuple[tuple[str, str], ...]] = (
+    ("completed_outer_iterations", "int"),
+    ("completed_action", "str"),
+    ("termination_reason", "str_or_none"),
+    ("resume_eligible", "bool"),
+    ("update_feasibility_tol", "float"),
+    ("update_stationarity_tol", "float"),
+    ("last_cap_binding_active", "bool"),
+    ("sufficient_decrease_measure", "float_or_none"),
+    ("sufficient_decrease_multipliers", "floats_or_none"),
+    ("sufficient_decrease_penalty", "float_or_none"),
+    ("total_inner_iterations", "int"),
+    ("cap_binding_detected", "bool"),
+    ("cap_binding_indices", "ints"),
+    ("penalty_cap_reached", "bool"),
+    ("penalty_cap_requested", "float_or_none"),
+)
+
+
+def _typed(name: str, kind: str, value: object) -> object:
+    """One state-file value of ``kind``; a wrong type is a ``ValueError`` naming ``name``."""
+    if kind.endswith("_or_none") and value is None:
+        return None
+    base = kind.removesuffix("_or_none")
+    if base == "str":
+        if not isinstance(value, str):
+            raise ValueError(f"resume {name} must be a string; got {value!r}")
+        return value
+    if base == "bool":
+        if type(value) is not bool:
+            raise ValueError(f"resume {name} must be a bool; got {value!r}")
+        return value
+    if base == "int":
+        return _finite_alm_integer(f"resume {name}", value)
+    if base == "float":
+        return _finite_alm_value(f"resume {name}", value)
+    if not isinstance(value, list):
+        raise ValueError(f"resume {name} must be a list; got {value!r}")
+    item_kind = {"floats": "float", "ints": "int", "strs": "str"}[base]
+    return tuple(_typed(f"{name}[{index}]", item_kind, item) for index, item in enumerate(value))
+
+
+def _encoded_from_json(value: object) -> object:
+    """The transition encoding of a value read back from JSON (lists become
+    the tuples the encoding uses)."""
+    if isinstance(value, list):
+        return tuple(_encoded_from_json(item) for item in value)
+    return value
+
+
+def _parsed_best_feasible(best: object, m: int, n: int) -> ALMFeasibleIncumbentSnapshot | None:
+    """The state file's best-feasible incumbent, without the caller's state."""
+    if best is None:
+        return None
+    keys = {"x", "evaluation", "multipliers", "penalty"}
+    if not isinstance(best, Mapping) or set(best) != keys:
+        raise ValueError(f"resume best_feasible must be null or hold exactly {sorted(keys)}")
+    x = _typed("best_feasible.x", "floats", best["x"])
+    multipliers = _typed("best_feasible.multipliers", "floats", best["multipliers"])
+    if len(x) != n or len(multipliers) != m:
+        raise ValueError(f"resume best_feasible holds {len(x)} DOFs and {len(multipliers)} multipliers")
+    if not isinstance(best["evaluation"], list):
+        raise ValueError("resume best_feasible.evaluation must be a list of [key, value] pairs")
+    try:
+        return ALMFeasibleIncumbentSnapshot(
+            x=x,
+            evaluation=_encoded_from_json(best["evaluation"]),
+            multipliers=multipliers,
+            penalty=_typed("best_feasible.penalty", "float", best["penalty"]),
+            accepted_state=None,
+        )
+    except TypeError as error:
+        raise ValueError(f"resume best_feasible.evaluation is not a transition encoding: {error}") from error
+
+
+def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapping[str, object]) -> _Resume:
+    """The state file's checks that need no evaluation: keys, types, schema,
+    stage, scale-rules digest, rows, x and inner options."""
+    if not isinstance(resume, Mapping):
+        raise ValueError(f"resume must be a mapping; got {type(resume).__name__}")
+    missing = [key for key in _TOP_LEVEL_FIELDS if key not in resume]
+    extra = [key for key in resume if key not in _TOP_LEVEL_FIELDS]
+    if missing or extra:
+        raise ValueError(f"resume keys differ from the state file schema: missing {missing}, extra {extra}")
+    if resume["schema_version"] != ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION:
+        raise ValueError(f"resume schema_version {resume['schema_version']!r} is not supported")
+    if resume["alm_schema_version"] != ALM_SCHEMA_VERSION:
+        raise ValueError(f"resume alm_schema_version {resume['alm_schema_version']!r} is not supported")
+    if resume["stage"] != checked.stage:
+        raise ValueError(f"resume stage {resume['stage']!r} differs from {checked.stage!r}")
+    if resume["scale_rules_digest"] != constraint_table.scale_rules_digest(checked.stage):
+        raise ValueError(
+            f"resume scale_rules_digest {resume['scale_rules_digest']!r} differs from this table's"
+        )
+    m, n = len(checked.rows), checked.x0.size
+    vectors = {}
+    for key, kind, size in (
+        ("constraint_names", "strs", m),
+        ("constraint_blocks", "strs", m),
+        ("constraint_scales", "floats", m),
+        ("constraint_scale_sources", "strs", m),
+        ("multipliers", "floats", m),
+        ("x", "floats", n),
+    ):
+        vectors[key] = _typed(key, kind, resume[key])
+        if len(vectors[key]) != size:
+            raise ValueError(f"resume {key} must have {size} entries; got {len(vectors[key])}")
+    if vectors["constraint_names"] != checked.rows or vectors["constraint_blocks"] != checked.blocks:
+        raise ValueError("resume constraint_names or constraint_blocks differ from the problem's")
+    if vectors["constraint_scale_sources"] != checked.sources:
+        raise ValueError("resume constraint_scale_sources differ from the table's")
+    x = np.array(vectors["x"], dtype=np.float64)
+    if not np.array_equal(x, checked.x0):
+        raise ValueError("resume x differs from problem.x0; start the problem at the stored x")
+    penalty = _typed("penalty", "float", resume["penalty"])
+    trust_radius = _typed("trust_radius", "float_or_none", resume["trust_radius"])
+    if not isinstance(resume["history"], list) or not all(
+        isinstance(entry, Mapping) for entry in resume["history"]
+    ):
+        raise ValueError("resume history must be a list of mappings")
+    best_feasible = _parsed_best_feasible(resume["best_feasible"], m, n)
+    stored_options = resume["inner_options"]
+    if not isinstance(stored_options, Mapping):
+        raise ValueError("resume inner_options must be a mapping")
+    if {k: v for k, v in stored_options.items() if k != "maxiter"} != {
+        k: v for k, v in inner_options.items() if k != "maxiter"
+    }:
+        raise ValueError("resume inner_options differ from this run's (maxiter aside)")
+    policy = resume["resume_policy"]
+    if not isinstance(policy, Mapping) or set(policy) != {key for key, _kind in _RESUME_POLICY_FIELDS}:
+        raise ValueError("resume resume_policy keys differ from the state file schema")
+    loop = {key: _typed(f"resume_policy[{key!r}]", kind, policy[key]) for key, kind in _RESUME_POLICY_FIELDS}
+    if not loop["resume_eligible"] or loop["termination_reason"] is not None:
+        raise ValueError("resume names a terminal checkpoint; it cannot be resumed")
+    # The caller's state is opaque to this module, so neither the boundary nor
+    # the incumbent carries it (accepted_state None).
+    snapshot = ALMTransitionSnapshot(
+        x=vectors["x"],
+        accepted_state=None,
+        geometry_identity=None,
+        constraint_names=checked.rows,
+        constraint_blocks=checked.blocks,
+        multipliers=vectors["multipliers"],
+        penalty=penalty,
+        trust_radius=trust_radius,
+        best_feasible=best_feasible,
+        inner_options=None,
+        **loop,
+    )
+    return _Resume(snapshot=snapshot, x=x, scales=vectors["constraint_scales"])
+
+
+def write_alm_partial_state(out_dir: Path, checkpoint: AlmCheckpoint) -> Path:
+    """Write ``alm_state.partial.json`` in ``out_dir`` atomically (temporary
+    file in the same folder, then ``os.replace``)."""
+    directory = Path(out_dir)
+    if not directory.is_dir():
+        raise ValueError(f"out_dir must name an existing directory; got {str(out_dir)!r}")
+    if not isinstance(checkpoint, AlmCheckpoint):
+        raise ValueError(f"checkpoint must be an AlmCheckpoint; got {type(checkpoint).__name__}")
+    text = json.dumps(_owned_copy(checkpoint.payload), allow_nan=False, sort_keys=True, indent=1)
+    target = directory / _STATE_FILE_NAME
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=directory, prefix=".alm_state.", suffix=".tmp", delete=False
+    )
+    try:
+        with handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(handle.name, target)
+    except BaseException:
+        Path(handle.name).unlink(missing_ok=True)
+        raise
+    return target

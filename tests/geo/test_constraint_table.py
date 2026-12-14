@@ -1,6 +1,7 @@
 """Row table, scale rules and device spec of the coil-clearance ALM examples."""
 
 import argparse
+import ast
 import dataclasses
 import json
 import sys
@@ -13,6 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples" / "coil_clearance"))
 
+import alm_adapter  # noqa: E402
 import constraint_table  # noqa: E402
 
 # (unit, block, rule, fixed scale, live) of every row, in ROW_ORDER.
@@ -77,6 +79,31 @@ SYNTHETIC_SPEC = {
 }
 
 
+def _raw(rows, values, thresholds, n=3):
+    values = np.asarray(values, dtype=np.float64)
+    grads = np.arange(1.0, 1.0 + values.size * n).reshape(values.size, n)
+    return alm_adapter.RawEvaluation(
+        base_value=1.25, base_grad=np.ones(n), row_names=tuple(rows), values=values, grads=grads,
+        hard_values=values, dual_update_values=values, thresholds=thresholds, rejected=False,
+        diagnostics={},
+    )
+
+
+@pytest.mark.parametrize("stage", ["stage2", "single_stage"])
+def test_equal_relative_breach_gives_equal_alm_terms(stage):
+    # A 10% breach of each row; thresholds that are powers of two make 0.1 * t / t
+    # round to exactly 0.1 for both rows.
+    thresholds = {"coil_coil_spacing": 0.5, "max_curvature": 4.0}
+    rows = ("coil_coil_spacing", "max_curvature")
+    raw = _raw(rows, [0.1 * thresholds[name] for name in rows], thresholds)
+    terms = alm_adapter.augmented_terms(raw, stage, np.array([0.25, 0.25]), 2.0)
+    assert terms.normalized_values[0] == terms.normalized_values[1] == 0.1
+    assert terms.term_by_row[0] == terms.term_by_row[1]
+    assert terms.dual_update[0] == terms.dual_update[1]
+    assert terms.positive_shift[0] == terms.positive_shift[1]
+    assert terms.scale_sources == ("threshold:coil_coil_spacing", "threshold:max_curvature")
+
+
 def test_row_order_stage_rows_and_attributes():
     assert constraint_table.ROW_ORDER == tuple(EXPECTED_ROWS)
     for name, (unit, block, rule, fixed, live) in EXPECTED_ROWS.items():
@@ -99,6 +126,10 @@ def test_scale_rules_digest_is_pinned(stage):
     digest = constraint_table.scale_rules_digest(stage)
     assert digest == PINNED_DIGESTS[stage]
     assert len(digest) == 64 and digest == digest.lower()
+
+
+def test_digest_schema_literal_equals_adapter_schema_version():
+    assert constraint_table._SCALE_RULES_SCHEMA == alm_adapter.ALM_SCHEMA_VERSION
 
 
 def _row_variants(row):
@@ -267,3 +298,9 @@ def test_device_spec_path_and_cli():
         constraint_table.device_spec_from_args(bare, required_for="keep-out")
     with pytest.raises(ValueError, match="--device-spec is required for --width-max"):
         constraint_table.device_default(None, None, "width_max_m", feature="--width-max")
+
+
+def test_adapter_has_no_row_names():
+    tree = ast.parse(Path(alm_adapter.__file__).read_text())
+    constants = {node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)}
+    assert not constants & set(constraint_table.ROW_ORDER)

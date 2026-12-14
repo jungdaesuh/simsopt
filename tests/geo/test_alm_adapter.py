@@ -1,0 +1,691 @@
+"""The coil-clearance ALM adapter: input contract, algebra, CLI, policy, run and resume."""
+
+import argparse
+import ast
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pytest
+import simsopt_alm
+from simsopt_alm import ALMSettings, alm_problem_physics
+from simsopt_alm.errors import UnusableEvaluation
+from simsopt_alm.policy import ALMInnerPlanView
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples" / "coil_clearance"))
+
+import alm_adapter  # noqa: E402
+import constraint_table  # noqa: E402
+
+ROW = "coil_coil_spacing"
+LIVE_ROW = "lcfs_major_radius"
+
+
+class _Boom(Exception):
+    pass
+
+
+class _Dofs:
+    """A toy stand-in for a base objective: the DOF vector the run moves."""
+
+    def __init__(self, x):
+        self.x = np.array(x, dtype=np.float64)
+        self.calls = 0
+
+
+def _problem(x0=(3.0, 2.0), *, stage="single_stage", rows=(ROW,), limit=1.0, f_scale=1.0,
+             nan_if=None, fail_on_call=None, live=False, **fields):
+    """min |x|^2 / f_scale subject to limit - x[0] <= 0 (one row per name)."""
+    dofs = _Dofs(x0)
+
+    def evaluate(x):
+        dofs.x = np.array(x, dtype=np.float64)
+        dofs.calls += 1
+        if fail_on_call is not None and dofs.calls == fail_on_call:
+            raise _Boom("evaluation failed after the DOFs moved")
+        # A live threshold follows the DOFs, as a winding-surface cap does.
+        threshold = limit + 0.25 * x[1] ** 2 if live else limit
+        values = np.full(len(rows), threshold - x[0])
+        base = float(x @ x) / f_scale
+        if nan_if is not None and nan_if(x):
+            base = float("nan")
+        return alm_adapter.RawEvaluation(
+            base_value=base, base_grad=2.0 * x / f_scale, row_names=tuple(rows), values=values,
+            grads=np.tile([-1.0, 0.5 * x[1] if live else 0.0], (len(rows), 1)), hard_values=values,
+            dual_update_values=values, thresholds={name: threshold for name in rows}, rejected=False,
+            diagnostics={"calls": dofs.calls},
+        )
+
+    def restore(state):
+        dofs.x = np.array(state, dtype=np.float64)
+
+    problem = alm_adapter.AlmProblem(
+        stage=stage, x0=np.array(x0, dtype=np.float64), dof_names=("a", "b"), row_names=tuple(rows),
+        evaluate=evaluate, snapshot_state=lambda: dofs.x.copy(), restore_state=restore, **fields)
+    return problem, dofs
+
+
+def _parser(stage):
+    parser = argparse.ArgumentParser()
+    alm_adapter.add_alm_arguments(parser, stage=stage)
+    parser.add_argument("--maxiter", type=int, default=200)
+    return parser
+
+
+def _controls(stage="single_stage", argv=()):
+    return alm_adapter.alm_controls_from_args(_parser(stage).parse_args(list(argv)), stage=stage)
+
+
+def _replace(problem, **fields):
+    return alm_adapter.AlmProblem(**{**problem.__dict__, **fields})
+
+
+def _assert_rejected_before_dofs(problem, dofs, controls, message, resume=None):
+    before = dofs.x.copy()
+    with pytest.raises(ValueError, match=message):
+        alm_adapter.run_alm(problem, controls, resume=resume)
+    assert dofs.x.tobytes() == before.tobytes() and dofs.calls == 0
+
+
+# --- U1c.6: one test per check, each before any DOF moves ----------------------
+
+
+def test_stage_check():
+    problem, dofs = _problem()
+    _assert_rejected_before_dofs(_replace(problem, stage="stage3"), dofs, _controls(), "stage")
+    # The stage is the first check: it reports before a bad x0 does.
+    bad_both = _replace(problem, stage="stage3", x0=np.array([1.0 + 0j, 2.0]))
+    _assert_rejected_before_dofs(bad_both, dofs, _controls(), "^stage")
+
+
+@pytest.mark.parametrize(
+    "x0",
+    [
+        np.array([1.0 + 0j, 2.0]),
+        np.array([True, False]),
+        np.array([1.0, None], dtype=object),
+        np.array(["1.0", "2.0"]),
+        np.ones((1, 2)),
+        np.array([], dtype=np.float32),
+        np.array([], dtype=bool),
+        np.array([1.0, np.nan]),
+        np.array([1.0, 2.0, 3.0]),
+    ],
+)
+def test_dof_check(x0):
+    problem, dofs = _problem()
+    _assert_rejected_before_dofs(_replace(problem, x0=x0), dofs, _controls(), "x0|dof_names")
+
+
+@pytest.mark.parametrize("rows, message", [((), "at least one row"), (["self_distance"], "names"),
+                                           ((ROW, ROW), "names"), ((name for name in (ROW,)), "row_names")])
+def test_row_check(rows, message):
+    problem, dofs = _problem()
+    _assert_rejected_before_dofs(_replace(problem, row_names=rows), dofs, _controls(), message)
+
+
+def test_generator_rows_are_rejected_not_consumed():
+    problem, dofs = _problem()
+    consumed = []
+    rows = (consumed.append(name) or name for name in (ROW,))
+    _assert_rejected_before_dofs(_replace(problem, row_names=rows), dofs, _controls(), "row_names")
+    assert consumed == []
+
+
+@pytest.mark.parametrize("dof_scale", [np.array([1.0, 0.0]), np.array([1.0, np.nan]), np.array([1.0]),
+                                       np.array([True, True]), np.array([1.0, 2e6])])
+def test_scale_check(dof_scale):
+    problem, dofs = _problem()
+    _assert_rejected_before_dofs(_replace(problem, dof_scale=dof_scale), dofs, _controls(), "dof_scale")
+
+
+@pytest.mark.parametrize("argv, flag", [(["--alm-distance-smoothing", "0"], "--alm-distance-smoothing"),
+                                        (["--alm-curvature-smoothing", "2e6"], "--alm-curvature-smoothing")])
+def test_threshold_and_smoothing_check(argv, flag):
+    problem, dofs = _problem()
+    controls = _controls()
+    widths = dict(controls.smoothing)
+    key = flag.removeprefix("--alm-").removesuffix("-smoothing")
+    widths[key] = float(argv[1])
+    bad = alm_adapter.AlmControls(**{**controls.__dict__, "smoothing": widths})
+    _assert_rejected_before_dofs(problem, dofs, bad, flag)
+    _assert_rejected_before_dofs(_replace(problem, activity_tolerances={ROW: 0.0}), dofs, controls,
+                                 "activity_tolerances")
+    with pytest.raises(ValueError, match="width"):
+        alm_adapter.require_positive_alm_threshold("width", 1e-13)
+    assert alm_adapter.require_positive_alm_threshold("width", 1e6) == 1e6
+
+
+@pytest.mark.parametrize("stage, rows, tolerances, message", [
+    ("single_stage", (ROW,), {"max_curvature": 0.25}, "'max_curvature'"),
+    ("single_stage", (ROW,), {"no_such_row": 0.25}, "'no_such_row'"),
+    ("single_stage", (ROW,), {ROW: 0.0}, ROW),
+    ("single_stage", (ROW,), {ROW: -0.25}, ROW),
+    ("single_stage", (ROW,), {ROW: float("nan")}, ROW),
+    ("stage2", (ROW, "max_curvature"), {ROW: 0.25}, "'max_curvature'"),
+])
+def test_activity_tolerance_check(stage, rows, tolerances, message):
+    problem, dofs = _problem(stage=stage, rows=rows, activity_tolerances=tolerances)
+    _assert_rejected_before_dofs(problem, dofs, _controls(stage), f"activity_tolerances.*{message}")
+
+
+def test_activity_tolerances_are_a_read_only_copy():
+    tolerances = {ROW: 0.25}
+    problem, dofs = _problem(activity_tolerances=tolerances)
+    tolerances[ROW] = 0.0
+    assert dict(problem.activity_tolerances) == {ROW: 0.25}
+    with pytest.raises(TypeError):
+        problem.activity_tolerances[ROW] = 0.0
+    # A single-stage row without a key gets the table's fraction of its scale.
+    partial, _ = _problem(rows=(ROW, "max_curvature"), activity_tolerances={ROW: 0.25})
+    raw = partial.evaluate(np.array([0.5, 0.0]))
+    evaluation = alm_adapter._augmented(raw, "single_stage", np.zeros(2), 1.0, {ROW: 0.25})[1]
+    fraction = constraint_table.ACTIVITY_TOLERANCE_FRACTION
+    assert np.asarray(evaluation["constraint_activity_tolerances"]).tolist() == [0.25, fraction]
+
+
+def test_failure_after_dofs_moved_restores_and_reraises():
+    for error_type in (_Boom, KeyboardInterrupt):
+        problem, dofs = _problem(fail_on_call=3 if error_type is _Boom else None)
+        if error_type is KeyboardInterrupt:
+            def interrupt(x, inner=problem.evaluate):
+                result = inner(x)
+                if dofs.calls == 3:
+                    raise KeyboardInterrupt
+                return result
+            problem = _replace(problem, evaluate=interrupt)
+        before = dofs.x.copy()
+        with pytest.raises(error_type):
+            alm_adapter.run_alm(problem, _controls())
+        assert dofs.calls >= 3 and dofs.x.tobytes() == before.tobytes()
+
+
+def test_failing_restore_carries_the_original_as_cause():
+    problem, dofs = _problem(fail_on_call=3)
+
+    def broken_restore(state):
+        raise OSError("restore failed")
+
+    with pytest.raises(OSError) as caught:
+        alm_adapter.run_alm(_replace(problem, restore_state=broken_restore), _controls())
+    assert isinstance(caught.value.__cause__, _Boom)
+
+
+def test_malformed_evaluation_is_a_plain_value_error():
+    problem, dofs = _problem()
+
+    def wrong_rows(x):
+        raw = problem.evaluate(x)
+        return alm_adapter.RawEvaluation(**{**raw.__dict__, "row_names": ("coil_surface_spacing",)})
+
+    before = dofs.x.copy()
+    with pytest.raises(ValueError, match="differ from the problem rows") as caught:
+        alm_adapter.run_alm(_replace(problem, evaluate=wrong_rows), _controls())
+    assert not isinstance(caught.value, UnusableEvaluation)
+    assert dofs.x.tobytes() == before.tobytes()
+
+
+# --- Algebra -----------------------------------------------------------------------
+
+
+class _Objective:
+    """Base objective with simsopt's x / J / dJ surface for alm_problem_physics."""
+
+    def __init__(self):
+        self.x = np.zeros(3)
+
+    def J(self):
+        return float(self.x @ self.x) + 0.3
+
+    def dJ(self):
+        return 2.0 * self.x
+
+
+def test_valid_input_matches_alm_problem_physics_bitwise():
+    rows = ("coil_coil_spacing", "max_curvature", "hardware_keepout")
+    thresholds = {"coil_coil_spacing": 0.3, "max_curvature": 6.0, "hardware_keepout": 0.2}
+    x = np.array([0.7, -1.3, 0.11])
+    values = np.array([0.041, -2.3, 0.013])
+    grads = np.array([[0.2, -0.125, 0.9], [1.7, 0.3, -0.4], [-0.6, 0.05, 0.2]])
+    multipliers = np.array([0.4, 0.0, 1.3])
+    for penalty in (3.7, np.array([3.7, 0.9, 12.0])):
+        objective = _Objective()
+        inequalities = [lambda base, i=i: (values[i], grads[i]) for i in range(3)]
+        scales = constraint_table.resolve_rows("single_stage", rows, thresholds).scales
+        expected = alm_problem_physics(x, objective, inequalities, constraint_scales=scales).evaluation(
+            multipliers, penalty)
+        raw = alm_adapter.RawEvaluation(
+            base_value=objective.J(), base_grad=objective.dJ(), row_names=rows, values=values, grads=grads,
+            hard_values=values, dual_update_values=values, thresholds=thresholds, rejected=False, diagnostics={})
+        terms = alm_adapter.augmented_terms(raw, "single_stage", multipliers, penalty)
+        assert terms.total == expected["total"]
+        assert terms.grad.tobytes() == expected["grad"].tobytes()
+        assert terms.normalized_values.tobytes() == expected["constraint_values"].tobytes()
+        assert terms.normalized_grads.tobytes() == np.stack(expected["constraint_grads"]).tobytes()
+        assert terms.positive_shift.tobytes() == expected["positive_shift_values"].tobytes()
+        assert terms.term_by_row.tobytes() == expected["augmented_term_by_constraint"].tobytes()
+        assert terms.scales.tolist() == [0.3, 6.0, 1.0]
+
+
+def test_augmented_terms_zero_rows_and_validation():
+    raw = alm_adapter.RawEvaluation(
+        base_value=2.0, base_grad=np.ones(2), row_names=(), values=np.zeros(0), grads=np.zeros((0, 2)),
+        hard_values=np.zeros(0), dual_update_values=np.zeros(0), thresholds={}, rejected=False, diagnostics={})
+    terms = alm_adapter.augmented_terms(raw, "stage2", np.zeros(0), 1.0)
+    assert terms.total == 2.0 and terms.grad.tolist() == [1.0, 1.0]
+    problem, dofs = _problem()
+    _assert_rejected_before_dofs(_replace(problem, row_names=()), dofs, _controls(), "at least one row")
+    with pytest.raises(ValueError, match="penalty"):
+        alm_adapter.augmented_terms(raw, "stage2", np.zeros(0), 0.0)
+    assert alm_adapter.upper_bound_residual(3.0, 1.0) == 2.0 and alm_adapter.upper_bound_residual(1.0, 3.0) == 0.0
+    assert alm_adapter.zero_gradient_like([1, 2]).dtype == np.float64
+
+
+def test_activity_tolerances_pass_through_to_resolve_rows(monkeypatch):
+    seen = []
+    original = constraint_table.resolve_rows
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs.get("activity_tolerances"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(constraint_table, "resolve_rows", spy)
+    tolerances = {ROW: 0.004}
+    problem, dofs = _problem(stage="stage2", activity_tolerances=tolerances)
+    alm_adapter.run_alm(problem, _controls("stage2"))
+    assert len(seen) > 2 and all(value == tolerances for value in seen)
+    raw = problem.evaluate(np.array([0.5, 0.0]))
+    seen.clear()
+    alm_adapter.augmented_terms(raw, "stage2", np.zeros(1), 1.0, activity_tolerances=tolerances)
+    assert seen == [tolerances]
+
+
+# --- CLI ---------------------------------------------------------------------------
+
+STAGE2_DEFAULTS = {
+    "maxcor": 40, "ftol": 1e-15, "gtol": 1e-15, "max_outer_iterations": 10, "penalty_init": 0.1,
+    "penalty_scale": 2.0, "penalty_max": 1e8, "penalty_sufficient_decrease_tau": 0.5, "feasibility_tol": 1e-6,
+    "stationarity_tol": 1e-6, "trust_radius_init": 0.05, "trust_radius_min": 1e-4, "trust_radius_shrink": 0.5,
+    "trust_radius_grow": 1.5, "max_inner_attempts": 4, "max_subproblem_continuations": 20,
+    "smoothing": {"distance": 0.005, "curvature": 0.25, "self_distance": 0.00025},
+    "inner_chunk_maxiter": 0, "dual_update_every_round": False, "fresh_rejection_reference": False,
+    "max_step_displacement_mm": 0.0, "max_step_displacement_mm_cap": 0.0, "maxiter": 200,
+}
+SINGLE_STAGE_DEFAULTS = {
+    **STAGE2_DEFAULTS, "penalty_init": 1.0, "penalty_scale": 10.0,
+    "smoothing": {"distance": 0.005, "curvature": 0.05}, "max_step_displacement_mm": 1.0,
+    "max_step_displacement_mm_cap": 4.0,
+}
+
+
+@pytest.mark.parametrize("stage, expected", [("stage2", STAGE2_DEFAULTS), ("single_stage", SINGLE_STAGE_DEFAULTS)])
+def test_cli_defaults_per_stage(stage, expected):
+    controls = _controls(stage)
+    values = {key: getattr(controls, key) for key in expected}
+    values["smoothing"] = dict(controls.smoothing)
+    assert values == expected
+    assert all(type(values[key]) is type(expected[key]) for key in expected)
+
+
+@pytest.mark.parametrize("stage, keys", [("stage2", {"distance", "curvature", "self_distance"}),
+                                         ("single_stage", {"distance", "curvature"})])
+def test_smoothing_keys_are_derived_from_the_flag_table(stage, keys):
+    assert set(_controls(stage).smoothing) == keys
+    derived = {alm_adapter._smoothing_key(flag.flag) for flag in alm_adapter._FLAGS
+               if flag.field == "smoothing" and alm_adapter._stage_default(flag, stage) is not None}
+    assert derived == keys
+
+
+@pytest.mark.parametrize("stage, flag", [
+    ("stage2", "--alm-penalty-sufficient-decrease-tau"), ("stage2", "--alm-inner-chunk-maxiter"),
+    ("stage2", "--alm-dual-update-every-round"), ("stage2", "--alm-max-step-displacement-mm"),
+    ("single_stage", "--alm-self-distance-smoothing"), ("stage2", "--alm-continuation-policy"),
+])
+def test_cli_flags_absent_from_a_stage(stage, flag):
+    with pytest.raises(SystemExit):
+        _parser(stage).parse_args([flag, "1"])
+
+
+@pytest.mark.parametrize("stage, flag, value", [
+    ("stage2", "--maxcor", "0"), ("stage2", "--maxcor", "1001"), ("stage2", "--ftol", "-1e-16"),
+    ("stage2", "--ftol", "0"), ("single_stage", "--gtol", "0"), ("single_stage", "--gtol", "-1e-16"),
+    ("stage2", "--gtol", "nan"), ("stage2", "--alm-max-outer-iters", "0"), ("stage2", "--alm-penalty-init", "0"),
+    ("stage2", "--alm-penalty-scale", "1.0"), ("stage2", "--alm-penalty-max", "0.05"),
+    ("single_stage", "--alm-penalty-sufficient-decrease-tau", "1.0"), ("stage2", "--alm-feas-tol", "0"),
+    ("stage2", "--alm-stationarity-tol", "-1"), ("stage2", "--alm-trust-radius-init", "-0.1"),
+    ("stage2", "--alm-trust-radius-min", "0"), ("stage2", "--alm-trust-radius-shrink", "1.0"),
+    ("stage2", "--alm-trust-radius-grow", "1.0"), ("stage2", "--alm-max-inner-attempts", "0"),
+    ("stage2", "--alm-max-subproblem-continuations", "-1"), ("stage2", "--alm-self-distance-smoothing", "1e-13"),
+    ("single_stage", "--alm-inner-chunk-maxiter", "-1"), ("single_stage", "--alm-max-step-displacement-mm", "-1"),
+    ("single_stage", "--alm-max-step-displacement-mm-cap", "0.5"), ("stage2", "--maxiter", "0"),
+])
+def test_cli_out_of_range_names_the_flag(stage, flag, value):
+    with pytest.raises(ValueError, match=flag):
+        _controls(stage, [f"{flag}={value}"])
+
+
+def test_cli_range_edges_are_accepted():
+    controls = _controls("single_stage", [
+        "--maxcor", "1000", "--ftol", "5e-324", "--gtol", "5e-324", "--alm-penalty-max", "1.0", "--alm-trust-radius-init", "0",
+        "--alm-max-subproblem-continuations", "0", "--alm-max-step-displacement-mm-cap", "1.0",
+        "--alm-distance-smoothing", "1e-12", "--alm-curvature-smoothing", "1e6"])
+    assert controls.maxcor == 1000 and controls.penalty_max == 1.0 and controls.trust_radius_init == 0.0
+    assert controls.ftol == controls.gtol == 5e-324
+    assert alm_adapter._alm_settings(controls, "single_stage", False).trust_radius_init is None
+
+
+@pytest.mark.parametrize("stage, argv, damping", [
+    ("single_stage", ["--alm-dual-update-every-round", "--alm-inner-chunk-maxiter", "5"], 0.5),
+    ("single_stage", ["--alm-dual-update-every-round"], None),
+    ("single_stage", ["--alm-inner-chunk-maxiter", "5"], None),
+    ("single_stage", [], None),
+    ("stage2", [], None),
+])
+def test_derived_damping(stage, argv, damping):
+    controls = _controls(stage, argv)
+    assert alm_adapter._alm_settings(controls, stage, False).multiplier_decay_damping == damping
+    if stage == "stage2":
+        forced = alm_adapter.AlmControls(**{**controls.__dict__, "dual_update_every_round": True,
+                                            "inner_chunk_maxiter": 5})
+        assert alm_adapter._alm_settings(forced, stage, False).multiplier_decay_damping is None
+
+
+def test_geometric_box_radius_is_in_millimetres():
+    controls = _controls("single_stage", ["--alm-max-step-displacement-mm", "2.0",
+                                          "--alm-max-step-displacement-mm-cap", "3.0"])
+    boxed = alm_adapter._alm_settings(controls, "single_stage", True)
+    plain = alm_adapter._alm_settings(controls, "single_stage", False)
+    assert (boxed.trust_radius_init, boxed.trust_radius_max) == (2.0, 3.0)
+    assert (plain.trust_radius_init, plain.trust_radius_max) == (0.05, None)
+
+
+# --- Campaign policy ---------------------------------------------------------------
+
+
+# Frozen reference copy of the donor's staged inner options; do not edit.
+def _donor_positive_alm_integer(name, value):
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return int(value)
+
+
+def _donor_positive_alm_value(name, value):
+    value_f = float(value)
+    if not np.isfinite(value_f) or value_f <= 0.0:
+        raise ValueError(f"{name} must be positive")
+    return value_f
+
+
+def _donor_staged_inner_options(inner_options, update_stationarity_tol, *, default_maxls=20):
+    options = dict(inner_options)
+    if "maxiter" in options:
+        options["maxiter"] = _donor_positive_alm_integer("inner_options.maxiter", options["maxiter"])
+    if "maxfun" in options and options["maxfun"] is not None:
+        options["maxfun"] = _donor_positive_alm_integer("inner_options.maxfun", options["maxfun"])
+    if "ftol" in options:
+        options["ftol"] = _donor_positive_alm_value("inner_options.ftol", options["ftol"])
+    if "gtol" in options:
+        options["gtol"] = _donor_positive_alm_value("inner_options.gtol", options["gtol"])
+    base_gtol = float(options.get("gtol", 1e-12))
+    staged_gtol = max(np.finfo(float).eps, min(1e-4, 0.1 * float(update_stationarity_tol)))
+    options["gtol"] = max(base_gtol, staged_gtol)
+    options["maxls"] = _donor_positive_alm_integer("inner_options.maxls", options.get("maxls", default_maxls))
+    return options
+
+
+def test_staged_inner_options_match_the_donor_on_a_grid():
+    profiles = [alm_adapter._UNBOUNDED_PROFILE, *alm_adapter._BOXED_PROFILES.values()]
+    option_sets = [{}, {"maxls": 9}, {"maxiter": 33}, {"maxiter": 33, "maxls": 9},
+                   {"maxiter": 33, "maxcor": 40, "ftol": 1e-8, "gtol": 1e-7, "maxfun": None},
+                   {"maxcor": 40, "ftol": 1e-15, "gtol": 1e-15, "maxfun": 100}]
+    compared = 0
+    for profile in profiles:
+        for options in option_sets:
+            for tolerance in (2e-6, 0.5, 1e3):
+                for radius in (None, 0.3):
+                    view = ALMInnerPlanView(ALMSettings(), options, tolerance, radius, 1, True)
+                    expected = _donor_staged_inner_options(options, tolerance, default_maxls=profile.default_maxls)
+                    assert alm_adapter._staged_inner_options(view, profile) == expected
+                    compared += 1
+    assert compared == 5 * 6 * 3 * 2
+    assert [profile.default_maxls for profile in profiles] == [20, 50, 50, 40, 40]
+
+
+# --- Runs ----------------------------------------------------------------------------
+
+
+def _spy_inner_snapshots(monkeypatch, shift):
+    """Run the toy with every inner snapshot taken at x + shift; return the
+    outcome, the DOFs and the (x, state) pairs the loop saw."""
+    original = simsopt_alm.minimize_alm
+    seen = []
+
+    def spy(*args, **kwargs):
+        inner = kwargs["snapshot_inner_state_fn"]
+
+        def recorded(x):
+            state = inner(np.asarray(x, dtype=np.float64) + shift)
+            seen.append((np.array(x, dtype=np.float64), state))
+            return state
+
+        return original(*args, **{**kwargs, "snapshot_inner_state_fn": recorded})
+
+    monkeypatch.setattr(simsopt_alm, "minimize_alm", spy)
+    problem, dofs = _problem()
+    return alm_adapter.run_alm(problem, _controls()), dofs, seen
+
+
+def test_inner_snapshot_at_the_evaluated_point_returns_the_state(monkeypatch):
+    outcome, dofs, seen = _spy_inner_snapshots(monkeypatch, 0.0)
+    assert outcome.termination_reason == "converged" and seen
+    assert all(state is not None and state.tobytes() == x.tobytes() for x, state in seen)
+
+
+def test_inner_snapshot_elsewhere_is_skipped_and_the_incumbent_kept(monkeypatch):
+    reference = alm_adapter.run_alm(_problem()[0], _controls())
+    outcome, dofs, seen = _spy_inner_snapshots(monkeypatch, 2.0 ** -40)
+    assert seen and all(state is None for _x, state in seen)
+    assert outcome.termination_reason == "converged"
+    assert outcome.x.tobytes() == reference.x.tobytes() and dofs.x.tobytes() == outcome.x.tobytes()
+
+
+def test_converged_outcome_history_and_results_fields():
+    problem, dofs = _problem()
+    outcome = alm_adapter.run_alm(problem, _controls())
+    assert outcome.success and outcome.converged_to_tolerances and outcome.termination_reason == "converged"
+    assert np.allclose(outcome.x, [1.0, 0.0], atol=1e-5) and dofs.x.tobytes() == outcome.x.tobytes()
+    required = {"inner_success", "signal_mismatch_active", "multiplier_cap_binding", "hard_positive_shift_zero",
+                "meaningful_progress", "infeasible_stall", "inner_iterations", "inner_attempts",
+                "active_violation_index", "action", "penalty", "constraint_scales"}
+    assert outcome.history and all(required <= set(entry) for entry in outcome.history)
+    fields = outcome.results_fields()
+    assert fields["ALM_SCALE_RULES_DIGEST"] == constraint_table.scale_rules_digest("single_stage")
+    assert fields["ALM_SCHEMA_VERSION"] == alm_adapter.ALM_SCHEMA_VERSION
+    assert fields["ALM_CONSTRAINT_SCALES"] == [1.0] and fields["ALM_CONSTRAINT_SCALE_SOURCES"] == [f"threshold:{ROW}"]
+    json.dumps(fields, allow_nan=False)
+
+
+@pytest.mark.parametrize("stage", ["stage2", "single_stage"])
+def test_results_digest_equals_the_state_file_digest(stage):
+    problem, dofs = _problem(stage=stage)
+    outcome, checkpoints = _run_with_checkpoints(problem, _controls(stage))
+    assert outcome.stage == stage and checkpoints
+    digests = {checkpoint.payload["scale_rules_digest"] for checkpoint in checkpoints}
+    assert digests == {outcome.results_fields()["ALM_SCALE_RULES_DIGEST"]}
+    assert digests == {constraint_table.scale_rules_digest(stage)}
+
+
+def test_scaled_coordinates_stop_on_the_raw_criterion():
+    # One dof_scale unit is 1 mm; the toy has a 12.5 mm limit and starts 20 mm out.
+    accepted = []
+    problem, dofs = _problem((0.02, 0.003), limit=0.0125, f_scale=4e-4, dof_scale=np.array([1e-3, 1e-3]))
+    outcome = alm_adapter.run_alm(
+        problem, _controls(), callbacks=alm_adapter.AlmCallbacks(on_accepted=lambda x, t: accepted.append(x)))
+    assert outcome.termination_reason == "converged" and outcome.converged_to_tolerances
+    radii = [entry["trust_radius"] for entry in outcome.history]
+    assert max(radii) <= 4.0
+    points = [problem.x0, *accepted]
+    steps_mm = [np.max(np.abs(b - a)) / 1e-3 for a, b in zip(points, points[1:])]
+    assert max(steps_mm) <= 4.0 * (1.0 + 1e-12)
+    assert steps_mm[0] <= 1.0 * (1.0 + 1e-12)
+
+
+def test_dof_scale_requires_the_geometric_box():
+    problem, dofs = _problem(dof_scale=np.array([1e-3, 1e-3]))
+    controls = _controls("single_stage", ["--alm-max-step-displacement-mm", "0"])
+    _assert_rejected_before_dofs(problem, dofs, controls, "dof_scale")
+
+
+def test_non_finite_trials_are_rejected_and_the_run_recovers():
+    rejected = []
+    problem, dofs = _problem(nan_if=lambda x: x[0] < 0.95)
+    inner = problem.evaluate
+
+    def counting(x):
+        raw = inner(x)
+        rejected.append(not np.isfinite(raw.base_value))
+        return raw
+
+    outcome = alm_adapter.run_alm(_replace(problem, evaluate=counting), _controls())
+    assert any(rejected) and outcome.termination_reason == "converged"
+
+
+def test_every_trial_failing_stops_with_an_explicit_reason():
+    x0 = np.array([0.5, 2.0])
+    problem, dofs = _problem(x0, nan_if=lambda x: not np.array_equal(x, x0))
+    outcome = alm_adapter.run_alm(problem, _controls())
+    assert not outcome.success and outcome.termination_reason == "penalty_cap_reached"
+    assert outcome.x.tolist() == x0.tolist()
+    assert all(entry["infeasible_stall"] for entry in outcome.history[:-1])
+
+
+# --- State file and resume -----------------------------------------------------------
+
+
+def _run_with_checkpoints(problem, controls):
+    checkpoints = []
+    outcome = alm_adapter.run_alm(
+        problem, controls, callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=checkpoints.append))
+    return outcome, checkpoints
+
+
+def _written(checkpoint):
+    with tempfile.TemporaryDirectory() as directory:
+        path = alm_adapter.write_alm_partial_state(Path(directory), checkpoint)
+        assert path.name == "alm_state.partial.json"
+        assert sorted(p.name for p in Path(directory).iterdir()) == ["alm_state.partial.json"]
+        return json.loads(path.read_text())
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_matching_resume_continues_the_run(live):
+    rows = (LIVE_ROW,) if live else (ROW,)
+    problem, dofs = _problem(rows=rows, live=live)
+    full, checkpoints = _run_with_checkpoints(problem, _controls())
+    assert checkpoints[0].payload["resume_policy"]["completed_outer_iterations"] == 0
+    assert checkpoints[0].payload["x"] == list(problem.x0)
+    payload = _written(checkpoints[2])
+    assert payload["schema_version"] == alm_adapter.ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION
+    if live:
+        assert payload["constraint_scales"] != checkpoints[0].payload["constraint_scales"]
+    resumed_problem, resumed_dofs = _problem(payload["x"], rows=rows, live=live)
+    resumed = alm_adapter.run_alm(resumed_problem, _controls(), resume=payload)
+    assert resumed.termination_reason == full.termination_reason
+    assert resumed.x.tobytes() == full.x.tobytes() and resumed.outer_iterations == full.outer_iterations
+    initial = _written(checkpoints[0])
+    from_zero = alm_adapter.run_alm(_problem(rows=rows, live=live)[0], _controls(), resume=initial)
+    assert from_zero.x.tobytes() == full.x.tobytes()
+
+
+def test_resume_carries_the_best_feasible_incumbent():
+    # Stage 2 on the toy ends by restoring its best feasible point; a resumed
+    # run reaches the same end only if the stored incumbent comes back.
+    problem, dofs = _problem(stage="stage2")
+    full, checkpoints = _run_with_checkpoints(problem, _controls("stage2"))
+    assert full.restored_best_feasible and full.termination_reason == "max_outer_restored_best_feasible"
+    payload = _written(checkpoints[5])
+    assert payload["best_feasible"] is not None
+    assert set(payload["best_feasible"]) == {"x", "evaluation", "multipliers", "penalty"}
+    resumed_problem, resumed_dofs = _problem(payload["x"], stage="stage2")
+    resumed = alm_adapter.run_alm(resumed_problem, _controls("stage2"), resume=payload)
+    assert resumed.termination_reason == full.termination_reason and resumed.restored_best_feasible
+    assert resumed.x.tobytes() == full.x.tobytes() == full.best_feasible_x.tobytes()
+    assert resumed.best_feasible_x.tobytes() == full.best_feasible_x.tobytes()
+    assert resumed_dofs.x.tobytes() == resumed.x.tobytes()
+
+
+def _resume_payload():
+    problem, dofs = _problem(rows=(LIVE_ROW,), live=True)
+    checkpoints = _run_with_checkpoints(problem, _controls())[1]
+    return _written(checkpoints[2])
+
+
+def test_resume_with_a_changed_digest_is_refused():
+    payload = _resume_payload()
+    payload["scale_rules_digest"] = "0" * 64
+    problem, dofs = _problem(payload["x"], rows=(LIVE_ROW,), live=True)
+    _assert_rejected_before_dofs(problem, dofs, _controls(), "scale_rules_digest", payload)
+
+
+def test_resume_with_a_perturbed_scale_names_the_row():
+    payload = _resume_payload()
+    payload["constraint_scales"][0] = float(np.nextafter(payload["constraint_scales"][0], np.inf))
+    problem, dofs = _problem(payload["x"], rows=(LIVE_ROW,), live=True)
+    before = dofs.x.copy()
+    with pytest.raises(ValueError, match=LIVE_ROW):
+        alm_adapter.run_alm(problem, _controls(), resume=payload)
+    assert dofs.calls == 1 and dofs.x.tobytes() == before.tobytes()
+
+
+@pytest.mark.parametrize("change, message", [
+    (lambda p: p.update(schema_version="alm_transition_checkpoint_v1"), "schema_version"),
+    (lambda p: p.pop("history"), "missing"),
+    (lambda p: p.update(extra=1), "extra"),
+    (lambda p: p.update(penalty="1.0"), "penalty"),
+    (lambda p: p.update(multipliers=[True]), "multipliers"),
+    (lambda p: p["resume_policy"].update(completed_outer_iterations=2.5), "completed_outer_iterations"),
+    (lambda p: p["resume_policy"].pop("cap_binding_detected"), "resume_policy"),
+    (lambda p: p.update(x=[p["x"][0] + 1.0, p["x"][1]]), "x"),
+    (lambda p: p.update(stage="stage2"), "stage"),
+    (lambda p: p.update(inner_options={**p["inner_options"], "maxcor": 9}), "inner_options"),
+    (lambda p: p.update(best_feasible={"x": p["x"]}), "best_feasible"),
+    (lambda p: p.update(best_feasible={"x": p["x"], "evaluation": [["total", [1.0]]], "multipliers": [0.0],
+                                       "penalty": 1.0}), "best_feasible.evaluation"),
+])
+def test_resume_file_errors(change, message):
+    payload = _resume_payload()
+    x0 = list(payload["x"])
+    change(payload)
+    problem, dofs = _problem(x0, rows=(LIVE_ROW,), live=True)
+    _assert_rejected_before_dofs(problem, dofs, _controls(), message, payload)
+
+
+def test_write_alm_partial_state_rejects_a_missing_folder():
+    with tempfile.TemporaryDirectory() as directory:
+        with pytest.raises(ValueError, match="out_dir"):
+            alm_adapter.write_alm_partial_state(Path(directory) / "absent", alm_adapter.AlmCheckpoint(payload={}))
+
+
+# --- Import rules --------------------------------------------------------------------
+
+ALLOWED_ALM_MODULES = {"simsopt_alm", "simsopt_alm.policy", "simsopt_alm.checkpoint", "simsopt_alm.history",
+                       "simsopt_alm.measurement", "simsopt_alm.errors"}
+
+
+@pytest.mark.parametrize("module", [alm_adapter, constraint_table])
+def test_no_private_simsopt_alm_imports(module):
+    tree = ast.parse(Path(module.__file__).read_text())
+    imported = [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names]
+    imported += [node.module for node in ast.walk(tree) if isinstance(node, ast.ImportFrom)]
+    assert not any(name.startswith("simsopt_alm._src") or ".simsopt_alm._src" in name for name in imported)
+    alm_imports = {name for name in imported if name.split(".")[0] == "simsopt_alm"}
+    assert alm_imports <= ALLOWED_ALM_MODULES
+    if module is constraint_table:
+        assert not alm_imports and {name.split(".")[0] for name in imported} <= {
+            "__future__", "argparse", "dataclasses", "enum", "hashlib", "json", "math", "collections",
+            "pathlib", "types", "typing", "numpy"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+            assert not any(isinstance(inner, (ast.Import, ast.ImportFrom)) for inner in ast.walk(node))
