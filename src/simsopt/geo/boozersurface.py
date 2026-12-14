@@ -1,3 +1,5 @@
+from numbers import Real
+
 import numpy as np
 from scipy import constants
 from scipy.linalg import lu
@@ -29,6 +31,23 @@ def _boozer_newton_solve_persists(success, final_norm, initial_norm):
         bool: True if the final iterate should be written to the surface.
     """
     return bool(success or (np.isfinite(final_norm) and final_norm <= initial_norm))
+
+
+def _check_iota_collapse_arguments(iota_collapse_fraction, iota_reference):
+    """Raise ValueError unless the iota-collapse guard arguments are valid.
+
+    Args:
+        iota_collapse_fraction: None, or a finite real number in (0, 1).
+        iota_reference: None, or a finite nonzero real number.
+    """
+    if iota_collapse_fraction is not None and (
+            isinstance(iota_collapse_fraction, bool) or not isinstance(iota_collapse_fraction, Real)
+            or not 0. < iota_collapse_fraction < 1.):
+        raise ValueError(f"iota_collapse_fraction must be None or a float in (0, 1), got {iota_collapse_fraction!r}")
+    if iota_reference is not None and (
+            isinstance(iota_reference, bool) or not isinstance(iota_reference, Real)
+            or not np.isfinite(iota_reference) or iota_reference == 0):
+        raise ValueError(f"iota_reference must be None or a finite nonzero float, got {iota_reference!r}")
 
 
 class BoozerSurface(Optimizable):
@@ -171,7 +190,7 @@ class BoozerSurface(Optimizable):
     def recompute_bell(self, parent=None):
         self.need_to_run_code = True
 
-    def run_code(self, iota, G=None):
+    def run_code(self, iota, G=None, *, iota_collapse_fraction=None, iota_reference=None):
         """
         Run the default solvers, i.e., run Newton's method directly if you are computing a BoozerExact surface,
         and run BFGS followed by Newton if you are computing a BoozerLS surface.
@@ -179,6 +198,11 @@ class BoozerSurface(Optimizable):
         Args:
             iota (float): Guess for value of rotational transform on the surface.
             G (float, Optional): Guess for value of G on surface, defaults to None. Note that if None is used, then the coil currents must be fixed.
+            iota_collapse_fraction (float, Optional): BoozerLS only. If set, the BFGS solve stops and fails as soon as
+                ``|iota|`` drops below ``iota_collapse_fraction * |iota_reference|``, and the Newton polish is skipped.
+                A collapse of iota toward zero means the solve is drifting to the magnetic axis rather than to a
+                nearby flux surface. Defaults to None (no guard).
+            iota_reference (float, Optional): Reference value for the guard. Defaults to None, which uses ``iota``.
         
         Returns:
             dict: A dictionary containing the results of the optimization. The dictionary contains the following keys in addition
@@ -193,6 +217,7 @@ class BoozerSurface(Optimizable):
                 - `"PLU"`: the LU decomposition of the hessian
 
         """
+        _check_iota_collapse_arguments(iota_collapse_fraction, iota_reference)
         if not self.need_to_run_code:
             return
 
@@ -214,8 +239,15 @@ class BoozerSurface(Optimizable):
             # to generally result in solutions closer to optimality.
             res = self.minimize_boozer_penalty_constraints_LBFGS(constraint_weight=self.constraint_weight, iota=iota, G=G,
                                                                  tol=self.options['bfgs_tol'], maxiter=self.options['bfgs_maxiter'], verbose=self.options['verbose'], limited_memory=self.options['limited_memory'],
-                                                                 weight_inv_modB=self.options['weight_inv_modB'])
+                                                                 weight_inv_modB=self.options['weight_inv_modB'],
+                                                                 iota_collapse_fraction=iota_collapse_fraction,
+                                                                 iota_reference=iota if iota_reference is None else iota_reference)
             iota, G = res['iota'], res['G']
+
+            # A collapsed BFGS solve is already a failure; a Newton polish would
+            # only converge to the same near-axis state.
+            if res['iota_collapsed']:
+                return res
 
             ## polish off using Newton's method
             self.need_to_run_code = True
@@ -405,7 +437,7 @@ class BoozerSurface(Optimizable):
         dres[-1, :-2] = drz
         return res, dres
 
-    def minimize_boozer_penalty_constraints_LBFGS(self, tol=1e-3, maxiter=1000, constraint_weight=1., iota=0., G=None, limited_memory=True, weight_inv_modB=True, verbose=False):
+    def minimize_boozer_penalty_constraints_LBFGS(self, tol=1e-3, maxiter=1000, constraint_weight=1., iota=0., G=None, limited_memory=True, weight_inv_modB=True, verbose=False, *, iota_collapse_fraction=None, iota_reference=None):
         r"""
         This function uses L-BFGS to find the surface that approximately solves
 
@@ -425,7 +457,10 @@ class BoozerSurface(Optimizable):
             limited_memory (bool, Optional): If True, use the limited memory version of L-BFGS. Defaults to True.
             weight_inv_modB (bool, Optional): If True, weight the residual by modB so that it does not scale with coil currents. Defaults to True.
             verbose (bool, Optional): If True, print the optimization progress. Defaults to False.
-        
+            iota_collapse_fraction (float, Optional): If set, stop the solve and report failure as soon as ``|iota|``
+                drops below ``iota_collapse_fraction * |iota_reference|``. Defaults to None (no guard).
+            iota_reference (float, Optional): Reference value for the guard. Defaults to None, which uses ``iota``.
+
         Returns:
             res (dict): A dictionary containing the results of the optimization. The dictionary contains the following keys in addition
             to others:
@@ -438,11 +473,12 @@ class BoozerSurface(Optimizable):
                 - 'G': the value of G on the surface
                 - 's': the surface object
                 - 'iota': the value of iota on the surface
+                - 'iota_collapsed': True if the iota-collapse guard stopped the solve
                 - 'weight_inv_modB': the value of weight_inv_modB used in the optimization
                 - 'type': the type of optimization used
 
         """
-
+        _check_iota_collapse_arguments(iota_collapse_fraction, iota_reference)
         if not self.need_to_run_code:
             return self.res
 
@@ -460,12 +496,24 @@ class BoozerSurface(Optimizable):
             options['maxcor'] = 200
             options['ftol'] = tol
 
+        callback = None
+        if iota_collapse_fraction is not None:
+            iota_index = -1 if G is None else -2
+            iota_floor = iota_collapse_fraction * abs(iota if iota_reference is None else iota_reference)
+
+            def callback(intermediate_result):
+                # scipy stops the solve with status 99 when the callback raises StopIteration.
+                if abs(intermediate_result.x[iota_index]) < iota_floor:
+                    raise StopIteration
+
         res = minimize(
             fun, x, jac=True, method=method,
-            options=options)
+            options=options, callback=callback)
+        iota_collapsed = iota_collapse_fraction is not None and res.status == 99
 
         resdict = {
-            "fun": res.fun, "gradient": res.jac, "iter": res.nit, "info": res, "success": res.success, "G": None, 'weight_inv_modB': weight_inv_modB, 'type': 'ls'
+            "fun": res.fun, "gradient": res.jac, "iter": res.nit, "info": res, "success": res.success, "G": None,
+            'weight_inv_modB': weight_inv_modB, 'type': 'ls', 'iota_collapsed': iota_collapsed
         }
         if G is None:
             s.set_dofs(res.x[:-1])
