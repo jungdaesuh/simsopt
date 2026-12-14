@@ -5,7 +5,21 @@ import scipy
 from .._core.optimizable import Optimizable
 from .._core.derivative import Derivative, derivative_dec
 
-__all__ = ['MPIOptimizable', 'MPIObjective', 'QuadraticPenalty', 'Weight', 'forward_backward']
+__all__ = ['MPIOptimizable', 'MPIObjective', 'QuadraticPenalty', 'Weight', 'forward_backward', 'forward_solve']
+
+
+def _permute(P, values):
+    # P @ values for a permutation matrix P, without the dense product.
+    return np.take(values, np.argmax(P, axis=1), axis=0)
+
+
+def _transpose_permute(P, values):
+    # P.T @ values for a permutation matrix P.
+    return np.take(values, np.argmax(P, axis=0), axis=0)
+
+
+def _plu_matvec(P, L, U, x):
+    return _permute(P, L @ (U @ x))
 
 
 def forward_backward(P, L, U, rhs, iterative_refinement=False):
@@ -31,6 +45,34 @@ def forward_backward(P, L, U, rhs, iterative_refinement=False):
         adj += P@zp
 
     return adj
+
+
+def forward_solve(P, L, U, rhs, iterative_refinement=False):
+    """
+    Solve a linear system of the form (PLU)*x = rhs for x, where P, L, U are the
+    factors returned by :func:`scipy.linalg.lu`.
+
+    Args:
+        P: permutation matrix
+        L: unit lower triangular matrix
+        U: upper triangular matrix
+        rhs: right-hand side
+        iterative_refinement: when true, applies one step of iterative refinement,
+                              which can improve the accuracy of the solution when the
+                              matrix is ill-conditioned.
+
+    Returns:
+        The solution x.
+    """
+    y = scipy.linalg.solve_triangular(L, _transpose_permute(P, rhs), lower=True, unit_diagonal=True)
+    x = scipy.linalg.solve_triangular(U, y, lower=False)
+
+    if iterative_refinement:
+        residual = rhs - _plu_matvec(P, L, U, x)
+        yp = scipy.linalg.solve_triangular(L, _transpose_permute(P, residual), lower=True, unit_diagonal=True)
+        x += scipy.linalg.solve_triangular(U, yp, lower=False)
+
+    return x
 
 
 def sum_across_comm(derivative, comm):

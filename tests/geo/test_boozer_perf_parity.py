@@ -1,0 +1,421 @@
+"""
+Parity and edge-case tests for the faster BoozerLS solve path: the matrix-free
+implicit-differentiation VJP, the opt-in Chord-Newton warm start, and the OpenMP
+C++ kernels for the Boozer residual, the volume Hessian and Biot-Savart.
+"""
+import os
+import subprocess
+import sys
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from scipy import constants
+import simsoptpp as sopp
+
+from simsopt.configs.zoo import get_data
+from simsopt.field.biotsavart import BiotSavart
+from simsopt.field.coil import Coil, Current
+from simsopt.geo.boozersurface import BoozerSurface
+from simsopt.geo.curvexyzfourier import CurveXYZFourier
+from simsopt.geo.surfaceobjectives import (
+    Area,
+    BoozerResidual,
+    Iotas,
+    NonQuasiSymmetricRatio,
+    Volume,
+    _boozer_lsqgrad_vjp_from_residual_state,
+    boozer_lsqgrad_dcoils_vjp,
+    boozer_surface_dlsqgrad_dcoils_vjp,
+    boozer_surface_residual,
+    boozer_surface_residual_dB,
+)
+from .surface_test_helpers import get_surface
+
+
+def _make_giuliani_problem(*, optimize_G=True, weight_inv_modB=True, label_name="Volume",
+                           chord_newton_warmstart=None):
+    """A converged BoozerLS surface on the Giuliani coils; chord_newton_warmstart=None leaves the option at its default."""
+    _, _, ma, nfp, bs = get_data("giuliani")
+    if not optimize_G:
+        for coil in bs.coils:
+            coil.current.fix_all()
+    s = get_surface("SurfaceXYZTensorFourier", True, nfp=nfp)
+    s.fit_to_curve(ma, 0.1)
+    label = Volume(s) if label_name == "Volume" else Area(s)
+    G0 = None
+    if optimize_G:
+        # Ampere's law: G = mu_0 * (total current linked by the torus)
+        G0 = sum(abs(c.current.get_value()) for c in bs.coils) * constants.mu_0
+    options = {"verbose": False, "weight_inv_modB": weight_inv_modB, "bfgs_tol": 1e-10, "newton_tol": 1e-11}
+    if chord_newton_warmstart is not None:
+        options["chord_newton_warmstart"] = chord_newton_warmstart
+    booz = BoozerSurface(bs, s, label, label.J(), constraint_weight=1.0, options=options)
+    res = booz.run_code(0.4, G=G0)
+    if not res["success"]:
+        raise RuntimeError(f"Initial Giuliani solve failed: {res}")
+    return bs, s, booz, res
+
+
+def _relative_error(a, ref):
+    return float(np.linalg.norm(a - ref)) / max(float(np.linalg.norm(ref)), 1e-30)
+
+
+class MatrixFreeBoozerVJPParityTests(unittest.TestCase):
+    def test_matrix_free_vjp_matches_dense_reference(self):
+        rng = np.random.default_rng(12345)
+        for optimize_G in (True, False):
+            for weight_inv_modB in (True, False):
+                with self.subTest(optimize_G=optimize_G, weight_inv_modB=weight_inv_modB):
+                    bs, s, booz, res = _make_giuliani_problem(optimize_G=optimize_G,
+                                                              weight_inv_modB=weight_inv_modB)
+                    iota, G = res["iota"], res["G"]
+                    lm = rng.standard_normal(s.get_dofs().size + (2 if optimize_G else 1))
+
+                    # Dense reference, built from the full mixed second-derivative tensors.
+                    num_points = 3 * s.quadpoints_phi.size * s.quadpoints_theta.size
+                    r, dr_dB, dr_ds, d2r_dsdB, d2r_dsdgradB = boozer_surface_residual_dB(
+                        s, iota, G, bs, derivatives=1, weight_inv_modB=weight_inv_modB)
+                    ref = _boozer_lsqgrad_vjp_from_residual_state(
+                        lm, bs, r, dr_dB, dr_ds, d2r_dsdB, d2r_dsdgradB, np.sqrt(num_points))(bs)
+
+                    fresh = boozer_surface_dlsqgrad_dcoils_vjp(lm, booz, iota, G, weight_inv_modB=weight_inv_modB)(bs)
+                    # The field is still evaluated on the surface from the reference call above.
+                    ready = boozer_lsqgrad_dcoils_vjp(lm, s, iota, G, bs, weight_inv_modB=weight_inv_modB,
+                                                      field_ready=True)(bs)
+                    self.assertLess(_relative_error(fresh, ref), 1e-13)
+                    self.assertLess(_relative_error(ready, ref), 1e-13)
+
+    def test_matrix_free_vjp_rejects_bad_lm_shape_before_moving_points(self):
+        bs, s, booz, res = _make_giuliani_problem()
+        nsurfdofs = s.get_dofs().size
+        sentinel = np.array([[1.25, 0.0, 0.0]])
+        bs.set_points(sentinel)
+        for bad_lm in (np.ones(nsurfdofs + 1), np.ones((nsurfdofs + 2, 1))):
+            with self.subTest(shape=bad_lm.shape):
+                with self.assertRaises(ValueError):
+                    boozer_surface_dlsqgrad_dcoils_vjp(bad_lm, booz, res["iota"], res["G"], weight_inv_modB=True)
+                np.testing.assert_array_equal(bs.get_points_cart_ref(), sentinel)
+
+
+class ChordNewtonWarmStartTests(unittest.TestCase):
+    def test_chord_newton_is_off_by_default(self):
+        bs, s, booz, res0 = _make_giuliani_problem()
+        self.assertFalse(booz.options["chord_newton_warmstart"])
+        bs.x = bs.x + 1e-4 * np.random.default_rng(101).standard_normal(bs.x.shape)
+        with (
+            patch.object(booz, "_minimize_boozer_penalty_constraints_chord_newton",
+                         wraps=booz._minimize_boozer_penalty_constraints_chord_newton) as chord_spy,
+            patch.object(booz, "minimize_boozer_penalty_constraints_LBFGS",
+                         wraps=booz.minimize_boozer_penalty_constraints_LBFGS) as lbfgs_spy,
+        ):
+            res = booz.run_code(res0["iota"], G=res0["G"])
+        self.assertTrue(res["success"])
+        self.assertEqual(chord_spy.call_count, 0)
+        self.assertEqual(lbfgs_spy.call_count, 1)
+
+    def test_non_bool_option_is_rejected(self):
+        _, _, ma, nfp, bs = get_data("giuliani")
+        s = get_surface("SurfaceXYZTensorFourier", True, nfp=nfp)
+        s.fit_to_curve(ma, 0.1)
+        label = Volume(s)
+        for bad in (1, "yes", None):
+            with self.subTest(value=bad):
+                with self.assertRaises(ValueError):
+                    BoozerSurface(bs, s, label, label.J(), constraint_weight=1.0,
+                                  options={"chord_newton_warmstart": bad})
+
+    def test_chord_newton_skips_bfgs_and_matches_cold_solve(self):
+        rng = np.random.default_rng(2026)
+        for optimize_G in (True, False):
+            for weight_inv_modB in (True, False):
+                with self.subTest(optimize_G=optimize_G, weight_inv_modB=weight_inv_modB):
+                    bs_warm, s_warm, booz_warm, res0 = _make_giuliani_problem(
+                        optimize_G=optimize_G, weight_inv_modB=weight_inv_modB, chord_newton_warmstart=True)
+                    bs_cold, s_cold, booz_cold, _ = _make_giuliani_problem(
+                        optimize_G=optimize_G, weight_inv_modB=weight_inv_modB)
+
+                    delta = 1e-4 * rng.standard_normal(bs_warm.x.shape)
+                    bs_warm.x = bs_warm.x + delta
+                    bs_cold.x = bs_cold.x + delta
+                    res_cold = booz_cold.run_code(res0["iota"], G=res0["G"])
+                    self.assertTrue(res_cold["success"])
+
+                    with patch.object(booz_warm, "minimize_boozer_penalty_constraints_LBFGS",
+                                      wraps=booz_warm.minimize_boozer_penalty_constraints_LBFGS) as lbfgs_spy:
+                        res_warm = booz_warm.run_code(res0["iota"], G=res0["G"])
+                    self.assertEqual(lbfgs_spy.call_count, 0)
+
+                    self.assertTrue(res_warm["success"])
+                    self.assertLessEqual(res_warm["iter"], 1)
+                    self.assertLessEqual(float(np.linalg.norm(res_warm["jacobian"])), 1e-11)
+                    self.assertAlmostEqual(res_warm["iota"], res_cold["iota"], places=9)
+                    if optimize_G:
+                        self.assertAlmostEqual(res_warm["G"], res_cold["G"], places=9)
+                    self.assertLess(float(np.linalg.norm(s_warm.x - s_cold.x, ord=np.inf)), 1e-9)
+
+                    for make in (lambda b, f: Iotas(b), NonQuasiSymmetricRatio, BoozerResidual):
+                        obj_w, obj_c = make(booz_warm, bs_warm), make(booz_cold, bs_cold)
+                        self.assertAlmostEqual(obj_w.J(), obj_c.J(), places=10)
+                        gw, gc = obj_w.dJ(), obj_c.dJ()
+                        # BoozerResidual vanishes at this surface, so its gradient is compared
+                        # against an absolute floor instead of its own size.
+                        if float(np.linalg.norm(gc)) < 1e-12:
+                            self.assertLess(float(np.linalg.norm(gw - gc)), 1e-12)
+                        else:
+                            self.assertLess(_relative_error(gw, gc), 1e-8)
+
+    def test_chord_newton_non_descent_factor_falls_back_from_unchanged_surface(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        bs.x = bs.x + 1e-4 * np.random.default_rng(7).standard_normal(bs.x.shape)
+        # With U negated, -H^{-1} grad J points uphill, so the Chord-Newton step is rejected.
+        P, L, U = booz.res["PLU"]
+        booz.res["PLU"] = (P, L, -U)
+        dofs_before = s.get_dofs().copy()
+
+        start_dofs = []
+        lbfgs = booz.minimize_boozer_penalty_constraints_LBFGS
+
+        def record_start(*args, **kwargs):
+            start_dofs.append(s.get_dofs().copy())
+            return lbfgs(*args, **kwargs)
+
+        with patch.object(booz, "minimize_boozer_penalty_constraints_LBFGS", side_effect=record_start):
+            res = booz.run_code(res0["iota"], G=res0["G"])
+        self.assertTrue(res["success"])
+        self.assertEqual(len(start_dofs), 1)
+        np.testing.assert_array_equal(start_dofs[0], dofs_before)
+
+    def test_chord_newton_respects_iota_collapse_guard(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        bs.x = bs.x + 1e-4 * np.random.default_rng(9).standard_normal(bs.x.shape)
+        # floor = 0.3 * 10 = 3, far above the true iota of about 0.4
+        res = booz.run_code(res0["iota"], G=res0["G"], iota_collapse_fraction=0.3, iota_reference=10.0)
+        self.assertFalse(res["success"])
+        self.assertTrue(res["iota_collapsed"])
+
+    def test_chord_newton_skipped_when_bfgs_maxiter_zero(self):
+        bs, _, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        booz.options["bfgs_maxiter"] = 0
+        bs.x = bs.x + 1e-4 * np.random.default_rng(11).standard_normal(bs.x.shape)
+        with patch.object(booz, "_minimize_boozer_penalty_constraints_chord_newton",
+                          wraps=booz._minimize_boozer_penalty_constraints_chord_newton) as chord_spy:
+            res = booz.run_code(res0["iota"], G=res0["G"])
+        self.assertTrue(res["success"])
+        self.assertEqual(chord_spy.call_count, 0)
+
+
+class CppKernelParityTests(unittest.TestCase):
+    def test_boozer_residual_cpp_matches_python_reference_and_strided_inputs(self):
+        bs, s, booz, res = _make_giuliani_problem()
+        iota, G = res["iota"], res["G"]
+        converged = s.x.copy()
+        perturbed = converged + 1e-2 * np.random.default_rng(314).standard_normal(converged.shape)
+
+        for state, dofs in (("perturbed", perturbed), ("converged", converged)):
+            s.x = dofs.copy()
+            x, xphi, xtheta = s.gamma(), s.gammadash1(), s.gammadash2()
+            dx_dc, dxphi_dc, dxtheta_dc = s.dgamma_by_dcoeff(), s.dgammadash1_by_dcoeff(), s.dgammadash2_by_dcoeff()
+            nphi, ntheta = x.shape[0], x.shape[1]
+            bs.set_points(x.reshape((-1, 3)).copy())
+            bs.compute(2)
+            B = bs.B().reshape((nphi, ntheta, 3))
+            dB_dx = bs.dB_by_dX().reshape((nphi, ntheta, 3, 3))
+            d2B_dx2 = bs.d2B_by_dXdX().reshape((nphi, ntheta, 3, 3, 3))
+            # column-major copies take the kernel's strided path
+            dx_f, dxphi_f, dxtheta_f = (np.asfortranarray(a) for a in (dx_dc, dxphi_dc, dxtheta_dc))
+
+            for weight_inv_modB in (True, False):
+                with self.subTest(state=state, weight_inv_modB=weight_inv_modB):
+                    r, J, H = boozer_surface_residual(s, iota, G, bs, derivatives=2, weight_inv_modB=weight_inv_modB)
+                    val_ref = 0.5 * float(np.sum(r**2))
+                    grad_ref = J.T @ r
+                    hess_ref = J.T @ J + np.sum(r[:, None, None] * H, axis=0)
+
+                    val0 = sopp.boozer_residual(G, iota, xphi, xtheta, B, weight_inv_modB)
+                    val1, grad1 = sopp.boozer_residual_ds(G, iota, B, dB_dx, xphi, xtheta, dx_dc, dxphi_dc, dxtheta_dc,
+                                                          weight_inv_modB)
+                    val1_f, grad1_f = sopp.boozer_residual_ds(G, iota, B, dB_dx, xphi, xtheta, dx_f, dxphi_f, dxtheta_f,
+                                                              weight_inv_modB)
+                    val2, grad2, hess2 = sopp.boozer_residual_ds2(G, iota, B, dB_dx, d2B_dx2, xphi, xtheta,
+                                                                  dx_dc, dxphi_dc, dxtheta_dc, weight_inv_modB)
+                    for val in (val0, val1, val1_f, val2):
+                        self.assertAlmostEqual(val, val_ref, delta=1e-13 * max(1.0, abs(val_ref)))
+
+                    # r = G B - |B|^2 tang cancels terms of size |G B|, so rounding differences
+                    # (fused or not) scale with |J| * max(|r|, |G B|), not with |grad|.
+                    scale = max(float(np.linalg.norm(grad_ref)),
+                                float(np.linalg.norm(J)) * max(float(np.linalg.norm(r)), float(np.linalg.norm(G * B))),
+                                1e-30)
+                    for grad in (grad1, grad1_f, grad2):
+                        self.assertLess(float(np.linalg.norm(grad - grad_ref)) / scale, 1e-13)
+                    self.assertLess(float(np.linalg.norm(grad1 - grad2)) / scale, 1e-15)
+                    if state == "perturbed":
+                        for grad in (grad1, grad1_f, grad2):
+                            self.assertLess(_relative_error(grad, grad_ref), 1e-13)
+                    self.assertLess(_relative_error(hess2, hess_ref), 1e-12)
+                    np.testing.assert_array_equal(hess2, hess2.T)
+
+    def test_d2volume_by_dcoeffdcoeff_matches_fd_and_is_symmetric(self):
+        _, s, _, _ = _make_giuliani_problem()
+        H = s.d2volume_by_dcoeffdcoeff()
+        np.testing.assert_array_equal(H, H.T)
+
+        x0 = s.x.copy()
+        eps = 1e-6
+        rng = np.random.default_rng(42)
+        for _ in range(5):
+            v = rng.standard_normal(x0.size)
+            v /= np.linalg.norm(v)
+            s.x = x0 + eps * v
+            gp = s.dvolume_by_dcoeff().copy()
+            s.x = x0 - eps * v
+            gm = s.dvolume_by_dcoeff().copy()
+            s.x = x0
+            # central differences: truncation error O(eps^2), rounding O(u / eps)
+            self.assertLess(_relative_error(H @ v, (gp - gm) / (2.0 * eps)), 1e-7)
+
+    def test_biotsavart_point_partition_edge_sizes_and_uneven_coils(self):
+        # coils with 15 and 128 quadrature points give threads uneven work per point
+        coils = []
+        for idx, nq in enumerate([15, 15, 128, 15, 128]):
+            c = CurveXYZFourier(nq, 1)
+            phi0 = 0.4 * idx
+            c.set("xc(0)", np.cos(phi0))
+            c.set("yc(0)", np.sin(phi0))
+            c.set("xc(1)", 0.25 * np.cos(phi0))
+            c.set("yc(1)", 0.25 * np.sin(phi0))
+            c.set("zs(1)", 0.25)
+            coils.append(Coil(c, Current(1e4 * (1.0 + 0.1 * idx))))
+        bs = BiotSavart(coils)
+        rng = np.random.default_rng(99)
+
+        # SIMD tails, both sides of the 64-point threading threshold, and a single point
+        for npts in (1, 3, 4, 7, 63, 64, 65, 131):
+            with self.subTest(npts=npts):
+                pts = rng.uniform(low=-0.3, high=0.3, size=(npts, 3))
+                pts[:, 0] += 0.9
+
+                # Biot-Savart law with the same uniform quadrature, written out in numpy
+                B_ref = np.zeros((npts, 3))
+                for coil in coils:
+                    g, gp = coil.curve.gamma(), coil.curve.gammadash()
+                    diff = pts[:, None, :] - g[None, :, :]
+                    r3 = np.sum(diff**2, axis=2) ** 1.5
+                    integrand = np.cross(gp[None, :, :], diff) / r3[:, :, None]
+                    B_ref += coil.current.get_value() * constants.mu_0 / (4 * np.pi) / g.shape[0] * np.sum(integrand, axis=1)
+
+                bs.set_points(pts)
+                bs.compute(2)
+                B_c, dB_c, ddB_c = bs.B().copy(), bs.dB_by_dX().copy(), bs.d2B_by_dXdX().copy()
+                self.assertLess(_relative_error(B_c, B_ref), 1e-13)
+
+                # a fresh set_points makes B(), dB_by_dX() and d2B_by_dXdX() take the total-field path
+                bs.set_points(pts)
+                B_t = bs.B().copy()
+                bs.set_points(pts)
+                dB_t = bs.dB_by_dX().copy()
+                bs.set_points(pts)
+                ddB_t = bs.d2B_by_dXdX().copy()
+                np.testing.assert_allclose(B_t, B_c, rtol=1e-14, atol=1e-15)
+                np.testing.assert_allclose(dB_t, dB_c, rtol=1e-14, atol=1e-15)
+                np.testing.assert_allclose(ddB_t, ddB_c, rtol=1e-14, atol=1e-15)
+
+    def test_boozer_residual_cpp_with_no_surface_dofs(self):
+        bs, s, _, res = _make_giuliani_problem()
+        x, xphi, xtheta = s.gamma(), s.gammadash1(), s.gammadash2()
+        nphi, ntheta = x.shape[0], x.shape[1]
+        bs.set_points(x.reshape((-1, 3)).copy())
+        bs.compute(2)
+        B = bs.B().reshape((nphi, ntheta, 3))
+        dB_dx = bs.dB_by_dX().reshape((nphi, ntheta, 3, 3))
+        d2B_dx2 = bs.d2B_by_dXdX().reshape((nphi, ntheta, 3, 3, 3))
+        empty = np.zeros((nphi, ntheta, 3, 0))
+
+        for weight_inv_modB in (True, False):
+            with self.subTest(weight_inv_modB=weight_inv_modB):
+                v1, g1 = sopp.boozer_residual_ds(res["G"], res["iota"], B, dB_dx, xphi, xtheta,
+                                                 empty, empty, empty, weight_inv_modB)
+                v2, g2, H2 = sopp.boozer_residual_ds2(res["G"], res["iota"], B, dB_dx, d2B_dx2, xphi, xtheta,
+                                                      empty, empty, empty, weight_inv_modB)
+                self.assertEqual(g1.shape, (2,))
+                self.assertEqual(g2.shape, (2,))
+                self.assertEqual(H2.shape, (2, 2))
+                self.assertTrue(np.isfinite(v1))
+                self.assertTrue(np.all(np.isfinite(g1)))
+                self.assertTrue(np.all(np.isfinite(H2)))
+                np.testing.assert_allclose(v1, v2, rtol=1e-14, atol=1e-15)
+                np.testing.assert_allclose(g1, g2, rtol=1e-14, atol=1e-15)
+
+    def test_biotsavart_without_coils_and_invalid_derivatives(self):
+        bs = BiotSavart([])
+        pts = np.array([[1.0, 0.0, 0.0], [1.1, 0.2, -0.1]])
+        bs.set_points(pts)
+        for deriv in (0, 1, 2):
+            bs.compute(deriv)
+        np.testing.assert_array_equal(bs.B(), np.zeros((2, 3)))
+        np.testing.assert_array_equal(bs.dB_by_dX(), np.zeros((2, 3, 3)))
+        np.testing.assert_array_equal(bs.d2B_by_dXdX(), np.zeros((2, 3, 3, 3)))
+
+        bs.set_points(pts)
+        np.testing.assert_array_equal(bs.B(), np.zeros((2, 3)))
+        bs.set_points(pts)
+        np.testing.assert_array_equal(bs.dB_by_dX(), np.zeros((2, 3, 3)))
+        bs.set_points(pts)
+        np.testing.assert_array_equal(bs.d2B_by_dXdX(), np.zeros((2, 3, 3, 3)))
+
+        for bad in (-1, 3):
+            with self.subTest(derivatives=bad):
+                with self.assertRaises(RuntimeError):
+                    bs.compute(bad)
+
+    def test_cpp_kernels_bit_identical_across_omp_thread_counts(self):
+        probe = """
+import hashlib, json
+import numpy as np
+from scipy import constants
+import simsoptpp as sopp
+from simsopt.configs.zoo import get_data
+from simsopt.geo.surfacexyztensorfourier import SurfaceXYZTensorFourier
+
+_, _, ma, nfp, bs = get_data("giuliani")
+phis = np.linspace(0, 1.0 / nfp, 17, endpoint=False)
+thetas = np.linspace(0, 1.0, 13, endpoint=False)
+s = SurfaceXYZTensorFourier(mpol=3, ntor=3, stellsym=True, nfp=nfp, quadpoints_phi=phis, quadpoints_theta=thetas)
+s.fit_to_curve(ma, 0.1)
+s.x = s.x + 1e-3 * np.random.default_rng(20261205).standard_normal(s.x.shape)
+x, xphi, xtheta = s.gamma(), s.gammadash1(), s.gammadash2()
+dx_dc, dxphi_dc, dxtheta_dc = s.dgamma_by_dcoeff(), s.dgammadash1_by_dcoeff(), s.dgammadash2_by_dcoeff()
+nphi, ntheta = x.shape[0], x.shape[1]
+bs.set_points(x.reshape((-1, 3)).copy())
+bs.compute(2)
+B = bs.B().reshape((nphi, ntheta, 3))
+dB_dx = bs.dB_by_dX().reshape((nphi, ntheta, 3, 3))
+d2B_dx2 = bs.d2B_by_dXdX().reshape((nphi, ntheta, 3, 3, 3))
+G = sum(abs(c.current.get_value()) for c in bs.coils) * constants.mu_0
+iota = 0.41
+
+def digest(*arrays):
+    return hashlib.sha256(b"".join(np.ascontiguousarray(np.float64(a)).tobytes() for a in arrays)).hexdigest()
+
+h = {}
+for w in (True, False):
+    h[f"br0_{w}"] = digest(sopp.boozer_residual(G, iota, xphi, xtheta, B, w))
+    h[f"br1_{w}"] = digest(*sopp.boozer_residual_ds(G, iota, B, dB_dx, xphi, xtheta, dx_dc, dxphi_dc, dxtheta_dc, w))
+    h[f"br2_{w}"] = digest(*sopp.boozer_residual_ds2(G, iota, B, dB_dx, d2B_dx2, xphi, xtheta, dx_dc, dxphi_dc, dxtheta_dc, w))
+h["d2vol"] = digest(s.d2volume_by_dcoeffdcoeff())
+h["bs"] = digest(B, dB_dx, d2B_dx2)
+print(json.dumps(h, sort_keys=True))
+"""
+        digests = {}
+        for nthreads in ("1", "2", "4", "8"):
+            env = dict(os.environ, OMP_NUM_THREADS=nthreads, OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+            proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True)
+            digests[nthreads] = proc.stdout.strip()
+        for nthreads in ("2", "4", "8"):
+            with self.subTest(OMP_NUM_THREADS=nthreads):
+                self.assertEqual(digests[nthreads], digests["1"])
+
+
+if __name__ == "__main__":
+    unittest.main()

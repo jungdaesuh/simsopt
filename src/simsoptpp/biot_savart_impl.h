@@ -18,16 +18,26 @@ using namespace std;
 
 #if defined(USE_XSIMD)
 
+// Evaluates the field of one coil at the points with index in [p_begin, p_end) and
+// writes only those rows of B, dB_by_dX and d2B_by_dXdX, so that threads working on
+// disjoint point ranges can share the output arrays. p_begin must be a multiple of
+// the SIMD width; p_end is clamped to the number of points.
 template<class T, int derivs>
-void biot_savart_kernel(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, AlignedPaddedVec& pointsz,
-            T& gamma, T& dgamma_by_dphi, T& B, T& dB_by_dX, T& d2B_by_dXdX) {
+void biot_savart_kernel_range(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, AlignedPaddedVec& pointsz,
+            T& gamma, T& dgamma_by_dphi, T& B, T& dB_by_dX, T& d2B_by_dXdX,
+            int p_begin, int p_end) {
     if(gamma.layout() != xt::layout_type::row_major)
           throw std::runtime_error("gamma needs to be in row-major storage order");
     if(dgamma_by_dphi.layout() != xt::layout_type::row_major)
           throw std::runtime_error("dgamma_by_dphi needs to be in row-major storage order");
     int num_points         = pointsx.size();
+    int end_point          = (p_end < 0 || p_end > num_points) ? num_points : p_end;
     int num_quad_points    = gamma.shape(0);
     constexpr int simd_size = xsimd::simd_type<double>::size;
+    if (p_begin < 0 || (p_begin % simd_size) != 0)
+          throw std::runtime_error("p_begin must be non-negative and a multiple of the SIMD width");
+    if (p_begin >= end_point)
+          return;
     auto dB_dX_i = vector<Vec3dSimd, xs::aligned_allocator<Vec3dSimd, xs::default_arch::alignment()>>();
     MYIF(derivs > 0) {
         dB_dX_i = vector<Vec3dSimd, xs::aligned_allocator<Vec3dSimd, xs::default_arch::alignment()>>{
@@ -47,7 +57,7 @@ void biot_savart_kernel(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, Al
     double* dgamma_j_by_dphi_ptr = &(dgamma_by_dphi(0, 0));
     // out vectors pointsx, pointsy, and pointsz are added and aligned, so we
     // don't have to worry about going out of bounds here
-    for(int i = 0; i < num_points; i += simd_size) {
+    for(int i = p_begin; i < end_point; i += simd_size) {
         auto point_i = Vec3dSimd(&(pointsx[i]), &(pointsy[i]), &(pointsz[i]));
         auto B_i   = Vec3dSimd();
         MYIF(derivs > 0) {
@@ -157,7 +167,7 @@ void biot_savart_kernel(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, Al
                 d2B_dXdX_i[idx].store_aligned(d2B_dXdX_i_x[idx], d2B_dXdX_i_y[idx], d2B_dXdX_i_z[idx]);
         }
 
-        int jlimit = std::min(simd_size, num_points-i);
+        int jlimit = std::min(simd_size, end_point-i);
         for(int j=0; j<jlimit; j++){
             B(i+j, 0) = fak * B_i_x[j];
             B(i+j, 1) = fak * B_i_y[j];
@@ -191,14 +201,20 @@ void biot_savart_kernel(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, Al
 #else
 
 template<class T, int derivs>
-void biot_savart_kernel(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, AlignedPaddedVec& pointsz,
-            T& gamma, T& dgamma_by_dphi, T& B, T& dB_by_dX, T& d2B_by_dXdX) {
+void biot_savart_kernel_range(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, AlignedPaddedVec& pointsz,
+            T& gamma, T& dgamma_by_dphi, T& B, T& dB_by_dX, T& d2B_by_dXdX,
+            int p_begin, int p_end) {
     if(gamma.layout() != xt::layout_type::row_major)
           throw std::runtime_error("gamma needs to be in row-major storage order");
     if(dgamma_by_dphi.layout() != xt::layout_type::row_major)
           throw std::runtime_error("dgamma_by_dphi needs to be in row-major storage order");
     int num_points         = pointsx.size();
+    int end_point          = (p_end < 0 || p_end > num_points) ? num_points : p_end;
     int num_quad_points    = gamma.shape(0);
+    if (p_begin < 0)
+          throw std::runtime_error("p_begin must be non-negative");
+    if (p_begin >= end_point)
+          return;
     auto dB_dX_i = vector<Vec3dStd>();
     MYIF(derivs > 0) {
         dB_dX_i = vector<Vec3dStd>{
@@ -218,7 +234,7 @@ void biot_savart_kernel(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, Al
     double* dgamma_j_by_dphi_ptr = &(dgamma_by_dphi(0, 0));
     // out vectors pointsx, pointsy, and pointsz are added and aligned, so we
     // don't have to worry about going out of bounds here
-    for(int i = 0; i < num_points; i++) {
+    for(int i = p_begin; i < end_point; i++) {
         auto point_i = Vec3dStd(&(pointsx[i]), &(pointsy[i]), &(pointsz[i]));
         auto B_i   = Vec3dStd();
         MYIF(derivs > 0) {
@@ -308,6 +324,14 @@ void biot_savart_kernel(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, Al
     }
 }
 #endif
+
+// Field of one coil at all points.
+template<class T, int derivs>
+void biot_savart_kernel(AlignedPaddedVec& pointsx, AlignedPaddedVec& pointsy, AlignedPaddedVec& pointsz,
+            T& gamma, T& dgamma_by_dphi, T& B, T& dB_by_dX, T& d2B_by_dXdX) {
+    biot_savart_kernel_range<T, derivs>(pointsx, pointsy, pointsz, gamma, dgamma_by_dphi, B, dB_by_dX, d2B_by_dXdX,
+                                        0, static_cast<int>(pointsx.size()));
+}
 
 #if defined(USE_XSIMD)
 
