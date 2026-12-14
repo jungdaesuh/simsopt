@@ -2,7 +2,10 @@ import unittest
 import numpy as np
 from simsopt.field.biotsavart import BiotSavart
 from simsopt.geo.surfaceobjectives import ToroidalFlux, QfmResidual, parameter_derivatives, Volume, PrincipalCurvature, MajorRadius, Iotas, NonQuasiSymmetricRatio, BoozerResidual
+from simsopt.geo.surfaceobjectives import Area, MinorRadius, VolumeBoozer
+from simsopt.geo.boozersurface import BoozerSurface
 from simsopt.configs.zoo import get_data
+import simsoptpp as sopp
 from .surface_test_helpers import get_surface, get_exact_surface, get_boozer_surface
 
 
@@ -275,6 +278,42 @@ class MajorRadiusTests(unittest.TestCase):
             return mr.dJ()
         taylor_test1(f, df, coeffs,
                      epsilons=np.power(2., -np.asarray(range(13, 18))))
+
+
+def _giuliani_boozer_ls():
+    """
+    A converged BoozerLS surface of the Giuliani coils, with G solved for. The label is the
+    area, so that the volume and the minor radius both change with the coils.
+    """
+    _, _, ma, nfp, bs = get_data("giuliani")
+    s = get_surface("SurfaceXYZTensorFourier", True, nfp=nfp)
+    s.fit_to_curve(ma, 0.1)
+    label = Area(s)
+    boozer_surface = BoozerSurface(bs, s, label, label.J(), constraint_weight=1.0,
+                                   options={"verbose": False, "bfgs_tol": 1e-10, "newton_tol": 1e-11})
+    G0 = sum(abs(c.current.get_value()) for c in bs.coils) * sopp.MU0
+    res = boozer_surface.run_code(0.4, G=G0)
+    assert res["success"]
+    return bs, boozer_surface
+
+
+class BoozerGeometryTests(unittest.TestCase):
+    def test_volume_and_minor_radius_values_and_coil_derivatives(self):
+        for objective, value in ((VolumeBoozer, lambda s: s.volume()), (MinorRadius, lambda s: s.minor_radius())):
+            with self.subTest(objective=objective.__name__):
+                bs, boozer_surface = _giuliani_boozer_ls()
+                obj = objective(boozer_surface)
+                self.assertEqual(obj.J(), value(boozer_surface.surface))
+                coeffs = bs.x
+
+                def f(dofs):
+                    bs.x = dofs
+                    return obj.J()
+
+                def df(dofs):
+                    bs.x = dofs
+                    return obj.dJ()
+                taylor_test1(f, df, coeffs, epsilons=np.power(2., -np.asarray(range(13, 18))))
 
 
 class IotasTests(unittest.TestCase):

@@ -11,7 +11,7 @@ from ..objectives.utilities import forward_backward
 
 __all__ = ['Area', 'Volume', 'ToroidalFlux', 'PrincipalCurvature',
            'QfmResidual', 'boozer_surface_residual', 'Iotas',
-           'MajorRadius', 'NonQuasiSymmetricRatio', 'BoozerResidual',
+           'MajorRadius', 'VolumeBoozer', 'MinorRadius', 'NonQuasiSymmetricRatio', 'BoozerResidual',
            'AspectRatio']
 
 
@@ -846,6 +846,80 @@ class MajorRadius(Optimizable):
 
         adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
         self._dJ = -1 * adj_times_dg_dcoil
+
+
+class _BoozerSurfaceGeometry(Optimizable):
+    """
+    A geometric quantity of a Boozer surface, with its derivative with respect to the
+    coils through the adjoint of the Boozer solve, like ``MajorRadius``. Subclasses define
+    ``_value_and_surface_gradient()``, which returns the quantity and its derivative with
+    respect to the surface dofs.
+    """
+
+    def __init__(self, boozer_surface):
+        super().__init__(depends_on=[boozer_surface])
+        self.boozer_surface = boozer_surface
+        self.surface = boozer_surface.surface
+        self.recompute_bell()
+
+    def J(self):
+        if self._J is None:
+            self.compute()
+        return self._J
+
+    @derivative_dec
+    def dJ(self):
+        if self._dJ is None:
+            self.compute()
+        return self._dJ
+
+    def recompute_bell(self, parent=None):
+        self._J = None
+        self._dJ = None
+
+    def compute(self):
+        self.boozer_surface.run_code_from_last_solution()
+        self._J, dj_ds = self._value_and_surface_gradient()
+
+        booz_surf = self.boozer_surface
+        iota = booz_surf.res['iota']
+        G = booz_surf.res['G']
+        P, L, U = booz_surf.res['PLU']
+        dconstraint_dcoils_vjp = booz_surf.res['vjp']
+
+        # the quantity does not depend on iota or G: their entries of dJ_ds stay zero
+        dJ_ds = np.zeros(L.shape[0])
+        dJ_ds[:dj_ds.size] = dj_ds
+        adj = forward_backward(P, L, U, dJ_ds)
+        self._dJ = -1 * dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+
+
+class VolumeBoozer(_BoozerSurfaceGeometry):
+    r"""
+    Volume enclosed by a Boozer surface, with its derivative with respect to the coils.
+
+    ``Volume(surface)`` depends only on the surface, so its derivative has no coil
+    component. ``VolumeBoozer`` depends on the Boozer surface instead and carries the
+    volume sensitivity to the coils through the adjoint of the Boozer solve.
+
+    Args:
+        boozer_surface: the Boozer surface.
+    """
+
+    def _value_and_surface_gradient(self):
+        return self.surface.volume(), self.surface.dvolume_by_dcoeff()
+
+
+class MinorRadius(_BoozerSurfaceGeometry):
+    r"""
+    Minor radius of a Boozer surface, with its derivative with respect to the coils.
+
+    Args:
+        boozer_surface: the Boozer surface.
+    """
+
+    def _value_and_surface_gradient(self):
+        return self.surface.minor_radius(), self.surface.dminor_radius_by_dcoeff()
 
 
 class NonQuasiSymmetricRatio(Optimizable):
