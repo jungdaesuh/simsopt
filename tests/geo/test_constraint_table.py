@@ -29,8 +29,8 @@ EXPECTED_ROWS = {
     "width_max": ("m", "geometry", "threshold", None, False),
     "self_intersect": ("m", "geometry", "threshold", None, False),
     "self_distance": ("m", "geometry", "threshold", None, False),
-    "hardware_keepout": ("m", "geometry", "fixed", 1.0, False),
-    "vessel_wall_band": ("m", "geometry", "fixed", 1.0, False),
+    "hardware_keepout": ("1", "geometry", "fixed", 1.0, False),
+    "vessel_wall_band": ("1", "geometry", "fixed", 1.0, False),
     "banana_current_upper_bound": ("A", "current", "threshold", None, False),
     "lcfs_major_radius": ("m", "surface", "threshold", None, True),
     "lcfs_outboard_edge": ("m", "surface", "threshold", None, True),
@@ -44,8 +44,8 @@ STAGE2_ROWS = (
 )
 # sha256 of each stage's canonical scale-rules JSON, computed once and pinned.
 PINNED_DIGESTS = {
-    "stage2": "faf5a4cf3351be1e27cb2123e94c2f2abd31f9c3850b0e0db6ee53a866bdcd6d",
-    "single_stage": "ac7117b8e294f4fd1bfbd24ee4a61b0062faa8ee1db5c682e7c4e780be8661ba",
+    "stage2": "b675b7249cfc9ef6e2337861507c0dcc8fe1499196ec5cc8b67da7829244b3ff",
+    "single_stage": "1faf914a6ad28349cd42e70aaa39c0ee9d645f4083e71379ab03b2cf0d90fea2",
 }
 SYNTHETIC_SPEC = {
     "tf_current_hard_limit_a": 1000.0,

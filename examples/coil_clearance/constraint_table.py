@@ -50,7 +50,7 @@ class Block(enum.Enum):
 @dataclasses.dataclass(frozen=True)
 class ConstraintRow:
     name: str
-    unit: str  # "m", "1/m", "rad" or "A"
+    unit: str  # "m", "1/m", "rad", "A", or "1" for a dimensionless row
     block: Block
     rule: ScaleRule
     fixed_scale: float | None  # set only for FIXED rows
@@ -77,8 +77,10 @@ _ROWS: Final[tuple[ConstraintRow, ...]] = (
     _row("width_max", "m", Block.GEOMETRY),
     _row("self_intersect", "m", Block.GEOMETRY),
     _row("self_distance", "m", Block.GEOMETRY),
-    _row("hardware_keepout", "m", Block.GEOMETRY, fixed_scale=1.0),
-    _row("vessel_wall_band", "m", Block.GEOMETRY, fixed_scale=1.0),
+    # The keep-out terms divide each shortfall by their own margin, so these
+    # two rows arrive dimensionless and the fixed scale passes them through.
+    _row("hardware_keepout", "1", Block.GEOMETRY, fixed_scale=1.0),
+    _row("vessel_wall_band", "1", Block.GEOMETRY, fixed_scale=1.0),
     _row("banana_current_upper_bound", "A", Block.CURRENT),
     _row("lcfs_major_radius", "m", Block.SURFACE, live=True),
     _row("lcfs_outboard_edge", "m", Block.SURFACE, live=True),
