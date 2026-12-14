@@ -19,7 +19,7 @@ import simsoptpp as sopp
 from simsopt.configs.zoo import get_data
 from simsopt.field.biotsavart import BiotSavart
 from simsopt.field.coil import Coil, Current
-from simsopt.geo.boozersurface import BoozerSurface
+from simsopt.geo.boozersurface import CHORD_NEWTON_ABORT_REASONS, BoozerSurface
 from simsopt.geo.curvexyzfourier import CurveXYZFourier
 from simsopt.geo.surfaceobjectives import (
     Area,
@@ -37,7 +37,7 @@ from .surface_test_helpers import get_surface
 
 
 def _make_giuliani_problem(*, optimize_G=True, weight_inv_modB=True, label_name="Volume",
-                           chord_newton_warmstart=None):
+                           chord_newton_warmstart=None, verbose=False):
     """A converged BoozerLS surface on the Giuliani coils; chord_newton_warmstart=None leaves the option at its default."""
     _, _, ma, nfp, bs = get_data("giuliani")
     if not optimize_G:
@@ -50,7 +50,7 @@ def _make_giuliani_problem(*, optimize_G=True, weight_inv_modB=True, label_name=
     if optimize_G:
         # Ampere's law: G = mu_0 * (total current linked by the torus)
         G0 = sum(abs(c.current.get_value()) for c in bs.coils) * constants.mu_0
-    options = {"verbose": False, "weight_inv_modB": weight_inv_modB, "bfgs_tol": 1e-10, "newton_tol": 1e-11}
+    options = {"verbose": verbose, "weight_inv_modB": weight_inv_modB, "bfgs_tol": 1e-10, "newton_tol": 1e-11}
     if chord_newton_warmstart is not None:
         options["chord_newton_warmstart"] = chord_newton_warmstart
     booz = BoozerSurface(bs, s, label, label.J(), constraint_weight=1.0, options=options)
@@ -508,6 +508,120 @@ class ChordNewtonWarmStartTests(unittest.TestCase):
         self.assertTrue(booz.run_code(res0["iota"], G=res0["G"])["success"])
         self.assertEqual(len(booz._chord_cache), 1)
         self.assertFalse(np.array_equal(booz._chord_cache[0].x, old_x))
+
+
+def _counts(booz):
+    stats = booz.chord_newton_stats
+    return stats.chord_hits, stats.lbfgs_fallbacks, sum(stats.abort_reasons.values())
+
+
+# FP1 coil step: a fixed random direction with this norm. Five steps of 0.5x, 1x and 2x this
+# size all stay on the Chord-Newton path.
+FP1_STEP_NORM = 1e-3
+
+
+def _fp1_step(bs, scale=1.0):
+    direction = np.random.default_rng(1729).standard_normal(bs.x.shape)
+    return scale * FP1_STEP_NORM * direction / np.linalg.norm(direction)
+
+
+def _advance_coils(bs, s, booz, iota, G, step, nsteps=5):
+    """Move the free coil dofs by ``step`` ``nsteps`` times, restarting every solve from the same surface."""
+    s0 = s.x.copy()
+    results = []
+    for _ in range(nsteps):
+        bs.x = bs.x + step
+        s.x = s0
+        results.append(booz.run_code(iota, G=G))
+    return results
+
+
+class ChordNewtonStatsTests(unittest.TestCase):
+    def test_fp1_chord_newton_replaces_bfgs_on_every_coil_step(self):
+        for scale in (1.0, 0.5, 2.0):
+            with self.subTest(step_scale=scale):
+                bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+                stats = booz.chord_newton_stats
+                self.assertEqual((stats.chord_hits, stats.lbfgs_fallbacks), (0, 1))
+                self.assertEqual(stats.abort_reasons["no_cached_plu"], 1)
+                before = _counts(booz)
+                results = _advance_coils(bs, s, booz, res0["iota"], res0["G"], _fp1_step(bs, scale))
+                self.assertTrue(all(r["success"] for r in results))
+                hits, fallbacks, reasons = (a - b for a, b in zip(_counts(booz), before))
+                self.assertEqual((hits, fallbacks, reasons), (5, 0, 0))
+
+    def test_counters_stay_zero_with_the_option_off(self):
+        bs, s, booz, res0 = _make_giuliani_problem()
+        results = _advance_coils(bs, s, booz, res0["iota"], res0["G"], _fp1_step(bs))
+        self.assertTrue(all(r["success"] for r in results))
+        self.assertEqual(_counts(booz), (0, 0, 0))
+        self.assertEqual(dict(booz.chord_newton_stats.abort_reasons), dict.fromkeys(CHORD_NEWTON_ABORT_REASONS, 0))
+
+    def test_counters_do_not_depend_on_verbose(self):
+        counts = {}
+        for verbose in (True, False):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True, verbose=verbose)
+                _advance_coils(bs, s, booz, res0["iota"], res0["G"], _fp1_step(bs))
+                # an iota floor above the start aborts the warm start, and a new label target
+                # misses the cache
+                bs.x = bs.x + _fp1_step(bs)
+                booz.run_code(res0["iota"], G=res0["G"], iota_collapse_fraction=0.5, iota_reference=4 * res0["iota"])
+                booz.targetlabel = 1.001 * booz.targetlabel
+                bs.x = bs.x + _fp1_step(bs)
+                booz.run_code(res0["iota"], G=res0["G"])
+            stats = booz.chord_newton_stats
+            counts[verbose] = (stats.chord_hits, stats.lbfgs_fallbacks, dict(stats.abort_reasons))
+            self.assertEqual("CHORD-NEWTON warm-start" in buf.getvalue(), verbose)
+        self.assertEqual(counts[True], counts[False])
+        expected = dict.fromkeys(CHORD_NEWTON_ABORT_REASONS, 0) | {"no_cached_plu": 2, "iota_floor": 1}
+        self.assertEqual(counts[False], (5, 3, expected))
+
+    def test_invariants_hold_over_hits_and_fallbacks(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        eligible = 1
+        _advance_coils(bs, s, booz, res0["iota"], res0["G"], _fp1_step(bs), nsteps=2)
+        eligible += 2
+        # an iota floor above the start iota forces a fallback; the guarded BFGS solve then fails
+        before = booz.chord_newton_stats
+        bs.x = bs.x + _fp1_step(bs)
+        booz.run_code(res0["iota"], G=res0["G"], iota_collapse_fraction=0.5, iota_reference=4 * res0["iota"])
+        eligible += 1
+        after = booz.chord_newton_stats
+        self.assertEqual(after.lbfgs_fallbacks - before.lbfgs_fallbacks, 1)
+        changed = [k for k in CHORD_NEWTON_ABORT_REASONS if after.abort_reasons[k] != before.abort_reasons[k]]
+        self.assertEqual(changed, ["iota_floor"])
+        _advance_coils(bs, s, booz, res0["iota"], res0["G"], _fp1_step(bs), nsteps=2)
+        eligible += 2
+        # neither an early return nor an ineligible solve is counted
+        booz.run_code(booz.res["iota"], G=booz.res["G"])
+        booz.options["bfgs_maxiter"] = 0
+        bs.x = bs.x + _fp1_step(bs)
+        booz.run_code(booz.res["iota"], G=booz.res["G"])
+        stats = booz.chord_newton_stats
+        self.assertEqual(stats.chord_hits + stats.lbfgs_fallbacks, eligible)
+        self.assertEqual(stats.lbfgs_fallbacks, sum(stats.abort_reasons.values()))
+        self.assertGreater(stats.chord_hits, 0)
+        self.assertEqual(tuple(stats.abort_reasons), CHORD_NEWTON_ABORT_REASONS)
+        for value in (stats.chord_hits, stats.lbfgs_fallbacks, *stats.abort_reasons.values()):
+            self.assertIs(type(value), int)
+            self.assertGreaterEqual(value, 0)
+
+    def test_snapshot_does_not_change(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        snapshot = booz.chord_newton_stats
+        frozen = (snapshot.chord_hits, snapshot.lbfgs_fallbacks, dict(snapshot.abort_reasons))
+        _advance_coils(bs, s, booz, res0["iota"], res0["G"], _fp1_step(bs), nsteps=2)
+        booz.res = None
+        booz.need_to_run_code = True
+        booz.run_code(res0["iota"], G=res0["G"])
+        self.assertEqual((snapshot.chord_hits, snapshot.lbfgs_fallbacks, dict(snapshot.abort_reasons)), frozen)
+        self.assertEqual(_counts(booz), (2, 2, 2))
+        with self.assertRaises(TypeError):
+            snapshot.abort_reasons["no_cached_plu"] = 0
+        with self.assertRaises(AttributeError):
+            snapshot.chord_hits = 0
 
 
 class CppKernelParityTests(unittest.TestCase):

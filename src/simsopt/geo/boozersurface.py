@@ -1,5 +1,8 @@
+from collections.abc import Mapping
+from dataclasses import dataclass
 from numbers import Real
-from typing import NamedTuple
+from types import MappingProxyType
+from typing import Final, NamedTuple
 
 import numpy as np
 from numpy.linalg import LinAlgError
@@ -51,6 +54,33 @@ def _check_iota_collapse_arguments(iota_collapse_fraction, iota_reference):
             isinstance(iota_reference, bool) or not isinstance(iota_reference, Real)
             or not np.isfinite(iota_reference) or iota_reference == 0):
         raise ValueError(f"iota_reference must be None or a finite nonzero float, got {iota_reference!r}")
+
+
+# Why a Chord-Newton warm start fell back to BFGS. "no_cached_plu": no stored factorization
+# fits the problem (always the case on a cold start); the others are returned by the
+# Chord-Newton solver itself.
+CHORD_NEWTON_ABORT_REASONS: Final[tuple[str, ...]] = (
+    "no_cached_plu", "invalid_plu", "plu_shape_mismatch", "iota_floor", "nonfinite_start",
+    "lu_solve_error", "nonfinite_dx", "not_descent", "backtrack_exhausted", "nonfinite_trial",
+    "stall_pre_refresh", "stall_post_refresh", "iter_limit")
+
+
+@dataclass(frozen=True)
+class ChordNewtonStats:
+    """
+    Counts of the BoozerLS solves that were eligible for the Chord-Newton warm start: those
+    with ``chord_newton_warmstart`` on and ``bfgs_maxiter > 0`` that actually ran a solve.
+    Every such solve is either a hit or a fallback to BFGS with exactly one reason, so
+    ``lbfgs_fallbacks == sum(abort_reasons.values())``.
+
+    Attributes:
+        chord_hits: solves where the Chord-Newton warm start converged and replaced BFGS.
+        lbfgs_fallbacks: solves that fell back to BFGS.
+        abort_reasons: fallbacks per reason, with every key of ``CHORD_NEWTON_ABORT_REASONS``.
+    """
+    chord_hits: int
+    lbfgs_fallbacks: int
+    abort_reasons: Mapping[str, int]
 
 
 class _ChordFactor(NamedTuple):
@@ -191,6 +221,9 @@ class BoozerSurface(Optimizable):
         self.need_to_run_code = True
         self.res = None
         self._chord_cache = []
+        self._chord_hits = 0
+        self._chord_fallbacks = 0
+        self._chord_abort_counts = dict.fromkeys(CHORD_NEWTON_ABORT_REASONS, 0)
 
         if options is None:
             options = {}
@@ -226,6 +259,15 @@ class BoozerSurface(Optimizable):
 
     def recompute_bell(self, parent=None):
         self.need_to_run_code = True
+
+    @property
+    def chord_newton_stats(self):
+        """
+        ChordNewtonStats: snapshot of the Chord-Newton warm-start counters since construction.
+        The counters are never reset; compare two snapshots to count the solves in between.
+        """
+        return ChordNewtonStats(self._chord_hits, self._chord_fallbacks,
+                                MappingProxyType(dict(self._chord_abort_counts)))
 
     def run_code_from_last_solution(self):
         """
@@ -312,9 +354,10 @@ class BoozerSurface(Optimizable):
         if chord_enabled and PLU is None and self.options['verbose']:
             print(f"CHORD-NEWTON warm-start - False  reason=no_cached_plu, iter=0, "
                   f"iota={float(iota):.16f}, ||grad||_2 = {np.nan:.3e}, refreshes=0", flush=True)
+        reason = 'no_cached_plu'
         if PLU is not None:
             bfgs_maxiter = int(self.options['bfgs_maxiter'])
-            used_chord, x_chord, _ = self._minimize_boozer_penalty_constraints_chord_newton(
+            used_chord, x_chord, reason = self._minimize_boozer_penalty_constraints_chord_newton(
                 tol=min(self.options['bfgs_tol'], self.options['newton_tol'] * 1e-2),
                 accept_tol=self.options['bfgs_tol'], maxiter=min(30, bfgs_maxiter), max_total_iters=bfgs_maxiter,
                 constraint_weight=self.constraint_weight, iota=iota, G=G, PLU=PLU,
@@ -324,6 +367,12 @@ class BoozerSurface(Optimizable):
                 iota = float(x_chord[-2] if G is not None else x_chord[-1])
                 if G is not None:
                     G = float(x_chord[-1])
+        if chord_enabled:
+            if used_chord:
+                self._chord_hits += 1
+            else:
+                self._chord_fallbacks += 1
+                self._chord_abort_counts[reason] += 1
 
         if not used_chord:
             # first try BFGS.  You could also try L-BFGS by setting limited_memory=True in the options dictionary, which might be faster.  However, BFGS appears
@@ -602,9 +651,9 @@ class BoozerSurface(Optimizable):
         six more iterations are allowed within ``max_total_iters``.
 
         Returns:
-            tuple: ``(converged, x, reason)``. ``reason`` is None on success and otherwise a short
-            name of the cause, such as ``'not_descent'`` or ``'iter_limit'``. On failure the surface
-            dofs are restored to their values at entry and ``x`` is the starting point.
+            tuple: ``(converged, x, reason)``. ``reason`` is None on success and otherwise one of
+            ``CHORD_NEWTON_ABORT_REASONS``. On failure the surface dofs are restored to their
+            values at entry and ``x`` is the starting point.
         """
         s = self.surface
         optimize_G = G is not None
