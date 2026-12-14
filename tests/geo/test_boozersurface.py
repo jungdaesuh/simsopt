@@ -702,5 +702,37 @@ class BoozerSurfaceTests(unittest.TestCase):
         self._assert_rolled_back(boozer_surface, res, seed_dofs, iota0, G0)
 
 
+    def test_exact_newton_rejects_nonfinite_jacobian_without_crashing(self):
+        """
+        BoozerExact Newton with a non-finite residual Jacobian reports failure and
+        no factorization instead of raising inside the LU factorization.
+        """
+        boozer_surface, seed_dofs, iota0, G0 = self._converged_exact_seed()
+
+        def nonfinite_jacobian(surface, iota, G, biotsavart, derivatives=1):
+            nres = 3 * surface.quadpoints_phi.size * surface.quadpoints_theta.size
+            return np.ones(nres), np.full((nres, surface.get_dofs().size + 2), np.inf)
+
+        with patch('simsopt.geo.boozersurface.boozer_surface_residual', side_effect=nonfinite_jacobian):
+            res = boozer_surface.solve_residual_equation_exactly_newton(iota=iota0, G=G0, tol=1e-12, maxiter=3)
+        self.assertFalse(bool(res['success']))
+        self.assertIsNone(res['PLU'])
+        # No Newton step is taken from a non-finite Jacobian.
+        self.assertEqual(res['iter'], 0)
+        np.testing.assert_array_equal(boozer_surface.surface.get_dofs(), seed_dofs)
+
+    def test_exact_newton_finite_nonconverged_solve_preserves_plu(self):
+        """
+        A finite BoozerExact solve that misses its tolerance still returns the LU
+        factors of its own Jacobian.
+        """
+        boozer_surface, seed_dofs, iota0, G0 = self._converged_exact_seed()
+        res = boozer_surface.solve_residual_equation_exactly_newton(iota=iota0, G=G0, tol=1e-300, maxiter=1)
+        self.assertFalse(bool(res['success']))
+        self.assertEqual(len(res['PLU']), 3)
+        P, L, U = res['PLU']
+        np.testing.assert_allclose(P @ L @ U, res['jacobian'], rtol=1e-12, atol=1e-12 * np.abs(res['jacobian']).max())
+
+
 if __name__ == "__main__":
     unittest.main()

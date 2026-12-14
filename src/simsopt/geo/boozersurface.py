@@ -961,6 +961,10 @@ class BoozerSurface(Optimizable):
             norm = np.linalg.norm(b)
             if norm <= tol:
                 break
+            # A non-finite Jacobian means the iterate left the region where the field
+            # is defined; stop here, before J is reduced to its masked rows.
+            if not np.all(np.isfinite(J)):
+                break
             if s.stellsym:
                 J = np.vstack((
                     J[mask, :],
@@ -993,9 +997,16 @@ class BoozerSurface(Optimizable):
                 np.concatenate((s.dgamma_by_dcoeff()[0, 0, 2, :], [0., 0.]))
             ))
 
-        P, L, U = lu(J)
+        # lu() rejects a non-finite matrix. Such a solve fails without a factor; a
+        # finite solve keeps its factor even when it did not reach the tolerance.
+        if np.all(np.isfinite(J)):
+            PLU = lu(J)
+            success = norm <= tol
+        else:
+            PLU = None
+            success = False
         res = {
-            "residual": r, "jacobian": J, "iter": i, "success": norm <= tol, "G": G, "s": s, "iota": iota, "PLU": (P, L, U),
+            "residual": r, "jacobian": J, "iter": i, "success": success, "G": G, "s": s, "iota": iota, "PLU": PLU,
             "mask": mask, 'type': 'exact', "vjp": boozer_surface_dexactresidual_dcoils_dcurrents_vjp
         }
 
