@@ -59,15 +59,23 @@ class _ChordFactor(NamedTuple):
     Attributes:
         key: compatibility key of the problem it belongs to; see ``BoozerSurface._chord_cache_key``.
         x: solution ``[surface dofs, iota(, G)]`` at which the Hessian was factorized.
+        coil_dofs: the full coil dof vector of that solve.
         PLU: the factors ``(P, L, U)``.
     """
     key: tuple
     x: np.ndarray
+    coil_dofs: np.ndarray
     PLU: tuple
 
 
 # Most factorizations kept for the Chord-Newton warm start.
-_CHORD_CACHE_SIZE = 2
+_CHORD_CACHE_SIZE = 4
+
+
+def _relative_coil_distance(c_a, c_b):
+    """Distance between two coil dof vectors, each component scaled by max(|c_a|, |c_b|, 1)."""
+    scale = np.maximum(np.maximum(np.abs(c_a), np.abs(c_b)), 1.)
+    return float(np.linalg.norm((c_a - c_b) / scale))
 
 
 class BoozerSurface(Optimizable):
@@ -279,52 +287,64 @@ class BoozerSurface(Optimizable):
 
             if iota_reference is None:
                 iota_reference = iota
-            # Opt-in warm start: Chord-Newton with a Hessian factorization from an earlier
-            # converged solve of the same problem, which stays a good preconditioner while
-            # the coils move little.
-            used_chord = False
-            if self.res is None:
-                # A cold start begins a new series of solves; earlier factors do not carry over.
-                self._chord_cache = []
-            elif self.options['chord_newton_warmstart'] and self.options['bfgs_maxiter'] > 0:
-                key = self._chord_cache_key(optimize_G=G is not None, weight_inv_modB=self.options['weight_inv_modB'],
-                                            constraint_weight=self.constraint_weight)
-                x_start = np.concatenate((self.surface.get_dofs(), [iota] if G is None else [iota, G]))
-                PLU = self._lookup_chord_plu(key, x_start)
-                if PLU is not None:
-                    bfgs_maxiter = int(self.options['bfgs_maxiter'])
-                    used_chord, x_chord, _ = self._minimize_boozer_penalty_constraints_chord_newton(
-                        tol=min(self.options['bfgs_tol'], self.options['newton_tol'] * 1e-2),
-                        accept_tol=self.options['bfgs_tol'], maxiter=min(30, bfgs_maxiter), max_total_iters=bfgs_maxiter,
-                        constraint_weight=self.constraint_weight, iota=iota, G=G, PLU=PLU,
-                        weight_inv_modB=self.options['weight_inv_modB'], verbose=self.options['verbose'],
-                        iota_collapse_fraction=iota_collapse_fraction, iota_reference=iota_reference)
-                    if used_chord:
-                        iota = float(x_chord[-2] if G is not None else x_chord[-1])
-                        if G is not None:
-                            G = float(x_chord[-1])
-
-            if not used_chord:
-                # first try BFGS.  You could also try L-BFGS by setting limited_memory=True in the options dictionary, which might be faster.  However, BFGS appears
-                # to generally result in solutions closer to optimality.
-                res = self.minimize_boozer_penalty_constraints_LBFGS(constraint_weight=self.constraint_weight, iota=iota, G=G,
-                                                                     tol=self.options['bfgs_tol'], maxiter=self.options['bfgs_maxiter'], verbose=self.options['verbose'], limited_memory=self.options['limited_memory'],
-                                                                     weight_inv_modB=self.options['weight_inv_modB'],
-                                                                     iota_collapse_fraction=iota_collapse_fraction,
-                                                                     iota_reference=iota_reference)
-                iota, G = res['iota'], res['G']
-
-                # A collapsed BFGS solve is already a failure; a Newton polish would
-                # only converge to the same near-axis state.
-                if res['iota_collapsed']:
-                    return res
-
-            ## polish off using Newton's method
-            self.need_to_run_code = True
-            res = self.minimize_boozer_penalty_constraints_newton(constraint_weight=self.constraint_weight, iota=iota, G=G,
-                                                                  verbose=self.options['verbose'], tol=self.options['newton_tol'], maxiter=self.options['newton_maxiter'],
-                                                                  weight_inv_modB=self.options['weight_inv_modB'])
+            res = self._run_boozer_ls(iota, G, iota_collapse_fraction, iota_reference)
+            if not res['success']:
+                # A rejected solve at these coils says nothing good about factors filed under them.
+                self._forget_chord_plu(np.asarray(self.biotsavart.full_x, dtype=float))
             return res
+
+    def _run_boozer_ls(self, iota, G, iota_collapse_fraction, iota_reference):
+        """BoozerLS default solver: Chord-Newton warm start (opt-in) or BFGS, then the Newton polish."""
+        # Opt-in warm start: Chord-Newton with a Hessian factorization from an earlier
+        # converged solve of the same problem, which stays a good preconditioner while
+        # the coils move little.
+        used_chord = False
+        chord_enabled = self.options['chord_newton_warmstart'] and self.options['bfgs_maxiter'] > 0
+        PLU = None
+        if self.res is None:
+            # A cold start begins a new series of solves; earlier factors do not carry over.
+            self._chord_cache = []
+        elif chord_enabled:
+            key = self._chord_cache_key(optimize_G=G is not None, weight_inv_modB=self.options['weight_inv_modB'],
+                                        constraint_weight=self.constraint_weight)
+            x_start = np.concatenate((self.surface.get_dofs(), [iota] if G is None else [iota, G]))
+            PLU = self._lookup_chord_plu(key, x_start)
+        if chord_enabled and PLU is None and self.options['verbose']:
+            print(f"CHORD-NEWTON warm-start - False  reason=no_cached_plu, iter=0, "
+                  f"iota={float(iota):.16f}, ||grad||_2 = {np.nan:.3e}, refreshes=0", flush=True)
+        if PLU is not None:
+            bfgs_maxiter = int(self.options['bfgs_maxiter'])
+            used_chord, x_chord, _ = self._minimize_boozer_penalty_constraints_chord_newton(
+                tol=min(self.options['bfgs_tol'], self.options['newton_tol'] * 1e-2),
+                accept_tol=self.options['bfgs_tol'], maxiter=min(30, bfgs_maxiter), max_total_iters=bfgs_maxiter,
+                constraint_weight=self.constraint_weight, iota=iota, G=G, PLU=PLU,
+                weight_inv_modB=self.options['weight_inv_modB'], verbose=self.options['verbose'],
+                iota_collapse_fraction=iota_collapse_fraction, iota_reference=iota_reference)
+            if used_chord:
+                iota = float(x_chord[-2] if G is not None else x_chord[-1])
+                if G is not None:
+                    G = float(x_chord[-1])
+
+        if not used_chord:
+            # first try BFGS.  You could also try L-BFGS by setting limited_memory=True in the options dictionary, which might be faster.  However, BFGS appears
+            # to generally result in solutions closer to optimality.
+            res = self.minimize_boozer_penalty_constraints_LBFGS(constraint_weight=self.constraint_weight, iota=iota, G=G,
+                                                                 tol=self.options['bfgs_tol'], maxiter=self.options['bfgs_maxiter'], verbose=self.options['verbose'], limited_memory=self.options['limited_memory'],
+                                                                 weight_inv_modB=self.options['weight_inv_modB'],
+                                                                 iota_collapse_fraction=iota_collapse_fraction,
+                                                                 iota_reference=iota_reference)
+            iota, G = res['iota'], res['G']
+
+            # A collapsed BFGS solve is already a failure; a Newton polish would
+            # only converge to the same near-axis state.
+            if res['iota_collapsed']:
+                return res
+
+        ## polish off using Newton's method
+        self.need_to_run_code = True
+        return self.minimize_boozer_penalty_constraints_newton(constraint_weight=self.constraint_weight, iota=iota, G=G,
+                                                               verbose=self.options['verbose'], tol=self.options['newton_tol'], maxiter=self.options['newton_maxiter'],
+                                                               weight_inv_modB=self.options['weight_inv_modB'])
 
     def boozer_penalty_constraints_vectorized(self, dofs, derivatives=0, constraint_weight=1., optimize_G=False, weight_inv_modB=True):
         """
@@ -524,30 +544,48 @@ class BoozerSurface(Optimizable):
             float(constraint_weight), bool(weight_inv_modB), bool(optimize_G),
         )
 
-    def _record_chord_plu(self, key, x, PLU):
-        """Store copies of a converged solve's Hessian factors as the most recent cache entry."""
-        entry = _ChordFactor(key, np.array(x, dtype=float), tuple(np.array(M, dtype=float) for M in PLU))
-        self._chord_cache = [entry] + [e for e in self._chord_cache
-                                       if not (e.key == key and np.array_equal(e.x, entry.x))]
+    def _record_chord_plu(self, key, coil_dofs, x, PLU, **key_args):
+        """
+        Store copies of a converged solve's Hessian factors as the most recent cache entry.
+        ``key`` and ``coil_dofs`` are the compatibility key and the coil dof vector taken when
+        the solve started, and ``key_args`` the arguments of that key. If either has changed
+        since, the factors would be filed under the wrong problem, so they are refused.
+        """
+        if self._chord_cache_key(**key_args) != key or not np.array_equal(self.biotsavart.full_x, coil_dofs):
+            raise RuntimeError("The coils or the problem settings changed during the BoozerLS Newton solve, "
+                               "so its Hessian factorization does not belong to the current problem.")
+        entry = _ChordFactor(key, np.array(x, dtype=float), np.array(coil_dofs, dtype=float),
+                             tuple(np.array(M, dtype=float) for M in PLU))
+        self._chord_cache = [entry] + [
+            e for e in self._chord_cache
+            if not (e.key == key and np.array_equal(e.x, entry.x) and np.array_equal(e.coil_dofs, entry.coil_dofs))]
         del self._chord_cache[_CHORD_CACHE_SIZE:]
 
     def _lookup_chord_plu(self, key, x_start):
         """
-        Return the factors of the cache entry with an equal key whose solution is closest to
-        ``x_start``, and make that entry the most recent one; ``None`` if no entry matches.
+        Return the factors of the cache entry with an equal key that is closest to the current
+        problem, and make that entry the most recent one; ``None`` if no entry matches. Entries
+        are ranked by the relative distance of their coil dofs to the current coil dofs, and
+        ties by the distance of their solution to ``x_start``: a caller that restarts every
+        trial from the same old surface still gets the factor of the nearest coils.
         """
-        best, best_dist = None, np.inf
+        coil_dofs = np.asarray(self.biotsavart.full_x, dtype=float)
+        best, best_rank = None, None
         for idx, entry in enumerate(self._chord_cache):
             if entry.key != key:
                 continue
-            dist = float(np.linalg.norm(entry.x - x_start))
-            if best is None or dist < best_dist:
-                best, best_dist = idx, dist
+            rank = (_relative_coil_distance(entry.coil_dofs, coil_dofs), float(np.linalg.norm(entry.x - x_start)))
+            if best is None or rank < best_rank:
+                best, best_rank = idx, rank
         if best is None:
             return None
         entry = self._chord_cache.pop(best)
         self._chord_cache.insert(0, entry)
         return entry.PLU
+
+    def _forget_chord_plu(self, coil_dofs):
+        """Drop the cache entries whose coil dofs equal ``coil_dofs``, after a failed solve there."""
+        self._chord_cache = [e for e in self._chord_cache if not np.array_equal(e.coil_dofs, coil_dofs)]
 
     def _minimize_boozer_penalty_constraints_chord_newton(self, *, tol, accept_tol, maxiter, constraint_weight, iota, G, PLU,
                                                          max_total_iters=None, weight_inv_modB=True, verbose=False,
@@ -564,8 +602,9 @@ class BoozerSurface(Optimizable):
         six more iterations are allowed within ``max_total_iters``.
 
         Returns:
-            tuple: ``(converged, x, iterations)``. On failure the surface dofs are restored to
-            their values at entry and ``x`` is the starting point.
+            tuple: ``(converged, x, reason)``. ``reason`` is None on success and otherwise a short
+            name of the cause, such as ``'not_descent'`` or ``'iter_limit'``. On failure the surface
+            dofs are restored to their values at entry and ``x`` is the starting point.
         """
         s = self.surface
         optimize_G = G is not None
@@ -575,28 +614,33 @@ class BoozerSurface(Optimizable):
         nsurf = initial_dofs.size
         x = x0.copy()
         norm = np.nan
+        refreshes = 0
 
-        def abort(iters):
+        def abort(iters, reason):
             s.set_dofs(initial_dofs)
-            return False, x0, iters
+            if verbose:
+                print(f"CHORD-NEWTON warm-start - False  reason={reason}, iter={iters}, "
+                      f"iota={float(x[iota_index]):.16f}, ||grad||_2 = {float(norm):.3e}, "
+                      f"refreshes={refreshes}", flush=True)
+            return False, x0, reason
 
         def converged(iters):
             s.set_dofs(x[:nsurf])
             if verbose:
                 print(f"CHORD-NEWTON warm-start - True  iter={iters}, iota={x[iota_index]:.16f}, ||grad||_2 = {norm:.3e}", flush=True)
-            return True, x, iters
+            return True, x, None
 
         if not (isinstance(PLU, tuple) and len(PLU) == 3):
-            return abort(0)
+            return abort(0, 'invalid_plu')
         P, L, U = PLU
         if any(getattr(M, "shape", None) != (x0.size, x0.size) for M in PLU):
-            return abort(0)
+            return abort(0, 'plu_shape_mismatch')
 
         iota_floor = None
         if iota_collapse_fraction is not None:
             iota_floor = iota_collapse_fraction * abs(iota if iota_reference is None else iota_reference)
             if abs(x0[iota_index]) < iota_floor:
-                return abort(0)
+                return abort(0, 'iota_floor')
 
         def fun(x_vec, derivatives=1):
             return self.boozer_penalty_constraints_vectorized(x_vec, derivatives=derivatives, constraint_weight=constraint_weight,
@@ -604,7 +648,7 @@ class BoozerSurface(Optimizable):
 
         val, grad = fun(x)
         if not (np.isfinite(val) and np.all(np.isfinite(grad))):
-            return abort(0)
+            return abort(0, 'nonfinite_start')
         norm = float(np.linalg.norm(grad))
         initial_norm, initial_val = norm, val
         if norm <= tol:
@@ -613,7 +657,6 @@ class BoozerSurface(Optimizable):
         iter_limit = int(maxiter)
         hard_limit = iter_limit if max_total_iters is None else max(iter_limit, int(max_total_iters))
         refresh_extra_iters = min(6, max(0, hard_limit - iter_limit))
-        refreshes = 0
         accepted_steps = 0
         iters_since_refresh = 0
         norm_at_refresh = initial_norm
@@ -668,15 +711,20 @@ class BoozerSurface(Optimizable):
                 if not np.isfinite(slope) or slope >= 0.:
                     failure = 'not_descent'
             if failure is None:
-                failure = 'backtrack_exhausted'
+                # the reason if no trial is accepted: every trial below the iota floor, no trial
+                # with a finite objective, or finite trials without enough decrease
+                failure = 'iota_floor'
                 step = 1.
                 for _ in range(6):
                     x_trial = x - step * dx
                     if iota_floor is not None and abs(x_trial[iota_index]) < iota_floor:
                         step *= 0.5
                         continue
+                    if failure == 'iota_floor':
+                        failure = 'nonfinite_trial'
                     val_trial, grad_trial = fun(x_trial)
                     if np.isfinite(val_trial) and np.all(np.isfinite(grad_trial)):
+                        failure = 'backtrack_exhausted'
                         norm_trial = float(np.linalg.norm(grad_trial))
                         if val_trial <= val + 1e-4 * step * slope or (
                                 norm_trial <= 0.95 * norm and val_trial <= val + max(1e-12 * abs(val), 1e-24)):
@@ -691,7 +739,7 @@ class BoozerSurface(Optimizable):
                     continue
                 if failure not in ('lu_solve_error', 'nonfinite_dx') and norm <= accept_tol:
                     return converged(it - 1)
-                return abort(it - 1)
+                return abort(it - 1, failure)
 
             x, val, grad, norm = x_trial, val_trial, grad_trial, norm_trial
             accepted_steps += 1
@@ -702,16 +750,16 @@ class BoozerSurface(Optimizable):
             if refreshes == 0:
                 if it >= 8 and norm > 0.1 * initial_norm and norm > 1e-6:
                     if not refresh():
-                        return abort(it)
+                        return abort(it, 'stall_pre_refresh')
                     continue
                 if it == iter_limit and it < hard_limit and refresh():
                     continue
             elif iters_since_refresh >= 8 and norm > 0.1 * norm_at_refresh and norm > 1e-6:
-                return abort(it)
+                return abort(it, 'stall_post_refresh')
 
         if norm <= accept_tol:
             return converged(it)
-        return abort(it)
+        return abort(it, 'iter_limit')
 
     def minimize_boozer_penalty_constraints_LBFGS(self, tol=1e-3, maxiter=1000, constraint_weight=1., iota=0., G=None, limited_memory=True, weight_inv_modB=True, verbose=False, *, iota_collapse_fraction=None, iota_reference=None):
         r"""
@@ -849,6 +897,11 @@ class BoozerSurface(Optimizable):
         else:
             x = np.concatenate((s.get_dofs(), [iota, G]))
         i = 0
+        chord_key_args = dict(optimize_G=G is not None, weight_inv_modB=weight_inv_modB, constraint_weight=constraint_weight)
+        keep_factor = self.options.get('chord_newton_warmstart', False)
+        if keep_factor:
+            chord_key = self._chord_cache_key(**chord_key_args)
+            chord_coil_dofs = np.array(self.biotsavart.full_x, dtype=float)
 
         val, dval, d2val = self.boozer_penalty_constraints_vectorized(x, derivatives=2, constraint_weight=constraint_weight, optimize_G=G is not None, weight_inv_modB=weight_inv_modB)
 
@@ -897,10 +950,8 @@ class BoozerSurface(Optimizable):
         self.res = res
         self.need_to_run_code = False
         # Only a converged solve hands its factorization to later Chord-Newton warm starts.
-        if res['success'] and res['PLU'] is not None and self.options.get('chord_newton_warmstart', False):
-            key = self._chord_cache_key(optimize_G=G is not None, weight_inv_modB=weight_inv_modB,
-                                        constraint_weight=constraint_weight)
-            self._record_chord_plu(key, x, res['PLU'])
+        if keep_factor and res['success'] and res['PLU'] is not None:
+            self._record_chord_plu(chord_key, chord_coil_dofs, x, res['PLU'], **chord_key_args)
 
         if verbose:
             print(f"NEWTON solve - {res['success']}  iter={res['iter']}, iota={res['iota']:.16f}, ||grad||_inf = {np.linalg.norm(res['jacobian'], ord=np.inf):.3e}", flush=True)

@@ -4,10 +4,12 @@ implicit-differentiation VJP, the opt-in Chord-Newton warm start, and the OpenMP
 C++ kernels for the Boozer residual, the volume Hessian and Biot-Savart.
 """
 import hashlib
+import io
 import os
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import numpy as np
@@ -286,6 +288,198 @@ class ChordNewtonWarmStartTests(unittest.TestCase):
                 iota=res0["iota"], G=res0["G"], PLU=(P, L, -U), weight_inv_modB=True)
         self.assertTrue(ok)
         self.assertNotIn(2, derivative_orders)
+
+    def test_chord_newton_prints_its_abort_reason_only_when_verbose(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        bs.x = bs.x + 1e-4 * np.random.default_rng(4242).standard_normal(bs.x.shape)
+        P, L, U = booz.res["PLU"]
+        n = P.shape[0]
+        base = dict(tol=1e-13, accept_tol=1e-10, maxiter=5, constraint_weight=booz.constraint_weight,
+                    iota=res0["iota"], G=res0["G"], weight_inv_modB=True)
+
+        def chord(verbose, **kwargs):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                ok, _, reason = booz._minimize_boozer_penalty_constraints_chord_newton(**{**base, **kwargs}, verbose=verbose)
+            return ok, reason, buf.getvalue()
+
+        ok, reason, out = chord(False, PLU=(P, L, -U))
+        self.assertEqual((ok, reason, out), (False, "not_descent", ""))
+
+        cases = [
+            ("invalid_plu", {"PLU": None}),
+            ("plu_shape_mismatch", {"PLU": (np.eye(n - 1),) * 3}),
+            ("iota_floor", {"PLU": (P, L, U), "iota_collapse_fraction": 0.5, "iota_reference": 10.0}),
+            ("not_descent", {"PLU": (P, L, -U)}),
+            ("iter_limit", {"PLU": (P, L, U), "maxiter": 1, "max_total_iters": 1, "accept_tol": 0.0}),
+        ]
+        for expected, kwargs in cases:
+            with self.subTest(reason=expected):
+                ok, reason, out = chord(True, **kwargs)
+                self.assertFalse(ok)
+                self.assertEqual(reason, expected)
+                self.assertRegex(out.strip(), rf"^CHORD-NEWTON warm-start - False  reason={expected}, iter=\d+, "
+                                 r"iota=-?\d+\.\d{16}, \|\|grad\|\|_2 = \S+, refreshes=\d$")
+
+        with patch.object(booz, "boozer_penalty_constraints_vectorized", return_value=(np.nan, np.full(n, np.nan))):
+            ok, reason, out = chord(True, PLU=(P, L, U))
+        self.assertEqual((ok, reason), (False, "nonfinite_start"))
+        self.assertIn("reason=nonfinite_start,", out)
+
+        # run_code reports a missing factor on a cold start and on a cache miss, only when verbose
+        for verbose in (True, False):
+            for cold in (True, False):
+                with self.subTest(verbose=verbose, cold=cold):
+                    booz.options["verbose"] = verbose
+                    booz._chord_cache = []
+                    booz.res = None if cold else {"iota": res0["iota"], "G": res0["G"]}
+                    booz.need_to_run_code = True
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        self.assertTrue(booz.run_code(res0["iota"], G=res0["G"])["success"])
+                    line = "CHORD-NEWTON warm-start - False  reason=no_cached_plu, iter=0, "
+                    self.assertEqual(line in buf.getvalue(), verbose)
+                    if not verbose:
+                        self.assertEqual(buf.getvalue(), "")
+
+    def test_cache_keeps_four_factors_ranked_by_coil_distance(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        c0 = bs.x.copy()
+        iota0, G0 = res0["iota"], res0["G"]
+        direction = np.random.default_rng(7711).standard_normal(c0.shape)
+        step = 2e-4 * direction / np.linalg.norm(direction)
+        coils_by_step = {0: bs.full_x.copy()}
+        for k in range(1, 5):
+            bs.x = c0 + k * step
+            self.assertTrue(booz.run_code(iota0, G=G0)["success"])
+            coils_by_step[k] = bs.full_x.copy()
+
+        # the oldest of five factors is gone; the one from step 1 is now the least recent
+        self.assertEqual(len(booz._chord_cache), 4)
+        cached = [e.coil_dofs for e in booz._chord_cache]
+        self.assertFalse(any(np.array_equal(c, coils_by_step[0]) for c in cached))
+        np.testing.assert_array_equal(cached[-1], coils_by_step[1])
+
+        # back at the coils of step 1 but starting from the step-4 solution: the coil distance,
+        # not the distance to the start, picks the step-1 factor, which becomes the most recent
+        bs.x = c0 + step
+        key = booz._chord_cache_key(optimize_G=True, weight_inv_modB=True, constraint_weight=booz.constraint_weight)
+        x_start = booz._chord_cache[0].x.copy()
+        chosen = booz._lookup_chord_plu(key, x_start)
+        np.testing.assert_array_equal(booz._chord_cache[0].coil_dofs, coils_by_step[1])
+        self.assertIs(chosen, booz._chord_cache[0].PLU)
+
+        # at equal coil distance the surface distance decides
+        entry = booz._chord_cache[0]
+        far = entry._replace(x=x_start + 1.0, PLU=("far",) * 3)
+        near = entry._replace(x=x_start + 1e-3, PLU=("near",) * 3)
+        booz._chord_cache = [far, near]
+        self.assertEqual(booz._lookup_chord_plu(key, x_start), ("near",) * 3)
+
+    def test_factor_promotion_refuses_coils_that_moved_during_the_solve(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        evaluate = booz.boozer_penalty_constraints_vectorized
+        calls = []
+
+        def move_coils_once(*args, **kwargs):
+            if not calls:
+                bs.x = bs.x + 1e-6
+            calls.append(1)
+            return evaluate(*args, **kwargs)
+
+        booz.need_to_run_code = True
+        with patch.object(booz, "boozer_penalty_constraints_vectorized", side_effect=move_coils_once):
+            with self.assertRaises(RuntimeError):
+                booz.minimize_boozer_penalty_constraints_newton(
+                    constraint_weight=booz.constraint_weight, iota=res0["iota"], G=res0["G"], tol=1e-11, maxiter=40)
+
+    def test_objectives_raise_on_a_failed_solve_without_factorization(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        bs.x = bs.x + 1e-4 * np.random.default_rng(31).standard_normal(bs.x.shape)
+        evaluate = booz.boozer_penalty_constraints_vectorized
+
+        # after the start, the penalty is either not finite or has a ten times larger gradient
+        # with a finite Hessian, so the solve fails and is rolled back
+        for nonfinite in (True, False):
+            with self.subTest(nonfinite=nonfinite):
+                first = []
+
+                def spoiled(x, derivatives=0, **kwargs):
+                    if not first:
+                        first.append(evaluate(x, derivatives=derivatives, **kwargs))
+                        return first[0]
+                    val, dval, d2val = first[0]
+                    if nonfinite:
+                        return np.nan, np.full_like(dval, np.nan), np.full_like(d2val, np.nan)
+                    return val, 10.0 * dval, d2val
+
+                booz.need_to_run_code = True
+                with patch.object(booz, "boozer_penalty_constraints_vectorized", side_effect=spoiled):
+                    res = booz.minimize_boozer_penalty_constraints_newton(
+                        constraint_weight=booz.constraint_weight, iota=res0["iota"], G=res0["G"], tol=1e-11, maxiter=5)
+                self.assertFalse(res["success"])
+                self.assertIsNone(res["PLU"])
+                with self.assertRaises(TypeError):
+                    Iotas(booz).J()
+
+    def test_factor_reuse_needs_an_equal_compatibility_key(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        x_start = np.concatenate((s.get_dofs(), [res0["iota"], res0["G"]]))
+        key = booz._chord_cache_key(optimize_G=True, weight_inv_modB=True, constraint_weight=booz.constraint_weight)
+        self.assertIsNotNone(booz._lookup_chord_plu(key, x_start))
+        # same shapes and the same point, but a different label target or settings
+        booz.targetlabel = 1.01 * booz.targetlabel
+        changed = booz._chord_cache_key(optimize_G=True, weight_inv_modB=True, constraint_weight=booz.constraint_weight)
+        self.assertIsNone(booz._lookup_chord_plu(changed, x_start))
+        for other in (dict(optimize_G=True, weight_inv_modB=False, constraint_weight=booz.constraint_weight),
+                      dict(optimize_G=True, weight_inv_modB=True, constraint_weight=2 * booz.constraint_weight)):
+            self.assertIsNone(booz._lookup_chord_plu(booz._chord_cache_key(**other), x_start))
+
+        # the option gates both storing and using a factor
+        bs_off, s_off, booz_off, res_off = _make_giuliani_problem()
+        self.assertEqual(booz_off._chord_cache, [])
+        booz_off.options["chord_newton_warmstart"] = True
+        bs_off.x = bs_off.x + 1e-4
+        with patch.object(booz_off, "_minimize_boozer_penalty_constraints_chord_newton") as chord_spy:
+            self.assertTrue(booz_off.run_code(res_off["iota"], G=res_off["G"])["success"])
+        self.assertEqual(chord_spy.call_count, 0)
+        self.assertEqual(len(booz_off._chord_cache), 1)
+        booz_off.options["chord_newton_warmstart"] = False
+        bs_off.x = bs_off.x + 1e-4
+        with patch.object(booz_off, "_minimize_boozer_penalty_constraints_chord_newton") as chord_spy:
+            self.assertTrue(booz_off.run_code(res_off["iota"], G=res_off["G"])["success"])
+        self.assertEqual(chord_spy.call_count, 0)
+
+    def test_rejected_solve_forgets_only_the_factors_at_its_coils(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        coils_x, dofs_x = bs.x.copy(), s.x.copy()
+        full_x = bs.full_x.copy()
+        bs.x = coils_x + 1e-4 * np.random.default_rng(3).standard_normal(coils_x.shape)
+        self.assertTrue(booz.run_code(res0["iota"], G=res0["G"])["success"])
+        full_y = bs.full_x.copy()
+        bs.x = coils_x
+        stored = [e.coil_dofs for e in booz._chord_cache]
+        self.assertTrue(any(np.array_equal(c, full_x) for c in stored))
+        self.assertTrue(any(np.array_equal(c, full_y) for c in stored))
+
+        # from a perturbed surface, so that BFGS iterates and the collapse guard stops it
+        s.x = dofs_x + 1e-4 * np.random.default_rng(4).standard_normal(dofs_x.shape)
+        rejected = booz.run_code(res0["iota"], G=res0["G"], iota_collapse_fraction=0.3, iota_reference=10.0)
+        self.assertFalse(rejected["success"])
+        stored = [e.coil_dofs for e in booz._chord_cache]
+        self.assertFalse(any(np.array_equal(c, full_x) for c in stored))
+        self.assertTrue(any(np.array_equal(c, full_y) for c in stored))
+
+    def test_stored_factors_are_copies(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        entry = booz._chord_cache[0]
+        for M, M_res in zip(entry.PLU, res0["PLU"]):
+            self.assertFalse(np.shares_memory(M, M_res))
+        before = [M.copy() for M in entry.PLU]
+        for M_res in res0["PLU"]:
+            M_res *= 2.
+        for M, M_before in zip(entry.PLU, before):
+            np.testing.assert_array_equal(M, M_before)
 
     def test_chord_newton_respects_iota_collapse_guard(self):
         bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
