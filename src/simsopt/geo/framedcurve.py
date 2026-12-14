@@ -7,7 +7,7 @@ from .._core.derivative import Derivative
 from .curve import Curve
 from .jit import jit
 
-__all__ = ['FramedCurve', 'FramedCurveFrenet', 'FramedCurveCentroid',
+__all__ = ['FramedCurve', 'FramedCurveFrenet', 'FramedCurveCentroid', 'FramedCurveSurfaceTangent',
            'FrameRotation', 'ZeroRotation', 'FramedCurve']
 
 
@@ -376,6 +376,152 @@ class FramedCurveCentroid(FramedCurve):
             + self.rotation.dalphadash_by_dcoeff_vjp(self.curve.quadpoints, grad5)
 
 
+class FramedCurveSurfaceTangent(FramedCurve):
+    r"""
+    A frame whose reference normal follows the outward normal of a circular torus, so
+    that a winding pack built on it lies flat on a toroidal winding surface.
+
+    The torus has its circular axis of radius ``major_radius`` in the plane
+    ``z = midplane_z``; its minor radius does not enter. At each curve point the
+    reference normal is the unit vector from the nearest point of that axis circle to
+    the curve point, made perpendicular to the tangent and normalized again. The
+    reference binormal is :math:`\hat{\textbf{t}} \times \hat{\textbf{n}}`, which lies in the
+    tangent plane of the torus. As for the other frames, the rotation angle then turns
+    the normal and binormal about the tangent. The frame only needs the curve point,
+    so the curve may lie on or near the surface.
+
+    The VJP methods come in two forms. ``rotated_frame_dcoeff_vjp(v, dn, db, arg)`` and
+    ``rotated_frame_dash_dcoeff_vjp(v, dn, db, arg)`` have the signature of the other
+    frames: they return the VJP of the cotangent ``(0, dn v, db v)`` with respect to
+    input number ``arg`` of the frame (or None if the frame does not depend on it).
+    ``rotated_frame_dcoeff_vjp3(v0, v1, v2)`` and ``rotated_frame_dash_dcoeff_vjp3(v0, v1, v2)``
+    take one cotangent per frame vector and return the derivative with respect to the
+    curve and rotation dofs.
+
+    Args:
+        curve: the underlying curve.
+        major_radius: radius of the axis circle of the torus, in [1e-12, 1e6].
+        midplane_z: height of the axis circle, a finite number.
+        rotation: optional rotation of the frame about the tangent.
+    """
+
+    def __init__(self, curve, major_radius, midplane_z=0.0, rotation=None):
+        for name, value in (("major_radius", major_radius), ("midplane_z", midplane_z)):
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating)):
+                raise ValueError(f"{name} must be a real number; got {value!r}")
+        major_radius = float(np.asarray(major_radius, dtype=np.float64))
+        midplane_z = float(np.asarray(midplane_z, dtype=np.float64))
+        if not 1e-12 <= major_radius <= 1e6:
+            raise ValueError(f"major_radius must be finite and lie in [1e-12, 1e6]; got {major_radius!r}")
+        if not np.isfinite(midplane_z):
+            raise ValueError(f"midplane_z must be finite; got {midplane_z!r}")
+        FramedCurve.__init__(self, curve, rotation)
+        self.major_radius = major_radius
+        self.midplane_z = midplane_z
+        R0, z0 = major_radius, midplane_z
+
+        self.torsion = jit(lambda gamma, gammadash, gammadashdash, alpha, alphadash: torsion_pure_surface_tangent(
+            gamma, gammadash, gammadashdash, alpha, alphadash, R0, z0))
+        self.torsiongrad_vjp = jit(lambda gamma, gammadash, gammadashdash, alpha, alphadash, v: vjp(
+            self.torsion, gamma, gammadash, gammadashdash, alpha, alphadash)[1](v))
+        self.binorm = jit(lambda gamma, gammadash, gammadashdash, alpha, alphadash: binormal_curvature_pure_surface_tangent(
+            gamma, gammadash, gammadashdash, alpha, alphadash, R0, z0))
+        self.binormgrad_vjp = jit(lambda gamma, gammadash, gammadashdash, alpha, alphadash, v: vjp(
+            self.binorm, gamma, gammadash, gammadashdash, alpha, alphadash)[1](v))
+
+    def _frame_inputs(self):
+        return self.curve.gamma(), self.curve.gammadash(), self.rotation.alpha(self.curve.quadpoints)
+
+    def _frame_dash_inputs(self):
+        alpha, alphadash = self.rotation.alpha_and_alphadash(self.curve.quadpoints)
+        return self.curve.gamma(), self.curve.gammadash(), self.curve.gammadashdash(), alpha, alphadash
+
+    def rotated_frame(self):
+        r"""The rotated frame :math:`(\hat{\textbf{t}}, \hat{\textbf{n}}, \hat{\textbf{b}})` at the quadrature points."""
+        return rotated_surface_tangent_frame(*self._frame_inputs(), self.major_radius, self.midplane_z)
+
+    def rotated_frame_dash(self):
+        """Derivative of the rotated frame with respect to the curve parameter."""
+        return rotated_surface_tangent_frame_dash(*self._frame_dash_inputs(), self.major_radius, self.midplane_z)
+
+    def rotated_frame_and_dash(self):
+        """The rotated frame and its derivative with respect to the curve parameter."""
+        return self.rotated_frame(), self.rotated_frame_dash()
+
+    def rotated_frame_dashdash(self):
+        """Second derivative of the rotated frame with respect to the curve parameter."""
+        alpha, alphadash, alphadashdash = self.rotation.alpha_derivatives(self.curve.quadpoints)
+        return rotated_surface_tangent_frame_dashdash(
+            self.curve.gamma(), self.curve.gammadash(), self.curve.gammadashdash(), self.curve.gammadashdashdash(),
+            alpha, alphadash, alphadashdash, self.major_radius, self.midplane_z)
+
+    def frame_torsion(self):
+        r"""Frame torsion :math:`\hat{\textbf{n}}'(l) \cdot \hat{\textbf{b}}`, with :math:`l` the arc length."""
+        return self.torsion(*self._frame_dash_inputs())
+
+    def frame_binormal_curvature(self):
+        r"""Frame binormal curvature :math:`\hat{\textbf{t}}'(l) \cdot \hat{\textbf{b}}`, with :math:`l` the arc length."""
+        return self.binorm(*self._frame_dash_inputs())
+
+    def _curve_and_rotation_derivative(self, grad_gamma, grad_gammadash, grad_gammadashdash, grad_alpha, grad_alphadash):
+        out = self.curve.dgamma_by_dcoeff_vjp(grad_gamma) \
+            + self.curve.dgammadash_by_dcoeff_vjp(grad_gammadash) \
+            + self.rotation.dalpha_by_dcoeff_vjp(self.curve.quadpoints, grad_alpha)
+        if grad_gammadashdash is not None:
+            out += self.curve.dgammadashdash_by_dcoeff_vjp(grad_gammadashdash)
+        if grad_alphadash is not None:
+            out += self.rotation.dalphadash_by_dcoeff_vjp(self.curve.quadpoints, grad_alphadash)
+        return out
+
+    def dframe_torsion_by_dcoeff_vjp(self, v):
+        """VJP of the frame torsion with respect to the curve and rotation dofs."""
+        g0, g1, g2, g4, g5 = self.torsiongrad_vjp(*self._frame_dash_inputs(), v)
+        return self._curve_and_rotation_derivative(g0, g1, g2, g4, g5)
+
+    def dframe_binormal_curvature_by_dcoeff_vjp(self, v):
+        """VJP of the frame binormal curvature with respect to the curve and rotation dofs."""
+        g0, g1, g2, g4, g5 = self.binormgrad_vjp(*self._frame_dash_inputs(), v)
+        return self._curve_and_rotation_derivative(g0, g1, g2, g4, g5)
+
+    def rotated_frame_dcoeff_vjp(self, v, dn, db, arg=0):
+        """
+        VJP of the cotangent ``(0, dn * v, db * v)`` on the rotated frame, with respect to
+        frame input ``arg``: 0 gamma, 1 gammadash, 2 gammadashdash (not used: None),
+        3 alpha.
+        """
+        if arg == 2:
+            return None
+        zero = np.zeros_like(v)
+        vjps = rotated_surface_tangent_frame_dcoeff_vjp(
+            *self._frame_inputs(), self.major_radius, self.midplane_z, (zero, dn*v, db*v))
+        return vjps[{0: 0, 1: 1, 3: 2}[arg]]
+
+    def rotated_frame_dash_dcoeff_vjp(self, v, dn, db, arg=0):
+        """
+        VJP of the cotangent ``(0, dn * v, db * v)`` on the frame derivative, with respect
+        to input ``arg``: 0 gamma, 1 gammadash, 2 gammadashdash, 3 gammadashdashdash
+        (not used: None), 4 alpha, 5 alphadash.
+        """
+        if arg == 3:
+            return None
+        zero = np.zeros_like(v)
+        vjps = rotated_surface_tangent_frame_dash_dcoeff_vjp(
+            *self._frame_dash_inputs(), self.major_radius, self.midplane_z, (zero, dn*v, db*v))
+        return vjps[{0: 0, 1: 1, 2: 2, 4: 3, 5: 4}[arg]]
+
+    def rotated_frame_dcoeff_vjp3(self, v0, v1, v2):
+        """Derivative of ``sum(v0 t + v1 n + v2 b)`` with respect to the curve and rotation dofs."""
+        g0, g1, g3 = rotated_surface_tangent_frame_dcoeff_vjp(
+            *self._frame_inputs(), self.major_radius, self.midplane_z, (v0, v1, v2))
+        return self._curve_and_rotation_derivative(g0, g1, None, g3, None)
+
+    def rotated_frame_dash_dcoeff_vjp3(self, v0, v1, v2):
+        """Derivative of ``sum(v0 t' + v1 n' + v2 b')`` with respect to the curve and rotation dofs."""
+        g0, g1, g2, g4, g5 = rotated_surface_tangent_frame_dash_dcoeff_vjp(
+            *self._frame_dash_inputs(), self.major_radius, self.midplane_z, (v0, v1, v2))
+        return self._curve_and_rotation_derivative(g0, g1, g2, g4, g5)
+
+
 class FrameRotation(Optimizable):
 
     def __init__(self, quadpoints, order, scale=1., dofs=None):
@@ -398,12 +544,25 @@ class FrameRotation(Optimizable):
         self.jacdash = rotationdash_dcoeff(quadpoints, order)
         self.jax_alpha = jit(lambda dofs, points: jaxrotation_pure(dofs, points, self.order))
         self.jax_alphadash = jit(lambda dofs, points: jaxrotationdash_pure(dofs, points, self.order))
+        self.jax_alphadashdash = jit(lambda dofs, points: jaxrotationdashdash_pure(dofs, points, self.order))
 
     def alpha(self, quadpoints):
         return self.scale * self.jax_alpha(self._dofs.full_x, quadpoints)
 
     def alphadash(self, quadpoints):
         return self.scale * self.jax_alphadash(self._dofs.full_x, quadpoints)
+
+    def alphadashdash(self, quadpoints):
+        """Second derivative of the angle with respect to the curve parameter."""
+        return self.scale * self.jax_alphadashdash(self._dofs.full_x, quadpoints)
+
+    def alpha_and_alphadash(self, quadpoints):
+        """The angle and its first derivative with respect to the curve parameter."""
+        return self.alpha(quadpoints), self.alphadash(quadpoints)
+
+    def alpha_derivatives(self, quadpoints):
+        """The angle and its first and second derivatives with respect to the curve parameter."""
+        return self.alpha(quadpoints), self.alphadash(quadpoints), self.alphadashdash(quadpoints)
 
     def dalpha_by_dcoeff_vjp(self, quadpoints, v):
         return Derivative({self: self.scale * sopp.vjp(v, self.jac)})
@@ -425,6 +584,7 @@ class ZeroRotation(Optimizable):
 
         """
         super().__init__()
+        self.quadpoints = quadpoints
         self.zero = np.zeros((quadpoints.size, ))
 
     def alpha(self, quadpoints):
@@ -432,6 +592,15 @@ class ZeroRotation(Optimizable):
 
     def alphadash(self, quadpoints):
         return self.zero
+
+    def alphadashdash(self, quadpoints):
+        return self.zero
+
+    def alpha_and_alphadash(self, quadpoints):
+        return self.zero, self.zero
+
+    def alpha_derivatives(self, quadpoints):
+        return self.zero, self.zero, self.zero
 
     def dalpha_by_dcoeff_vjp(self, quadpoints, v):
         return Derivative({})
@@ -492,6 +661,62 @@ rotated_centroid_frame_dash_dcoeff_vjp4 = jit(
 rotated_centroid_frame_dash_dcoeff_vjp5 = jit(
     lambda gamma, gammadash, gammadashdash, alpha, alphadash, v: vjp(
         lambda ad: rotated_centroid_frame_dash(gamma, gammadash, gammadashdash, alpha, ad), alphadash)[1](v)[0])
+
+
+def surface_tangent_normal_direction(gamma, R0, z0):
+    """
+    Outward unit normal of a circular torus with axis circle of radius ``R0`` at height
+    ``z0``: at each point of ``gamma`` (shape ``(N, 3)``), the unit vector from the nearest
+    point of the axis circle. It does not depend on the minor radius of the torus.
+    """
+    rho = jnp.sqrt(gamma[:, 0]**2 + gamma[:, 1]**2)
+    axis = jnp.stack([R0 * gamma[:, 0] / rho, R0 * gamma[:, 1] / rho,
+                      z0 * jnp.ones_like(rho)], axis=1)
+    delta = gamma - axis
+    return delta * (1./jnp.linalg.norm(delta, axis=1)[:, None])
+
+
+@jit
+def rotated_surface_tangent_frame(gamma, gammadash, alpha, R0, z0):
+    """
+    Frame ``(t, n, b)`` whose reference normal is the torus normal made perpendicular to
+    the tangent, rotated about the tangent by ``alpha``.
+    """
+    t = gammadash
+    t *= 1./jnp.linalg.norm(gammadash, axis=1)[:, None]
+    surface_normal = surface_tangent_normal_direction(gamma, R0, z0)
+    n = surface_normal - jnp.sum(surface_normal * t, axis=1)[:, None] * t
+    n *= 1./jnp.linalg.norm(n, axis=1)[:, None]
+    b = jnp.cross(t, n, axis=1)
+
+    nn = jnp.cos(alpha)[:, None] * n - jnp.sin(alpha)[:, None] * b
+    bb = jnp.sin(alpha)[:, None] * n + jnp.cos(alpha)[:, None] * b
+    return t, nn, bb
+
+
+# Derivatives along the curve are forward-mode pushforwards: every input advances by its
+# own derivative with respect to the curve parameter. R0 and z0 are constants.
+rotated_surface_tangent_frame_dash = jit(
+    lambda gamma, gammadash, gammadashdash, alpha, alphadash, R0, z0: jvp(
+        lambda g, gd, a: rotated_surface_tangent_frame(g, gd, a, R0, z0),
+        (gamma, gammadash, alpha),
+        (gammadash, gammadashdash, alphadash))[1])
+
+rotated_surface_tangent_frame_dashdash = jit(
+    lambda gamma, gammadash, gammadashdash, gammadashdashdash, alpha, alphadash, alphadashdash, R0, z0: jvp(
+        lambda g, gd, gdd, a, ad: rotated_surface_tangent_frame_dash(g, gd, gdd, a, ad, R0, z0),
+        (gamma, gammadash, gammadashdash, alpha, alphadash),
+        (gammadash, gammadashdash, gammadashdashdash, alphadash, alphadashdash))[1])
+
+rotated_surface_tangent_frame_dcoeff_vjp = jit(
+    lambda gamma, gammadash, alpha, R0, z0, v: vjp(
+        lambda g, gd, a: rotated_surface_tangent_frame(g, gd, a, R0, z0),
+        gamma, gammadash, alpha)[1](v))
+
+rotated_surface_tangent_frame_dash_dcoeff_vjp = jit(
+    lambda gamma, gammadash, gammadashdash, alpha, alphadash, R0, z0, v: vjp(
+        lambda g, gd, gdd, a, ad: rotated_surface_tangent_frame_dash(g, gd, gdd, a, ad, R0, z0),
+        gamma, gammadash, gammadashdash, alpha, alphadash)[1](v))
 
 
 @jit
@@ -580,6 +805,15 @@ def jaxrotationdash_pure(dofs, points, order):
     return rotation
 
 
+def jaxrotationdashdash_pure(dofs, points, order):
+    """Second derivative of the Fourier rotation angle with respect to the curve parameter."""
+    rotation = jnp.zeros((len(points), ))
+    for j in range(1, order+1):
+        rotation -= dofs[2*j-1] * (2*np.pi*j)**2*jnp.sin(2*np.pi*j*points)
+        rotation -= dofs[2*j] * (2*np.pi*j)**2*jnp.cos(2*np.pi*j*points)
+    return rotation
+
+
 def rotation_dcoeff(points, order):
     jac = np.zeros((len(points), 2*order+1))
     jac[:, 0] = 1
@@ -645,6 +879,26 @@ def binormal_curvature_pure_centroid(gamma, gammadash, gammadashdash,
     _, _, b = rotated_centroid_frame(gamma, gammadash, alpha)
     tdash, _, _ = rotated_centroid_frame_dash(
         gamma, gammadash, gammadashdash, alpha, alphadash)
+
+    tdash *= 1/jnp.linalg.norm(gammadash, axis=1)[:, None]
+    return inner(tdash, b)
+
+
+def torsion_pure_surface_tangent(gamma, gammadash, gammadashdash,
+                                 alpha, alphadash, R0, z0):
+    _, _, b = rotated_surface_tangent_frame(gamma, gammadash, alpha, R0, z0)
+    _, ndash, _ = rotated_surface_tangent_frame_dash(
+        gamma, gammadash, gammadashdash, alpha, alphadash, R0, z0)
+
+    ndash *= 1/jnp.linalg.norm(gammadash, axis=1)[:, None]
+    return inner(ndash, b)
+
+
+def binormal_curvature_pure_surface_tangent(gamma, gammadash, gammadashdash,
+                                            alpha, alphadash, R0, z0):
+    _, _, b = rotated_surface_tangent_frame(gamma, gammadash, alpha, R0, z0)
+    tdash, _, _ = rotated_surface_tangent_frame_dash(
+        gamma, gammadash, gammadashdash, alpha, alphadash, R0, z0)
 
     tdash *= 1/jnp.linalg.norm(gammadash, axis=1)[:, None]
     return inner(tdash, b)
