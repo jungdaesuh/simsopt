@@ -874,6 +874,18 @@ class Optimizable(ABC_Callable, Hashable, GSONable, metaclass=OptimizableMeta):
         """
         self.add_parent(len(self.parents), other)
 
+    def add_recompute_dependency(self, other: Optimizable) -> None:
+        """
+        Make a change of the DOFs of ``other`` invalidate this object, without making
+        ``other`` a parent. Use it for an object that caches something computed from
+        ``other`` but whose derivatives do not include the DOFs of ``other``.
+
+        Args:
+            other: Optimizable object whose DOF changes must ring this object's recompute bell
+        """
+        other._add_child(self)
+        self.set_recompute_flag(parent=other)
+
     def pop_parent(self, index: int = -1) -> Optimizable:
         """
         Removes the parent Optimizable object at specified index.
