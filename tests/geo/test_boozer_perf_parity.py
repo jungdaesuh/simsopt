@@ -3,6 +3,7 @@ Parity and edge-case tests for the faster BoozerLS solve path: the matrix-free
 implicit-differentiation VJP, the opt-in Chord-Newton warm start, and the OpenMP
 C++ kernels for the Boozer residual, the volume Hessian and Biot-Savart.
 """
+import hashlib
 import os
 import subprocess
 import sys
@@ -170,7 +171,6 @@ class ChordNewtonWarmStartTests(unittest.TestCase):
         bs.x = bs.x + 1e-4 * np.random.default_rng(7).standard_normal(bs.x.shape)
         # With U negated, -H^{-1} grad J points uphill, so the Chord-Newton step is rejected.
         P, L, U = booz.res["PLU"]
-        booz.res["PLU"] = (P, L, -U)
         dofs_before = s.get_dofs().copy()
 
         start_dofs = []
@@ -180,11 +180,112 @@ class ChordNewtonWarmStartTests(unittest.TestCase):
             start_dofs.append(s.get_dofs().copy())
             return lbfgs(*args, **kwargs)
 
-        with patch.object(booz, "minimize_boozer_penalty_constraints_LBFGS", side_effect=record_start):
+        with (
+            patch.object(booz, "_lookup_chord_plu", return_value=(P, L, -U)),
+            patch.object(booz, "minimize_boozer_penalty_constraints_LBFGS", side_effect=record_start),
+        ):
             res = booz.run_code(res0["iota"], G=res0["G"])
         self.assertTrue(res["success"])
         self.assertEqual(len(start_dofs), 1)
         np.testing.assert_array_equal(start_dofs[0], dofs_before)
+
+    def test_chord_newton_keeps_the_accepted_factor_across_rejected_trials(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        accepted_coils, accepted_dofs = bs.x.copy(), s.x.copy()
+        iota0, G0 = res0["iota"], res0["G"]
+        accepted = booz._chord_cache[0]
+
+        def fingerprint(entry):
+            return [hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest() for a in (entry.x, *entry.PLU)]
+
+        accepted_hashes = fingerprint(accepted)
+        rng = np.random.default_rng(5150)
+
+        # A collapsed trial fails and leaves a result without a factorization.
+        bs.x = accepted_coils + 1e-4 * rng.standard_normal(accepted_coils.shape)
+        failed = booz.run_code(iota0, G=G0, iota_collapse_fraction=0.3, iota_reference=10.0)
+        self.assertFalse(failed["success"])
+        self.assertNotIn("PLU", booz.res)
+        # A Newton solve stopped before convergence keeps its improved iterate and factor, but
+        # files nothing in the cache.
+        bs.x = accepted_coils + 1e-4 * rng.standard_normal(accepted_coils.shape)
+        unconverged = booz.minimize_boozer_penalty_constraints_newton(
+            tol=1e-30, maxiter=1, constraint_weight=booz.constraint_weight, iota=iota0, G=G0)
+        self.assertFalse(unconverged["success"])
+        self.assertIsNotNone(unconverged["PLU"])
+        self.assertEqual(len(booz._chord_cache), 1)
+
+        # Trials that converge but are rejected by the caller, who restores the accepted surface,
+        # iota and G before each new coil step.
+        used = []
+        chord = booz._minimize_boozer_penalty_constraints_chord_newton
+
+        def record_factor(*args, **kwargs):
+            used.append(kwargs["PLU"])
+            return chord(*args, **kwargs)
+
+        with (
+            patch.object(booz, "_minimize_boozer_penalty_constraints_chord_newton", side_effect=record_factor),
+            patch.object(booz, "minimize_boozer_penalty_constraints_LBFGS",
+                         wraps=booz.minimize_boozer_penalty_constraints_LBFGS) as lbfgs_spy,
+        ):
+            for trial in range(5):
+                s.x = accepted_dofs.copy()
+                bs.x = accepted_coils + 2e-4 * (trial + 1) * rng.standard_normal(accepted_coils.shape)
+                self.assertTrue(booz.run_code(iota0, G=G0)["success"])
+
+        self.assertEqual(lbfgs_spy.call_count, 0)
+        self.assertEqual(len(used), 5)
+        for PLU in used:
+            for M, M_accepted in zip(PLU, accepted.PLU):
+                np.testing.assert_array_equal(M, M_accepted)
+        self.assertEqual(fingerprint(accepted), accepted_hashes)
+
+    def test_chord_newton_refreshes_a_stale_factor_once_and_reaches_cold_accuracy(self):
+        bs, s_warm, booz_warm, res0 = _make_giuliani_problem(optimize_G=False, chord_newton_warmstart=True)
+        s_cold = get_surface("SurfaceXYZTensorFourier", True, nfp=s_warm.nfp)
+        s_cold.x = s_warm.x.copy()
+        booz_cold = BoozerSurface(bs, s_cold, Volume(s_cold), booz_warm.targetlabel,
+                                  constraint_weight=booz_warm.constraint_weight,
+                                  options={"verbose": False, "bfgs_tol": 1e-10, "newton_tol": 1e-11})
+        bs.x = bs.x + 5e-4 * np.random.default_rng(2026).standard_normal(bs.x.shape)
+        res_cold = booz_cold.run_code(res0["iota"], G=res0["G"])
+        self.assertTrue(res_cold["success"])
+
+        # A factor scaled by 3 still gives descent steps, but each removes only about a third of
+        # the gradient, so the 30 chord iterations end above the tolerance. One refresh to the
+        # exact Hessian then converges in the extra iterations; without it BFGS would take over.
+        P, L, U = booz_warm.res["PLU"]
+        with (
+            patch.object(booz_warm, "_lookup_chord_plu", return_value=(P, L, 3.0 * U)),
+            patch.object(booz_warm, "minimize_boozer_penalty_constraints_LBFGS",
+                         wraps=booz_warm.minimize_boozer_penalty_constraints_LBFGS) as lbfgs_spy,
+        ):
+            res_warm = booz_warm.run_code(res0["iota"], G=res0["G"])
+        self.assertTrue(res_warm["success"])
+        self.assertEqual(lbfgs_spy.call_count, 0)
+        self.assertLess(float(np.linalg.norm(res_warm["jacobian"])), 1e-13)
+        self.assertLess(float(np.linalg.norm(s_warm.x - s_cold.x, ord=np.inf)), 1e-10)
+
+    def test_chord_newton_does_not_refresh_at_the_hard_iteration_limit(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        bs.x = bs.x + 1e-4 * np.random.default_rng(77).standard_normal(bs.x.shape)
+        P, L, U = booz.res["PLU"]
+        derivative_orders = []
+        evaluate = booz.boozer_penalty_constraints_vectorized
+
+        def record_order(x, derivatives=0, **kwargs):
+            derivative_orders.append(derivatives)
+            return evaluate(x, derivatives=derivatives, **kwargs)
+
+        # The first step is not a descent step and no iteration is left after it, so a
+        # refresh could not be used; the solve ends on accept_tol without a Hessian.
+        with patch.object(booz, "boozer_penalty_constraints_vectorized", side_effect=record_order):
+            ok, _, _ = booz._minimize_boozer_penalty_constraints_chord_newton(
+                tol=1e-13, accept_tol=1e6, maxiter=1, max_total_iters=1, constraint_weight=booz.constraint_weight,
+                iota=res0["iota"], G=res0["G"], PLU=(P, L, -U), weight_inv_modB=True)
+        self.assertTrue(ok)
+        self.assertNotIn(2, derivative_orders)
 
     def test_chord_newton_respects_iota_collapse_guard(self):
         bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
@@ -203,6 +304,16 @@ class ChordNewtonWarmStartTests(unittest.TestCase):
             res = booz.run_code(res0["iota"], G=res0["G"])
         self.assertTrue(res["success"])
         self.assertEqual(chord_spy.call_count, 0)
+
+    def test_cleared_result_starts_a_new_factor_cache(self):
+        bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
+        old_x = booz._chord_cache[0].x.copy()
+        bs.x = bs.x + 1e-4 * np.random.default_rng(31).standard_normal(bs.x.shape)
+        # callers clear res to force a cold start
+        booz.res = None
+        self.assertTrue(booz.run_code(res0["iota"], G=res0["G"])["success"])
+        self.assertEqual(len(booz._chord_cache), 1)
+        self.assertFalse(np.array_equal(booz._chord_cache[0].x, old_x))
 
 
 class CppKernelParityTests(unittest.TestCase):

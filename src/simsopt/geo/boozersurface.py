@@ -1,4 +1,5 @@
 from numbers import Real
+from typing import NamedTuple
 
 import numpy as np
 from numpy.linalg import LinAlgError
@@ -50,6 +51,23 @@ def _check_iota_collapse_arguments(iota_collapse_fraction, iota_reference):
             isinstance(iota_reference, bool) or not isinstance(iota_reference, Real)
             or not np.isfinite(iota_reference) or iota_reference == 0):
         raise ValueError(f"iota_reference must be None or a finite nonzero float, got {iota_reference!r}")
+
+
+class _ChordFactor(NamedTuple):
+    """A Hessian LU factorization kept for the Chord-Newton warm start.
+
+    Attributes:
+        key: compatibility key of the problem it belongs to; see ``BoozerSurface._chord_cache_key``.
+        x: solution ``[surface dofs, iota(, G)]`` at which the Hessian was factorized.
+        PLU: the factors ``(P, L, U)``.
+    """
+    key: tuple
+    x: np.ndarray
+    PLU: tuple
+
+
+# Most factorizations kept for the Chord-Newton warm start.
+_CHORD_CACHE_SIZE = 2
 
 
 class BoozerSurface(Optimizable):
@@ -164,6 +182,7 @@ class BoozerSurface(Optimizable):
         self.boozer_type = 'ls' if constraint_weight else 'exact'
         self.need_to_run_code = True
         self.res = None
+        self._chord_cache = []
 
         if options is None:
             options = {}
@@ -260,26 +279,30 @@ class BoozerSurface(Optimizable):
 
             if iota_reference is None:
                 iota_reference = iota
-            # Opt-in warm start: Chord-Newton with the Hessian factorization of the
-            # previous converged solve, which is close to the current Hessian when the
-            # coils moved little.
+            # Opt-in warm start: Chord-Newton with a Hessian factorization from an earlier
+            # converged solve of the same problem, which stays a good preconditioner while
+            # the coils move little.
             used_chord = False
-            prev = self.res
-            if (self.options['chord_newton_warmstart'] and self.options['bfgs_maxiter'] > 0
-                    and prev is not None and prev.get('type') == 'ls' and prev.get('success')
-                    and prev.get('PLU') is not None
-                    and prev.get('weight_inv_modB') == self.options['weight_inv_modB']
-                    and (prev.get('G') is not None) == (G is not None)):
-                used_chord, x_chord, _ = self._minimize_boozer_penalty_constraints_chord_newton(
-                    tol=min(self.options['bfgs_tol'], self.options['newton_tol'] * 1e-2),
-                    accept_tol=self.options['bfgs_tol'], maxiter=min(30, int(self.options['bfgs_maxiter'])),
-                    constraint_weight=self.constraint_weight, iota=iota, G=G, PLU=prev['PLU'],
-                    weight_inv_modB=self.options['weight_inv_modB'], verbose=self.options['verbose'],
-                    iota_collapse_fraction=iota_collapse_fraction, iota_reference=iota_reference)
-                if used_chord:
-                    iota = float(x_chord[-2] if G is not None else x_chord[-1])
-                    if G is not None:
-                        G = float(x_chord[-1])
+            if self.res is None:
+                # A cold start begins a new series of solves; earlier factors do not carry over.
+                self._chord_cache = []
+            elif self.options['chord_newton_warmstart'] and self.options['bfgs_maxiter'] > 0:
+                key = self._chord_cache_key(optimize_G=G is not None, weight_inv_modB=self.options['weight_inv_modB'],
+                                            constraint_weight=self.constraint_weight)
+                x_start = np.concatenate((self.surface.get_dofs(), [iota] if G is None else [iota, G]))
+                PLU = self._lookup_chord_plu(key, x_start)
+                if PLU is not None:
+                    bfgs_maxiter = int(self.options['bfgs_maxiter'])
+                    used_chord, x_chord, _ = self._minimize_boozer_penalty_constraints_chord_newton(
+                        tol=min(self.options['bfgs_tol'], self.options['newton_tol'] * 1e-2),
+                        accept_tol=self.options['bfgs_tol'], maxiter=min(30, bfgs_maxiter), max_total_iters=bfgs_maxiter,
+                        constraint_weight=self.constraint_weight, iota=iota, G=G, PLU=PLU,
+                        weight_inv_modB=self.options['weight_inv_modB'], verbose=self.options['verbose'],
+                        iota_collapse_fraction=iota_collapse_fraction, iota_reference=iota_reference)
+                    if used_chord:
+                        iota = float(x_chord[-2] if G is not None else x_chord[-1])
+                        if G is not None:
+                            G = float(x_chord[-1])
 
             if not used_chord:
                 # first try BFGS.  You could also try L-BFGS by setting limited_memory=True in the options dictionary, which might be faster.  However, BFGS appears
@@ -484,15 +507,61 @@ class BoozerSurface(Optimizable):
         dres[-1, :-2] = drz
         return res, dres
 
+    def _chord_cache_key(self, *, optimize_G, weight_inv_modB, constraint_weight):
+        """
+        Key of everything, apart from the values of the surface and coil dofs, that decides
+        whether a stored Hessian factorization belongs to the current BoozerLS problem: the
+        surface representation and quadrature, the coil dof layout, the label and its target,
+        and the solver settings. A factor is reused only under an equal key.
+        """
+        s, bs = self.surface, self.biotsavart
+        return (
+            type(s).__name__, int(s.nfp), bool(s.stellsym), tuple(s.local_full_dof_names),
+            tuple(np.asarray(s.quadpoints_phi, dtype=float).tolist()),
+            tuple(np.asarray(s.quadpoints_theta, dtype=float).tolist()),
+            tuple(bs.full_dof_names), tuple(np.asarray(bs.dofs_free_status, dtype=bool).tolist()),
+            type(self.label).__name__, float(self.targetlabel),
+            float(constraint_weight), bool(weight_inv_modB), bool(optimize_G),
+        )
+
+    def _record_chord_plu(self, key, x, PLU):
+        """Store copies of a converged solve's Hessian factors as the most recent cache entry."""
+        entry = _ChordFactor(key, np.array(x, dtype=float), tuple(np.array(M, dtype=float) for M in PLU))
+        self._chord_cache = [entry] + [e for e in self._chord_cache
+                                       if not (e.key == key and np.array_equal(e.x, entry.x))]
+        del self._chord_cache[_CHORD_CACHE_SIZE:]
+
+    def _lookup_chord_plu(self, key, x_start):
+        """
+        Return the factors of the cache entry with an equal key whose solution is closest to
+        ``x_start``, and make that entry the most recent one; ``None`` if no entry matches.
+        """
+        best, best_dist = None, np.inf
+        for idx, entry in enumerate(self._chord_cache):
+            if entry.key != key:
+                continue
+            dist = float(np.linalg.norm(entry.x - x_start))
+            if best is None or dist < best_dist:
+                best, best_dist = idx, dist
+        if best is None:
+            return None
+        entry = self._chord_cache.pop(best)
+        self._chord_cache.insert(0, entry)
+        return entry.PLU
+
     def _minimize_boozer_penalty_constraints_chord_newton(self, *, tol, accept_tol, maxiter, constraint_weight, iota, G, PLU,
-                                                         weight_inv_modB=True, verbose=False,
+                                                         max_total_iters=None, weight_inv_modB=True, verbose=False,
                                                          iota_collapse_fraction=None, iota_reference=None):
         """
         Chord-Newton solve of the BoozerLS penalty problem, x <- x - t H0^{-1} grad J(x), where H0 = P L U
-        is a fixed Hessian factorization from an earlier solve. The step length t is found by
-        backtracking from 1 (Armijo condition, or a 5% drop of the gradient norm without an
-        increase of J). Each iteration costs one gradient evaluation and two triangular solves,
-        instead of a Hessian assembly and factorization.
+        is a Hessian factorization from an earlier solve. The step length t is found by backtracking
+        from 1 (Armijo condition, or a 5% drop of the gradient norm without an increase of J). Each
+        iteration costs one gradient evaluation and two triangular solves instead of a Hessian
+        assembly and factorization.
+
+        If the iteration stalls or fails after it has made clear progress (or is already within
+        ``accept_tol``), H0 is replaced once by the exact Hessian at the current iterate, and up to
+        six more iterations are allowed within ``max_total_iters``.
 
         Returns:
             tuple: ``(converged, x, iterations)``. On failure the surface dofs are restored to
@@ -504,85 +573,145 @@ class BoozerSurface(Optimizable):
         x0 = np.concatenate((initial_dofs, [iota, G] if optimize_G else [iota]))
         iota_index = -2 if optimize_G else -1
         nsurf = initial_dofs.size
-
-        if not (isinstance(PLU, tuple) and len(PLU) == 3):
-            return False, x0, 0
-        P, L, U = PLU
-        if any(getattr(M, "shape", None) != (x0.size, x0.size) for M in PLU):
-            return False, x0, 0
-
-        iota_floor = None
-        if iota_collapse_fraction is not None:
-            iota_floor = iota_collapse_fraction * abs(iota if iota_reference is None else iota_reference)
-            if abs(x0[iota_index]) < iota_floor:
-                return False, x0, 0
-
-        def fun(x_vec):
-            return self.boozer_penalty_constraints_vectorized(x_vec, derivatives=1, constraint_weight=constraint_weight,
-                                                              optimize_G=optimize_G, weight_inv_modB=weight_inv_modB)
+        x = x0.copy()
+        norm = np.nan
 
         def abort(iters):
             s.set_dofs(initial_dofs)
             return False, x0, iters
 
-        def converged(x_vec, iters, norm):
-            s.set_dofs(x_vec[:nsurf])
+        def converged(iters):
+            s.set_dofs(x[:nsurf])
             if verbose:
-                print(f"CHORD-NEWTON warm-start - True  iter={iters}, iota={x_vec[iota_index]:.16f}, ||grad||_2 = {norm:.3e}", flush=True)
-            return True, x_vec, iters
+                print(f"CHORD-NEWTON warm-start - True  iter={iters}, iota={x[iota_index]:.16f}, ||grad||_2 = {norm:.3e}", flush=True)
+            return True, x, iters
 
-        x = x0.copy()
+        if not (isinstance(PLU, tuple) and len(PLU) == 3):
+            return abort(0)
+        P, L, U = PLU
+        if any(getattr(M, "shape", None) != (x0.size, x0.size) for M in PLU):
+            return abort(0)
+
+        iota_floor = None
+        if iota_collapse_fraction is not None:
+            iota_floor = iota_collapse_fraction * abs(iota if iota_reference is None else iota_reference)
+            if abs(x0[iota_index]) < iota_floor:
+                return abort(0)
+
+        def fun(x_vec, derivatives=1):
+            return self.boozer_penalty_constraints_vectorized(x_vec, derivatives=derivatives, constraint_weight=constraint_weight,
+                                                              optimize_G=optimize_G, weight_inv_modB=weight_inv_modB)
+
         val, grad = fun(x)
         if not (np.isfinite(val) and np.all(np.isfinite(grad))):
             return abort(0)
         norm = float(np.linalg.norm(grad))
-        initial_norm = norm
+        initial_norm, initial_val = norm, val
         if norm <= tol:
-            return converged(x, 0, norm)
+            return converged(0)
 
-        for it in range(1, maxiter + 1):
+        iter_limit = int(maxiter)
+        hard_limit = iter_limit if max_total_iters is None else max(iter_limit, int(max_total_iters))
+        refresh_extra_iters = min(6, max(0, hard_limit - iter_limit))
+        refreshes = 0
+        accepted_steps = 0
+        iters_since_refresh = 0
+        norm_at_refresh = initial_norm
+        H = None
+        fresh_hessian = False
+        it = 0
+
+        def refresh():
+            # Replace the factor by the exact Hessian at x. Allowed once per solve, and only
+            # after clear progress, so that a hopeless start does not pay for a factorization.
+            nonlocal P, L, U, H, val, grad, norm, refreshes, iters_since_refresh, norm_at_refresh, fresh_hessian, iter_limit
+            if refreshes >= 1 or (it >= iter_limit and refresh_extra_iters == 0):
+                return False
+            made_progress = accepted_steps >= 1 and val < initial_val and norm < 0.8 * initial_norm
+            if not (norm <= accept_tol or made_progress):
+                return False
+            if iota_floor is not None and abs(x[iota_index]) < iota_floor:
+                return False
+            val_h, grad_h, H_h = fun(x, derivatives=2)
+            if not (np.isfinite(val_h) and np.all(np.isfinite(grad_h)) and np.all(np.isfinite(H_h))):
+                return False
+            try:
+                P, L, U = lu(H_h)
+            except (LinAlgError, ValueError):
+                return False
+            H, val, grad = H_h, val_h, grad_h
+            norm = float(np.linalg.norm(grad))
+            refreshes += 1
+            iters_since_refresh = 0
+            norm_at_refresh = norm
+            fresh_hessian = True
+            if refresh_extra_iters > 0:
+                iter_limit = min(hard_limit, max(iter_limit, it + refresh_extra_iters))
+            return True
+
+        while it < iter_limit:
+            it += 1
+            failure = None
             try:
                 dx = forward_solve(P, L, U, grad)
+                if fresh_hessian and norm < 1e-9:
+                    # near convergence, one step of iterative refinement against the exact Hessian
+                    dx = dx + forward_solve(P, L, U, grad - H @ dx)
             except (LinAlgError, ValueError):
-                return abort(it - 1)
-            if not np.all(np.isfinite(dx)):
-                return abort(it - 1)
-            # A stale Hessian can stop being positive definite along grad.
-            slope = -float(np.dot(grad, dx))
-            if not np.isfinite(slope) or slope >= 0.:
-                return abort(it - 1)
-
-            accepted = False
-            step = 1.
-            for _ in range(6):
-                x_trial = x - step * dx
-                if iota_floor is not None and abs(x_trial[iota_index]) < iota_floor:
+                failure = 'lu_solve_error'
+            fresh_hessian = False
+            if failure is None and not np.all(np.isfinite(dx)):
+                failure = 'nonfinite_dx'
+            if failure is None:
+                # A stale Hessian can stop being positive definite along grad.
+                slope = -float(np.dot(grad, dx))
+                if not np.isfinite(slope) or slope >= 0.:
+                    failure = 'not_descent'
+            if failure is None:
+                failure = 'backtrack_exhausted'
+                step = 1.
+                for _ in range(6):
+                    x_trial = x - step * dx
+                    if iota_floor is not None and abs(x_trial[iota_index]) < iota_floor:
+                        step *= 0.5
+                        continue
+                    val_trial, grad_trial = fun(x_trial)
+                    if np.isfinite(val_trial) and np.all(np.isfinite(grad_trial)):
+                        norm_trial = float(np.linalg.norm(grad_trial))
+                        if val_trial <= val + 1e-4 * step * slope or (
+                                norm_trial <= 0.95 * norm and val_trial <= val + max(1e-12 * abs(val), 1e-24)):
+                            failure = None
+                            break
                     step *= 0.5
-                    continue
-                val_trial, grad_trial = fun(x_trial)
-                if np.isfinite(val_trial) and np.all(np.isfinite(grad_trial)):
-                    norm_trial = float(np.linalg.norm(grad_trial))
-                    if val_trial <= val + 1e-4 * step * slope or (
-                            norm_trial <= 0.95 * norm and val_trial <= val + max(1e-12 * abs(val), 1e-24)):
-                        accepted = True
-                        break
-                step *= 0.5
 
-            if not accepted:
-                if norm <= accept_tol:
-                    return converged(x, it - 1, norm)
+            if failure is not None:
+                if refresh():
+                    if norm <= tol:
+                        return converged(it - 1)
+                    continue
+                if failure not in ('lu_solve_error', 'nonfinite_dx') and norm <= accept_tol:
+                    return converged(it - 1)
                 return abort(it - 1)
 
             x, val, grad, norm = x_trial, val_trial, grad_trial, norm_trial
+            accepted_steps += 1
+            iters_since_refresh += 1
             if norm <= tol:
-                return converged(x, it, norm)
-            # Linear convergence this slow means the factorization is too far from the current Hessian.
-            if it >= 8 and norm > 0.1 * initial_norm and norm > 1e-6:
+                return converged(it)
+            # Linear convergence this slow means the factor is too far from the current Hessian.
+            if refreshes == 0:
+                if it >= 8 and norm > 0.1 * initial_norm and norm > 1e-6:
+                    if not refresh():
+                        return abort(it)
+                    continue
+                if it == iter_limit and it < hard_limit and refresh():
+                    continue
+            elif iters_since_refresh >= 8 and norm > 0.1 * norm_at_refresh and norm > 1e-6:
                 return abort(it)
 
         if norm <= accept_tol:
-            return converged(x, maxiter, norm)
-        return abort(maxiter)
+            return converged(it)
+        return abort(it)
 
     def minimize_boozer_penalty_constraints_LBFGS(self, tol=1e-3, maxiter=1000, constraint_weight=1., iota=0., G=None, limited_memory=True, weight_inv_modB=True, verbose=False, *, iota_collapse_fraction=None, iota_reference=None):
         r"""
@@ -767,6 +896,11 @@ class BoozerSurface(Optimizable):
 
         self.res = res
         self.need_to_run_code = False
+        # Only a converged solve hands its factorization to later Chord-Newton warm starts.
+        if res['success'] and res['PLU'] is not None and self.options.get('chord_newton_warmstart', False):
+            key = self._chord_cache_key(optimize_G=G is not None, weight_inv_modB=weight_inv_modB,
+                                        constraint_weight=constraint_weight)
+            self._record_chord_plu(key, x, res['PLU'])
 
         if verbose:
             print(f"NEWTON solve - {res['success']}  iter={res['iter']}, iota={res['iota']:.16f}, ||grad||_inf = {np.linalg.norm(res['jacobian'], ord=np.inf):.3e}", flush=True)
