@@ -88,6 +88,51 @@ void BiotSavart<T, Array>::compute(int derivatives) {
 }
 
 
+// Total field B = sum_i I_i B_i and its spatial derivatives, without storing the
+// per-coil fields B_i in the field cache. The per-coil fields are only needed for
+// derivatives with respect to the coil currents, and compute() fills them on demand.
+template<template<class, std::size_t, xt::layout_type> class T, class Array>
+void BiotSavart<T, Array>::compute_total_only(int derivatives) {
+    if (derivatives < 0 || derivatives > 2) {
+        throw logic_error("Only two derivatives of Biot Savart implemented");
+    }
+    auto points = this->get_points_cart_ref();
+    this->fill_points(points);
+    int ncoils = this->coils.size();
+    Tensor3 _dummyjac = xt::zeros<double>({1, 1, 1});
+    Tensor4 _dummyhess = xt::zeros<double>({1, 1, 1, 1});
+    Tensor2& B = data_B.get_or_create({npoints, 3});
+    Tensor3& dB = derivatives >= 1 ? data_dB.get_or_create({npoints, 3, 3}) : _dummyjac;
+    Tensor4& ddB = derivatives >= 2 ? data_ddB.get_or_create({npoints, 3, 3, 3}) : _dummyhess;
+    set_array_to_zero(B);
+    set_array_to_zero(dB);
+    set_array_to_zero(ddB);
+
+    Array Bi = xt::zeros<double>({npoints, 3});
+    Array dBi = derivatives >= 1 ? Array(xt::zeros<double>({npoints, 3, 3})) : Array(xt::zeros<double>({1, 1, 1}));
+    Array ddBi = derivatives >= 2 ? Array(xt::zeros<double>({npoints, 3, 3, 3})) : Array(xt::zeros<double>({1, 1, 1, 1}));
+    for (int i = 0; i < ncoils; ++i) {
+        Array& gamma = this->coils[i]->curve->gamma();
+        Array& gammadash = this->coils[i]->curve->gammadash();
+        double current = this->coils[i]->current->get_value();
+        set_array_to_zero(Bi);
+        set_array_to_zero(dBi);
+        set_array_to_zero(ddBi);
+        if (derivatives == 0) {
+            biot_savart_kernel<Array, 0>(pointsx, pointsy, pointsz, gamma, gammadash, Bi, dBi, ddBi);
+        } else if (derivatives == 1) {
+            biot_savart_kernel<Array, 1>(pointsx, pointsy, pointsz, gamma, gammadash, Bi, dBi, ddBi);
+        } else {
+            biot_savart_kernel<Array, 2>(pointsx, pointsy, pointsz, gamma, gammadash, Bi, dBi, ddBi);
+        }
+        xt::noalias(B) = B + current * Bi;
+        if (derivatives >= 1)
+            xt::noalias(dB) = dB + current * dBi;
+        if (derivatives >= 2)
+            xt::noalias(ddB) = ddB + current * ddBi;
+    }
+}
+
 template<template<class, std::size_t, xt::layout_type> class T, class Array>
 void BiotSavart<T, Array>::compute_A(int derivatives) {
     //fmt::print("Calling compute({})\n", derivatives);

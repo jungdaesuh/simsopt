@@ -69,6 +69,37 @@ class Testing(unittest.TestCase):
         assert np.linalg.norm(B1) > 1e-5
         assert np.allclose(B1, B2)
 
+    def test_total_field_does_not_fill_per_coil_cache(self):
+        """
+        B and its first two spatial derivatives come from a pass that sums the
+        coil fields without storing the field of each coil. The derivatives with
+        respect to the coil currents fill those per-coil fields on demand, and
+        their current-weighted sum is the total field.
+        """
+        rng = np.random.default_rng(1)
+        # the second coil is a small seeded perturbation of the first, so that both keep
+        # their clearance from the evaluation points
+        curves = [get_curve(), get_curve()]
+        curves[1].x = curves[1].x + 0.01 * rng.standard_normal(curves[1].x.shape)
+        currents = [1e4, 2e4]
+        coils = [Coil(curve, Current(current)) for curve, current in zip(curves, currents)]
+        points = random_points_away_from_coils(rng, curves)
+        total_only = BiotSavart(coils).set_points(points)
+        per_coil = BiotSavart(coils).set_points(points)
+        per_coil.compute(2)
+
+        np.testing.assert_allclose(total_only.B(), per_coil.B(), rtol=SAME_KERNEL_RTOL)
+        np.testing.assert_allclose(total_only.dB_by_dX(), per_coil.dB_by_dX(), rtol=SAME_KERNEL_RTOL)
+        np.testing.assert_allclose(total_only.d2B_by_dXdX(), per_coil.d2B_by_dXdX(), rtol=SAME_KERNEL_RTOL)
+        for i in range(len(coils)):
+            self.assertFalse(total_only._fieldcache_get_status(f"B_{i}"))
+
+        dB_by_dcurrents = total_only.dB_by_dcoilcurrents()
+        for i in range(len(coils)):
+            self.assertTrue(total_only._fieldcache_get_status(f"B_{i}"))
+        weighted_sum = sum(current * dB for current, dB in zip(currents, dB_by_dcurrents))
+        np.testing.assert_allclose(weighted_sum, total_only.B(), rtol=SAME_KERNEL_RTOL)
+
     def test_biotsavart_exponential_convergence(self):
         BiotSavart([Coil(get_curve(), Current(1e4))])
         points = np.asarray(10 * [[-1.41513202e-03, 8.99999382e-01, -3.14473221e-04]])
