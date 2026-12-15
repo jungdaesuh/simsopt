@@ -1696,6 +1696,19 @@ def _validate_resume_loop_limits(
                     raise ValueError(
                         f"resume best-feasible x[{idx}] ({coord}) exceeds upper bound ({upper})"
                     )
+    cap = settings.history_max_entries
+    if snapshot.completed_outer_iterations >= 1 and (
+        cap is None or len(parsed_resume.history) < int(cap)
+    ):
+        if int(parsed_resume.history[0]["outer_iteration"]) != 1:
+            raise ValueError(
+                "resume history starts past outer_iteration 1 without reaching history_max_entries"
+            )
+        hist_inner_total = sum(int(entry["inner_iterations"]) for entry in parsed_resume.history)
+        if int(snapshot.total_inner_iterations) != hist_inner_total:
+            raise ValueError(
+                "resume total_inner_iterations disagrees with untruncated history inner_iterations"
+            )
 
 
 def validate_resume(
@@ -1920,6 +1933,11 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         raise ValueError("resume x differs from problem.x0; start the problem at the stored x")
     initial_x0 = np.array(vectors["initial_x0"], dtype=np.float64)
     projected_initial_x0 = np.array(vectors["projected_initial_x0"], dtype=np.float64)
+    expected_projected_x0 = _projected_x0(initial_x0, checked.base_bounds)
+    if not np.array_equal(projected_initial_x0, expected_projected_x0):
+        raise ValueError(
+            "resume projected_initial_x0 disagrees with initial_x0 projected onto base_bounds"
+        )
     unusable_evaluations = _typed("unusable_evaluations", "int", resume["unusable_evaluations"])
     if unusable_evaluations < 0:
         raise ValueError(f"resume unusable_evaluations must be >= 0; got {unusable_evaluations!r}")
@@ -1952,6 +1970,10 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         if outer_it < 1 or outer_it < prev_outer_it:
             raise ValueError(
                 f"resume history[{idx}].outer_iteration must be non-decreasing >= 1"
+            )
+        if prev_outer_it > 0 and outer_it - prev_outer_it > 1:
+            raise ValueError(
+                f"resume history[{idx}].outer_iteration skips an outer iteration"
             )
         prev_outer_it = outer_it
         for flag_key in (

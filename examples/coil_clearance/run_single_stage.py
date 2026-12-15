@@ -3318,13 +3318,70 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
     policy_digest = _resume_policy_digest(policy_payload)
     resume_checkpoint: Mapping[str, object] | None = None
     if args.resume_solver_checkpoint is not None:
-        raw_payload = _load_solver_checkpoint_file(Path(args.resume_solver_checkpoint))
+        ckpt_path = Path(args.resume_solver_checkpoint)
+        raw_payload = _load_solver_checkpoint_file(ckpt_path)
         resume_checkpoint = _validate_resume_checkpoint_payload(
             payload=raw_payload,
             args=args,
             packet=packet,
             expected_policy_digest=policy_digest,
         )
+        if str(resume_checkpoint["constraint_method"]) == "alm":
+            sibling_alm_path = ckpt_path.parent / "alm_state.partial.json"
+            if sibling_alm_path.is_file():
+                try:
+                    sibling_alm = json.loads(sibling_alm_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as error:
+                    raise ValueError(
+                        "sibling alm_state.partial.json could not be parsed as JSON"
+                    ) from error
+                if isinstance(sibling_alm, Mapping) and isinstance(
+                    sibling_alm.get("resume_policy"), Mapping
+                ):
+                    primary_alm = resume_checkpoint["alm"]
+                    primary_rp = primary_alm["resume_policy"]
+                    sibling_rp = sibling_alm["resume_policy"]
+                    if (
+                        "completed_outer_iterations" in sibling_rp
+                        and "total_inner_iterations" in sibling_rp
+                    ):
+                        primary_outer = _int_value(
+                            "alm.resume_policy.completed_outer_iterations",
+                            primary_rp["completed_outer_iterations"],
+                            0,
+                            None,
+                        )
+                        primary_inner = _int_value(
+                            "alm.resume_policy.total_inner_iterations",
+                            primary_rp["total_inner_iterations"],
+                            0,
+                            None,
+                        )
+                        sibling_outer = _int_value(
+                            "sibling alm_state.partial.json completed_outer_iterations",
+                            sibling_rp["completed_outer_iterations"],
+                            0,
+                            None,
+                        )
+                        sibling_inner = _int_value(
+                            "sibling alm_state.partial.json total_inner_iterations",
+                            sibling_rp["total_inner_iterations"],
+                            0,
+                            None,
+                        )
+                        if primary_inner < sibling_inner:
+                            raise ValueError(
+                                "checkpoint total_inner_iterations is less than sibling "
+                                "alm_state.partial.json"
+                            )
+                        if primary_outer == sibling_outer and (
+                            primary_inner != sibling_inner
+                            or primary_alm.get("history") != sibling_alm.get("history")
+                        ):
+                            raise ValueError(
+                                "checkpoint ALM inner-iteration accounting disagrees with "
+                                "sibling alm_state.partial.json"
+                            )
     return _PreparedRun(
         args=args,
         device=device,
@@ -3828,6 +3885,18 @@ def _initial_context(
                 np.asarray(alm_x_array, dtype=np.float64),
                 len(problem.dof_names),
             )
+            alm_init_raw = alm_payload.get("initial_x0")
+            if not isinstance(alm_init_raw, list):
+                raise ValueError("alm.initial_x0 must be a list of floats")
+            alm_init_x0 = _checked_dof_vector(
+                "alm.initial_x0",
+                np.asarray(alm_init_raw, dtype=np.float64),
+                len(problem.dof_names),
+            )
+            if alm_init_x0.tobytes() != initial_x.tobytes():
+                raise ValueError(
+                    "alm.initial_x0 disagrees with the resume packet starting DOFs"
+                )
             alm_names = alm_payload.get("constraint_names")
             alm_scales = alm_payload.get("constraint_scales")
             if not isinstance(alm_names, list) or not isinstance(alm_scales, list):

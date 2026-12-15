@@ -1575,9 +1575,11 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     base_payload = saved[0]
     x_res = np.array(base_payload["x"], dtype=np.float64)
 
-    # Inject a best_feasible point outside tighter upper bound 0.45 while x is shifted inside.
+    # Inject a best_feasible point outside tighter upper bound 0.45 while x and start lie inside.
     bf_payload = json.loads(json.dumps(base_payload))
     assert bf_payload["best_feasible"] is not None
+    bf_payload["initial_x0"] = [0.4, 1.0]
+    bf_payload["projected_initial_x0"] = [0.4, 1.0]
     bf_payload["x"] = [0.4, 0.0]
     bf_payload["best_feasible"]["x"] = [0.5, 0.0]
     tight_problem, tight_dofs = _problem(
@@ -1628,3 +1630,17 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
         entry["inner_iterations"] = 0
     with pytest.raises(ValueError, match="cannot be 0"):
         alm_adapter.validate_resume(res_problem, controls, zeroed_both)
+
+    # Forging projected_initial_x0 = x to bypass the zero-iteration guard must fail.
+    forged_proj = json.loads(json.dumps(zeroed_both))
+    forged_proj["projected_initial_x0"] = list(forged_proj["x"])
+    with pytest.raises(ValueError, match="projected_initial_x0 disagrees"):
+        alm_adapter.validate_resume(res_problem, controls, forged_proj)
+
+    # Removing the first history entry (starting past outer_iteration 1 without reaching cap) must fail.
+    truncated_hist = json.loads(json.dumps(base_payload))
+    for entry in truncated_hist["history"]:
+        entry["outer_iteration"] = 2
+    truncated_hist["resume_policy"]["completed_outer_iterations"] = 2
+    with pytest.raises(ValueError, match="starts past outer_iteration 1"):
+        alm_adapter.validate_resume(res_problem, controls, truncated_hist)

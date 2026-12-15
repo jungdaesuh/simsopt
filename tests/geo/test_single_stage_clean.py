@@ -5222,6 +5222,35 @@ class SingleStageDriverTests(unittest.TestCase):
                     ),
                     "cannot be 0",
                 ),
+                (
+                    "forged_projected_x0",
+                    lambda c: (
+                        [e.__setitem__("inner_iterations", 0) for e in c["alm"]["history"]],
+                        c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c["alm"].__setitem__("projected_initial_x0", list(c["alm"]["x"])),
+                        c.__setitem__("remaining_inner_maxiter", 2),
+                    ),
+                    "projected_initial_x0 disagrees",
+                ),
+                (
+                    "forged_initial_x0",
+                    lambda c: (
+                        [e.__setitem__("inner_iterations", 0) for e in c["alm"]["history"]],
+                        c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c["alm"].__setitem__("initial_x0", list(c["alm"]["x"])),
+                        c["alm"].__setitem__("projected_initial_x0", list(c["alm"]["x"])),
+                        c.__setitem__("remaining_inner_maxiter", 2),
+                    ),
+                    "alm.initial_x0 disagrees",
+                ),
+                (
+                    "truncated_history_head",
+                    lambda c: (
+                        c["alm"]["history"][0].__setitem__("outer_iteration", 2),
+                        c["alm"]["resume_policy"].__setitem__("completed_outer_iterations", 2),
+                    ),
+                    "starts past outer_iteration 1",
+                ),
             ]
             for label, mutator, regex in budget_tamper_cases:
                 with self.subTest(budget_tamper=label):
@@ -5236,6 +5265,25 @@ class SingleStageDriverTests(unittest.TestCase):
                                 extra=alm_extra + ["--resume-solver-checkpoint", str(t_path)],
                             )
                         )
+
+            # In-place tamper lowering both total_inner_iterations and history[0].inner_iterations
+            # from 2 to 1 is caught against sibling alm_state.partial.json.
+            inplace_dir = root / "inplace_tamper_check"
+            shutil.copytree(part_dir, inplace_dir)
+            inplace_ckpt_path = inplace_dir / "solver_state_checkpoint.json"
+            inplace_ckpt = json.loads(inplace_ckpt_path.read_text(encoding="utf-8"))
+            inplace_ckpt["alm"]["resume_policy"]["total_inner_iterations"] = 1
+            inplace_ckpt["alm"]["history"][0]["inner_iterations"] = 1
+            inplace_ckpt["remaining_inner_maxiter"] = 1
+            inplace_ckpt_path.write_text(json.dumps(inplace_ckpt), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "sibling alm_state.partial.json"):
+                rss.main(
+                    self._build_argv(
+                        root / "inplace_out",
+                        extra=alm_extra
+                        + ["--resume-solver-checkpoint", str(inplace_ckpt_path)],
+                    )
+                )
 
             # 2. Mixed alm.x vs accepted_incumbent.x on zero-budget exit recomputes live J,
             #    scales, and feasibility from the exported accepted_incumbent.x geometry.
@@ -5297,6 +5345,145 @@ class SingleStageDriverTests(unittest.TestCase):
             )
             self.assertFalse(zero_res["HARDWARE_CONSTRAINTS_OK"])
             self.assertFalse(zero_res["FINAL_FEASIBILITY_OK"])
+
+            # 2b. R11 Minor P72: verify scale recomputation on a CWS fixture whose constraint
+            #     scales actually vary between alm.x and accepted_incumbent.x (--winding-surface-free-r0).
+            cws_surf = SurfaceRZFourier(nfp=1, stellsym=True, mpol=1, ntor=0)
+            cws_surf.set_rc(0, 0, 4.0)
+            cws_surf.set_rc(1, 0, 1.0)
+            cws_surf.set_zs(1, 0, 1.0)
+            cws_curve = CurveCWSFourierCPP(16, 1, cws_surf, G=0, H=1)
+            cws_tf = self.problem.biot_savart.coils[0]
+            cws_banana = Coil(cws_curve, Current(0.1))
+            cws_bs = BiotSavart([cws_tf, cws_banana])
+            cws_pkt_dir = root / "cws_pkt"
+            cws_pkt_dir.mkdir()
+            cws_fields = dataclasses.replace(
+                rss._packet_fields_for_write(self.prepared, self.problem),
+                winding_r0_coefficient_m=4.0,
+                winding_major_radius_m=float(cws_surf.major_radius()),
+                winding_minor_radius_m=float(cws_surf.minor_radius()),
+                banana_surf_radius_m=float(cws_surf.minor_radius()),
+            )
+            cws_pkt = handoff.write_resume_packet(
+                cws_pkt_dir,
+                biot_savart=cws_bs,
+                boozer_surface=self.problem.boozer_surface,
+                iota=self.prepared.packet.iota,
+                G=self.prepared.packet.G,
+                fields=cws_fields,
+                stem="cws",
+                device=self.device,
+            )
+
+            def _cws_argv(out_dir: Path, extra: list[str]) -> list[str]:
+                return [
+                    "--device-spec",
+                    str(self.device_path),
+                    "--equilibrium-path",
+                    str(self.wout_path),
+                    "--resume-bs-path",
+                    str(cws_pkt.bs_path),
+                    "--resume-surface-path",
+                    str(cws_pkt.surface_path),
+                    "--nphi",
+                    "9",
+                    "--ntheta",
+                    "9",
+                    "--mpol",
+                    "2",
+                    "--ntor",
+                    "0",
+                    "--vol-target",
+                    repr(float(self.packet_volume)),
+                    "--constraint-weight",
+                    "100",
+                    "--offgrid-flux-surface-max-bn-over-b",
+                    "1.0",
+                    "--single-stage-qs-weight",
+                    "0",
+                    "--vessel-keepout-weight",
+                    "0",
+                    "--allow-off-spec",
+                    *extra,
+                    "--output-root",
+                    str(out_dir),
+                ]
+
+            free_extra = [
+                "--constraint-method",
+                "alm",
+                "--length-weight",
+                "0.0",
+                "--hardware-search-mode",
+                "warn",
+                "--curvature-threshold",
+                "8.0",
+                "--winding-surface-free-r0",
+                "--alm-max-outer-iters",
+                "4",
+                "--alm-inner-chunk-maxiter",
+                "2",
+                "--maxiter",
+                "2",
+            ]
+            free_part = root / "free_r0_part"
+            with mock.patch.object(
+                alm_adapter, "write_alm_partial_state", side_effect=stop_after_1
+            ):
+                with self.assertRaisesRegex(RuntimeError, "stop_after_1"):
+                    rss.main(_cws_argv(free_part, extra=free_extra))
+            free_ckpt = json.loads(
+                (free_part / "solver_state_checkpoint.json").read_text(encoding="utf-8")
+            )
+            free_probe_prep = rss._prepare_run(
+                rss.build_parser().parse_args(
+                    _cws_argv(root / "free_probe", extra=free_extra)
+                )
+            )
+            free_probe = sso.build_single_stage_problem(
+                free_probe_prep.packet,
+                free_probe_prep.args.equilibrium_path,
+                free_probe_prep.settings,
+            )
+            r0_idx = next(
+                idx for idx, name in enumerate(free_probe.dof_names) if "rc(0,0)" in name
+            )
+            free_ckpt["accepted_incumbent"]["x"][r0_idx] = (
+                float(free_ckpt["accepted_incumbent"]["x"][r0_idx]) + 0.05
+            )
+            free_mixed_path = root / "free_mixed_ckpt.json"
+            free_mixed_path.write_text(json.dumps(free_ckpt), encoding="utf-8")
+            free_zero_out = root / "free_zero_out"
+            self.assertEqual(
+                rss.main(
+                    _cws_argv(
+                        free_zero_out,
+                        extra=free_extra
+                        + ["--resume-solver-checkpoint", str(free_mixed_path)],
+                    )
+                ),
+                0,
+            )
+            free_zero_res = json.loads(
+                (free_zero_out / "results.json").read_text(encoding="utf-8")
+            )
+            free_acc_x = np.asarray(free_ckpt["accepted_incumbent"]["x"], dtype=np.float64)
+            free_live_raw = free_probe.evaluate_alm_raw(free_acc_x)
+            free_live_resolved = constraint_table.resolve_rows(
+                "single_stage",
+                free_live_raw.row_names,
+                {str(k): float(v) for k, v in free_live_raw.thresholds.items()},
+            )
+            stale_scales = np.asarray(free_ckpt["alm"]["constraint_scales"], dtype=np.float64)
+            live_scales = np.asarray(free_live_resolved.scales, dtype=np.float64)
+            self.assertFalse(np.allclose(stale_scales, live_scales, rtol=1e-6, atol=1e-6))
+            np.testing.assert_allclose(
+                np.asarray(free_zero_res["ALM_CONSTRAINT_SCALES"], dtype=np.float64),
+                live_scales,
+                rtol=1e-12,
+                atol=1e-12,
+            )
 
             # 3. Under --hardware-search-mode hard, tampering ONLY accepted_incumbent.x to a
             #    high-curvature state (while alm.x stays feasible) is refused BEFORE trace writes,
