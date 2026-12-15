@@ -1597,6 +1597,37 @@ class RealFieldTests(unittest.TestCase):
         self.assertTrue(
             np.array_equal(problem.boozer_surface.surface.get_dofs(), surf_before)
         )
+        # Non-finite hard row in penalty value_and_grad(with_hard_rows=True) must restore state.
+        orig_hard = problem._hard_row_values
+
+        def nan_hard(thresholds):
+            arr = orig_hard(thresholds).copy()
+            arr[0] = float("nan")
+            return arr
+
+        with mock.patch.object(problem, "_hard_row_values", side_effect=nan_hard):
+            val_h, grad_h = problem.value_and_grad(displaced, with_hard_rows=True)
+        self.assertTrue(math.isnan(val_h))
+        self.assertTrue(np.all(np.isnan(grad_h)))
+        self.assertTrue(np.array_equal(problem.x, x0))
+        self.assertTrue(
+            np.array_equal(problem.boozer_surface.surface.get_dofs(), surf_before)
+        )
+        # Non-finite threshold_grads must reject and restore state cleanly.
+        with mock.patch.object(
+            problem,
+            "_threshold_grads",
+            return_value={
+                "lcfs_major_radius": np.full(len(problem.dof_names), float("nan"))
+            },
+        ):
+            raw_tgrad = problem.evaluate_alm_raw(displaced)
+        self.assertTrue(raw_tgrad.rejected)
+        self.assertEqual(raw_tgrad.diagnostics["rejected_reason"], "nonfinite_evaluation")
+        self.assertTrue(np.array_equal(problem.x, x0))
+        self.assertTrue(
+            np.array_equal(problem.boozer_surface.surface.get_dofs(), surf_before)
+        )
 
     def test_requested_resolution_controls_applied_to_surface(self):
         """Major 7: settings (nphi, ntheta, mpol, ntor) construct the requested grid/modes

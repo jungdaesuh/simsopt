@@ -699,6 +699,30 @@ class HandoffTests(unittest.TestCase):
         for name in names:
             self.assertEqual((target / name).read_bytes(), before_bytes[name], name)
 
+        # 5. Persistent PermissionError on second target (forward AND rollback) still
+        # restores the first target cleanly so all four prior files stay intact.
+        second_target = target / "seed_boozer_surface.json"
+
+        def persistent_perm_error(source, destination):
+            if Path(destination) == second_target:
+                raise PermissionError("persistent permission error on second target")
+            return original_replace(source, destination)
+
+        with mock.patch.object(handoff.os, "replace", side_effect=persistent_perm_error):
+            with self.assertRaises(PermissionError):
+                handoff.write_resume_packet(
+                    target,
+                    biot_savart=field,
+                    boozer_surface=boozer,
+                    iota=float(result["iota"]),
+                    G=float(result["G"]) if result["G"] != 0.0 else simsoptpp.MU0,
+                    fields=updated_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+        for name in names:
+            self.assertEqual((target / name).read_bytes(), before_bytes[name], name)
+
         reloaded = handoff.load_resume_packet(
             target / "biot_savart_opt.json",
             target / "seed_boozer_surface.json",

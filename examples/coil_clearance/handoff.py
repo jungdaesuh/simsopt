@@ -822,14 +822,16 @@ def _publish_and_verify(
     backup_dir: Path,
     directory: Path,
     verify,
+    unrecovered: list[Path],
 ):
-    """Replace target files, fsync parent dir, and verify with full rollback on any error.
+    """Replace target files, fsync parent dir, and verify with resilient rollback.
 
     Pre-existing targets are backed up into ``backup_dir`` before any rename.
     On ANY failure or ``KeyboardInterrupt`` during replacement, directory fsync,
-    or final verification, every target with a backup is restored unconditionally
-    (closing any window between ``os.replace`` and bookkeeping) and newly
-    created targets with no prior file are unlinked.
+    or final verification, every target is restored independently so a persistent
+    permission error on one target never blocks restoring the remaining targets;
+    any target that could not be restored is recorded in ``unrecovered`` so the
+    caller preserves ``backup_dir`` on disk.
     """
     backups: dict[Path, Path] = {}
     for index, target in enumerate(temporary):
@@ -846,11 +848,25 @@ def _publish_and_verify(
         for target in reversed(list(temporary)):
             backup = backups.get(target)
             if backup is not None and backup.exists():
-                os.replace(backup, target)
+                try:
+                    if target.is_file() and target.read_bytes() == backup.read_bytes():
+                        continue
+                except OSError:
+                    pass
+                try:
+                    os.replace(backup, target)
+                except OSError:
+                    unrecovered.append(target)
             else:
-                target.unlink(missing_ok=True)
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    unrecovered.append(target)
         for temp in temporary.values():
-            temp.unlink(missing_ok=True)
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
@@ -916,6 +932,7 @@ def write_resume_packet(
     )
     backup_dir = staging_root / "backups"
     backup_dir.mkdir(parents=True, exist_ok=True)
+    unrecovered: list[Path] = []
     try:
         staged_bs = staging_root / bs_target.name
         staged_results = staging_root / results_target.name
@@ -990,9 +1007,11 @@ def write_resume_packet(
             lambda: load_resume_packet(
                 bs_target, surface_target, allow_off_spec=True, device=device
             ),
+            unrecovered,
         )
     finally:
-        shutil.rmtree(staging_root, ignore_errors=True)
+        if not unrecovered:
+            shutil.rmtree(staging_root, ignore_errors=True)
 
 
 def _clone_surface(surface: SurfaceXYZTensorFourier) -> SurfaceXYZTensorFourier:

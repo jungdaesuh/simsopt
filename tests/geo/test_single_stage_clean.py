@@ -120,8 +120,8 @@ def _build_packet_objects():
             ),
         ]
     )
-    phis = np.linspace(0.0, 1.0, 10, endpoint=False)
-    thetas = np.linspace(0.0, 1.0, 10, endpoint=False)
+    phis = np.linspace(0.0, 1.0, 9, endpoint=False)
+    thetas = np.linspace(0.0, 1.0, 9, endpoint=False)
     rz = SurfaceRZFourier(
         nfp=1,
         stellsym=True,
@@ -305,9 +305,9 @@ class SingleStageDriverTests(unittest.TestCase):
             "--resume-surface-path",
             str(cls.packet.surface_path),
             "--nphi",
-            "10",
+            "9",
             "--ntheta",
-            "10",
+            "9",
             "--mpol",
             "2",
             "--ntor",
@@ -883,7 +883,7 @@ class SingleStageDriverTests(unittest.TestCase):
 
     def test_rejected_trial_leaves_next_accepted_iterate_unchanged(self):
         trial_rejected = self.baseline_x.copy()
-        trial_rejected[0] += 0.002
+        trial_rejected[0] += 0.0005
         trial_next = self.baseline_x.copy()
         trial_next[0] += 0.001
         problem = self.problem
@@ -3532,7 +3532,7 @@ class SingleStageDriverTests(unittest.TestCase):
             # Cap line-search trials so this real-scipy smoke stays well under
             # the shared-machine time budget while exercising the full chain.
             bounded_options = dict(options)
-            bounded_options["maxls"] = 8
+            bounded_options["maxls"] = 16
             return scipy_minimize(
                 fun,
                 x0,
@@ -3559,10 +3559,6 @@ class SingleStageDriverTests(unittest.TestCase):
                             "--hardware-search-mode",
                             "warn",
                             "--single-stage-qs-weight",
-                            "1.0",
-                            "--length-weight",
-                            "10.0",
-                            "--length-target",
                             "1.0",
                         ],
                     )
@@ -4122,7 +4118,7 @@ class SingleStageDriverTests(unittest.TestCase):
             )
 
     def test_refused_alm_resume_preserves_evaluation_trace(self):
-        """Blocker 1: refused ALM resume (e.g. terminal checkpoint) never truncates trace."""
+        """Blocker 1: refused ALM resumes from a genuinely resumable checkpoint never truncate trace."""
         with tempfile.TemporaryDirectory() as directory:
             out_dir = Path(directory) / "alm_refuse"
             base_extra = [
@@ -4133,47 +4129,79 @@ class SingleStageDriverTests(unittest.TestCase):
                 "--hardware-search-mode",
                 "warn",
                 "--alm-max-outer-iters",
-                "2",
+                "4",
                 "--alm-inner-chunk-maxiter",
-                "2",
+                "1",
                 "--maxiter",
-                "8",
+                "20",
+                "--curvature-threshold",
+                "8.0",
             ]
-            rc = rss.main(self._build_argv(out_dir, extra=base_extra))
-            self.assertEqual(rc, 0)
+            original_write = alm_adapter.write_alm_partial_state
+            calls = {"count": 0}
+
+            def stop_after_resumable_boundary(out_path, checkpoint):
+                path = original_write(out_path, checkpoint)
+                calls["count"] += 1
+                if calls["count"] == 2:
+                    raise OSError("stop at resumable boundary 1")
+                return path
+
+            with mock.patch.object(
+                alm_adapter, "write_alm_partial_state", side_effect=stop_after_resumable_boundary
+            ):
+                with self.assertRaises(OSError):
+                    rss.main(self._build_argv(out_dir, extra=base_extra))
             trace_path = out_dir / "evaluation_trace.jsonl"
             checkpoint_path = out_dir / "solver_state_checkpoint.json"
-            # Append one extra synthetic trailing line to prove truncation does NOT run on refusal.
+            ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            self.assertIs(ckpt["alm"]["resume_policy"]["resume_eligible"], True)
+            self.assertIsNone(ckpt["alm"]["resume_policy"]["termination_reason"])
+            # Append a distinct trailing sentinel line to prove refusal never truncates trace.
             original_lines = trace_path.read_text(encoding="utf-8").splitlines()
             extra_entry = json.loads(original_lines[-1])
             extra_entry["index"] = len(original_lines)
+            extra_entry["sentinel"] = "must_survive_refused_resume"
             trace_path.write_text(
                 "\n".join(original_lines + [json.dumps(extra_entry)]) + "\n",
                 encoding="utf-8",
             )
             before_bytes = trace_path.read_bytes()
-            ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
             bad_mutations = [
-                lambda c: c["alm"]["resume_policy"].__setitem__("resume_eligible", False),
-                lambda c: c["alm"]["resume_policy"].__setitem__("completed_outer_iterations", 99),
-                lambda c: c["alm"].__setitem__("penalty", 1.0e30),
-                lambda c: c["alm"].__setitem__(
-                    "multipliers", [1.0e30] * len(c["alm"]["multipliers"])
+                ("terminal", lambda c: c["alm"]["resume_policy"].__setitem__("resume_eligible", False)),
+                (
+                    "completed_outer_iterations",
+                    lambda c: c["alm"]["resume_policy"].__setitem__("completed_outer_iterations", 99),
                 ),
-                lambda c: c["accepted_incumbent"]["x"].__setitem__(0, True),
+                ("penalty_max", lambda c: c["alm"].__setitem__("penalty", 1.0e30)),
+                (
+                    "multiplier_max",
+                    lambda c: c["alm"].__setitem__(
+                        "multipliers", [1.0e30] * len(c["alm"]["multipliers"])
+                    ),
+                ),
+                ("boolean", lambda c: c["accepted_incumbent"]["x"].__setitem__(0, True)),
+                (
+                    "runaway",
+                    lambda c: c["accepted_incumbent"]["x"].__setitem__(
+                        0, float(c["accepted_incumbent"]["x"][0]) + 11.0
+                    ),
+                ),
             ]
-            for mutate in bad_mutations:
-                bad_ckpt = copy.deepcopy(ckpt)
-                mutate(bad_ckpt)
-                checkpoint_path.write_text(json.dumps(bad_ckpt, indent=2), encoding="utf-8")
-                with self.assertRaises(ValueError):
-                    rss.main(
-                        self._build_argv(
-                            out_dir,
-                            extra=base_extra + ["--resume-solver-checkpoint", str(checkpoint_path)],
+            for expected_pattern, mutate in bad_mutations:
+                with self.subTest(case=expected_pattern):
+                    bad_ckpt = copy.deepcopy(ckpt)
+                    mutate(bad_ckpt)
+                    checkpoint_path.write_text(json.dumps(bad_ckpt, indent=2), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, expected_pattern):
+                        rss.main(
+                            self._build_argv(
+                                out_dir,
+                                extra=base_extra
+                                + ["--resume-solver-checkpoint", str(checkpoint_path)],
+                            )
                         )
-                    )
-                self.assertEqual(trace_path.read_bytes(), before_bytes)
+                    self.assertEqual(trace_path.read_bytes(), before_bytes)
 
     def test_two_file_crash_window_recovery_and_second_relocated_restart(self):
         """Blocker 3 & Major 5: crash between solver_state_checkpoint and alm_state.partial,

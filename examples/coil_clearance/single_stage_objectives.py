@@ -1346,7 +1346,15 @@ class SingleStageProblem:
             reject_solved=reject_solved,
             with_hard_rows=with_hard_rows,
         )
-        if evaluation is None or not math.isfinite(evaluation.value) or not np.all(np.isfinite(evaluation.grad)):
+        hard_rows_ok = self._last_hard_row_values is None or all(
+            math.isfinite(float(val)) for val in self._last_hard_row_values.values()
+        )
+        if (
+            evaluation is None
+            or not math.isfinite(evaluation.value)
+            or not np.all(np.isfinite(evaluation.grad))
+            or not hard_rows_ok
+        ):
             self.restore(entry)
             value = float("nan")
             gradient = np.full(len(self.dof_names), float("nan"))
@@ -1387,7 +1395,7 @@ class SingleStageProblem:
         thresholds = (
             dict(evaluation.thresholds) if evaluation is not None else dict(self._last_thresholds)
         )
-        if evaluation is None or not math.isfinite(evaluation.value):
+        if evaluation is None:
             self.restore(entry)
             rejection_reason = self._last_rejection_reason
             raw = alm_adapter.RawEvaluation(
@@ -1415,17 +1423,29 @@ class SingleStageProblem:
             )
             return raw
         values, grads, hard, dual = evaluation.rows
-        if not all(
-            np.all(np.isfinite(array))
-            for array in (
-                evaluation.grad,
-                evaluation.base_grad,
-                values,
-                grads,
-                hard,
-                dual,
+        thresholds_finite = all(
+            math.isfinite(float(val)) for val in thresholds.values()
+        )
+        threshold_grads_finite = all(
+            np.all(np.isfinite(arr)) for arr in evaluation.threshold_grads.values()
+        )
+        if (
+            not math.isfinite(evaluation.value)
+            or not math.isfinite(evaluation.base_value)
+            or not thresholds_finite
+            or not threshold_grads_finite
+            or not all(
+                np.all(np.isfinite(array))
+                for array in (
+                    evaluation.grad,
+                    evaluation.base_grad,
+                    values,
+                    grads,
+                    hard,
+                    dual,
+                )
             )
-        ) or not math.isfinite(evaluation.base_value):
+        ):
             self.restore(entry)
             raw = alm_adapter.RawEvaluation(
                 base_value=float("nan"),

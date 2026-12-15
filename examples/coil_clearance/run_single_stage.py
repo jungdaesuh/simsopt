@@ -3627,6 +3627,14 @@ def _initial_context(
                     raise ValueError(
                         f"realized_scales differs from alm.constraint_scales for row {row!r}"
                     )
+            if (
+                float(np.linalg.norm(resume_x0_override - resumed_accepted_x))
+                > _RUNAWAY_TRIAL_STEP_NORM
+            ):
+                raise ValueError(
+                    "alm.x exceeds the runaway trial step limit relative to "
+                    "accepted_incumbent.x"
+                )
             validation_controls = (
                 dataclasses.replace(
                     prepared.controls,
