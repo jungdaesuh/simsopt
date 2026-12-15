@@ -7,16 +7,22 @@ import json
 import os
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-simsopt_alm = pytest.importorskip("simsopt_alm")
-pytest.importorskip("simsopt_alm.measurement")
-from simsopt_alm import ALMSettings, alm_problem_physics  # noqa: E402
-from simsopt_alm.errors import UnusableEvaluation  # noqa: E402
-from simsopt_alm.policy import ALMInnerPlanView  # noqa: E402
+try:
+    import simsopt_alm
+    from simsopt_alm import ALMSettings, alm_problem_physics
+    from simsopt_alm.errors import UnusableEvaluation
+    import simsopt_alm.measurement  # noqa: F401
+    from simsopt_alm.policy import ALMInnerPlanView
+except ModuleNotFoundError as exc:
+    raise unittest.SkipTest(
+        f"requires optional simsopt-alm with simsopt_alm.measurement ({exc})"
+    ) from exc
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples" / "coil_clearance"))
 
@@ -1561,8 +1567,8 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     saved: list[dict] = []
 
     def stop_first(ckpt):
+        saved.append(alm_adapter._owned_copy(ckpt.payload))
         if int(ckpt.payload["resume_policy"]["completed_outer_iterations"]) >= 1:
-            saved.append(alm_adapter._owned_copy(ckpt.payload))
             raise _Boom("stop")
 
     with pytest.raises(_Boom):
@@ -1571,8 +1577,8 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
             controls,
             callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=stop_first),
         )
-    assert saved
-    base_payload = saved[0]
+    assert len(saved) >= 2
+    base_payload = saved[-1]
     x_res = np.array(base_payload["x"], dtype=np.float64)
 
     # Inject a best_feasible point outside tighter upper bound 0.45 while x and start lie inside.
@@ -1644,3 +1650,59 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     truncated_hist["resume_policy"]["completed_outer_iterations"] = 2
     with pytest.raises(ValueError, match="starts past outer_iteration 1"):
         alm_adapter.validate_resume(res_problem, controls, truncated_hist)
+
+    # Outer-0 initial-state invariants: moved x, positive expenditure, or wrong action must fail.
+    outer0_payload = next(
+        payload
+        for payload in saved
+        if int(payload["resume_policy"]["completed_outer_iterations"]) == 0
+    )
+    outer0_problem, _ = _problem(x0=outer0_payload["x"], base_bounds=((0.0, 5.0), (-5.0, 5.0)))
+    moved_outer0 = json.loads(json.dumps(outer0_payload))
+    moved_outer0["x"] = [float(moved_outer0["x"][0]) + 0.1, float(moved_outer0["x"][1])]
+    moved_outer0["resume_policy"]["total_inner_iterations"] = 1
+    moved_outer0_problem, _ = _problem(x0=moved_outer0["x"], base_bounds=((0.0, 5.0), (-5.0, 5.0)))
+    with pytest.raises(ValueError, match="total_inner_iterations must be 0"):
+        alm_adapter.validate_resume(moved_outer0_problem, controls, moved_outer0)
+
+    moved_only_outer0 = json.loads(json.dumps(outer0_payload))
+    moved_only_outer0["x"] = [float(moved_only_outer0["x"][0]) + 0.1, float(moved_only_outer0["x"][1])]
+    with pytest.raises(ValueError, match="projected_initial_x0"):
+        alm_adapter.validate_resume(moved_outer0_problem, controls, moved_only_outer0)
+
+    bad_action_outer0 = json.loads(json.dumps(outer0_payload))
+    bad_action_outer0["resume_policy"]["completed_action"] = "penalty_increase"
+    with pytest.raises(ValueError, match="completed_action"):
+        alm_adapter.validate_resume(outer0_problem, controls, bad_action_outer0)
+
+    # Duplicate non-continuation entries for one outer iteration (DUPHIST) must fail.
+    dup_hist = json.loads(json.dumps(base_payload))
+    final_entry = json.loads(json.dumps(dup_hist["history"][-1]))
+    dup_hist["history"] = [final_entry, json.loads(json.dumps(final_entry))]
+    dup_hist["resume_policy"]["total_inner_iterations"] = (
+        int(final_entry["inner_iterations"]) * 2
+    )
+    with pytest.raises(ValueError, match="subproblem_continue"):
+        alm_adapter.validate_resume(res_problem, controls, dup_hist)
+
+    # Exceeding per-outer continuation cap (max_subproblem_continuations + 1) or history_max_entries must fail.
+    cont_entry = json.loads(json.dumps(final_entry))
+    cont_entry["action"] = "subproblem_continue"
+    cont_entry["inner_iterations"] = 0
+    over_cont = json.loads(json.dumps(base_payload))
+    max_per_outer = int(controls.max_subproblem_continuations) + 1
+    over_cont["history"] = [json.loads(json.dumps(cont_entry)) for _ in range(max_per_outer)] + [
+        json.loads(json.dumps(final_entry))
+    ]
+    over_cont["resume_policy"]["total_inner_iterations"] = int(final_entry["inner_iterations"])
+    with pytest.raises(ValueError, match="max_subproblem_continuations"):
+        alm_adapter.validate_resume(res_problem, controls, over_cont)
+
+    cap = int(alm_adapter.history_max_entries() or 512)
+    over_cap = json.loads(json.dumps(base_payload))
+    over_cap["history"] = [json.loads(json.dumps(cont_entry)) for _ in range(cap)] + [
+        json.loads(json.dumps(final_entry))
+    ]
+    over_cap["resume_policy"]["total_inner_iterations"] = int(final_entry["inner_iterations"])
+    with pytest.raises(ValueError, match="history_max_entries"):
+        alm_adapter.validate_resume(res_problem, controls, over_cap)

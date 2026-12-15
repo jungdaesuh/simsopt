@@ -3290,12 +3290,12 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
         args, packet, loaded_keepout, device=device
     )
     if args.constraint_method == "alm":
-        alm_adapter.require_alm_available()
         if float(settings.weights["length"]) != 0.0:
             raise ValueError(
                 "--length-weight must be 0.0 with --constraint-method alm: coil length "
                 "limits are ALM rows"
             )
+        alm_adapter.require_alm_available()
     controls = _validate_alm_controls(args)
     wout_convention, wout_off_spec = _classify_run_wout(args, packet)
     off_spec_reasons = _off_spec_reasons(
@@ -3335,53 +3335,185 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                     raise ValueError(
                         "sibling alm_state.partial.json could not be parsed as JSON"
                     ) from error
-                if isinstance(sibling_alm, Mapping) and isinstance(
-                    sibling_alm.get("resume_policy"), Mapping
+                if not isinstance(sibling_alm, Mapping):
+                    raise ValueError(
+                        "sibling alm_state.partial.json must hold a JSON object"
+                    )
+                primary_alm = resume_checkpoint.get("alm")
+                if not isinstance(primary_alm, Mapping):
+                    raise ValueError("alm must be a mapping for an ALM resume")
+                primary_rp = primary_alm.get("resume_policy")
+                if not isinstance(primary_rp, Mapping):
+                    raise ValueError("alm.resume_policy must be a mapping")
+                sibling_rp = sibling_alm.get("resume_policy")
+                if not isinstance(sibling_rp, Mapping):
+                    raise ValueError(
+                        "sibling alm_state.partial.json is missing a valid resume_policy mapping"
+                    )
+                for req_key in (
+                    "completed_outer_iterations",
+                    "total_inner_iterations",
+                    "resume_eligible",
+                    "termination_reason",
                 ):
-                    primary_alm = resume_checkpoint["alm"]
-                    primary_rp = primary_alm["resume_policy"]
-                    sibling_rp = sibling_alm["resume_policy"]
+                    if req_key not in primary_rp:
+                        raise ValueError(
+                            f"alm.resume_policy is missing required key {req_key!r}"
+                        )
+                    if req_key not in sibling_rp:
+                        raise ValueError(
+                            "sibling alm_state.partial.json resume_policy is missing "
+                            f"required key {req_key!r}"
+                        )
+                primary_outer = _int_value(
+                    "alm.resume_policy.completed_outer_iterations",
+                    primary_rp["completed_outer_iterations"],
+                    0,
+                    None,
+                )
+                primary_inner = _int_value(
+                    "alm.resume_policy.total_inner_iterations",
+                    primary_rp["total_inner_iterations"],
+                    0,
+                    None,
+                )
+                sibling_outer = _int_value(
+                    "sibling alm_state.partial.json completed_outer_iterations",
+                    sibling_rp["completed_outer_iterations"],
+                    0,
+                    None,
+                )
+                sibling_inner = _int_value(
+                    "sibling alm_state.partial.json total_inner_iterations",
+                    sibling_rp["total_inner_iterations"],
+                    0,
+                    None,
+                )
+                if type(sibling_rp["resume_eligible"]) is not bool:
+                    raise ValueError(
+                        "sibling alm_state.partial.json resume_eligible must be a bool"
+                    )
+                if sibling_rp["termination_reason"] is not None and not isinstance(
+                    sibling_rp["termination_reason"], str
+                ):
+                    raise ValueError(
+                        "sibling alm_state.partial.json termination_reason must be a string or None"
+                    )
+                if primary_outer < sibling_outer:
+                    raise ValueError(
+                        "checkpoint completed_outer_iterations is behind sibling "
+                        "alm_state.partial.json"
+                    )
+                if primary_inner < sibling_inner:
+                    raise ValueError(
+                        "checkpoint total_inner_iterations is less than sibling "
+                        "alm_state.partial.json"
+                    )
+                if primary_outer == sibling_outer:
+                    if primary_alm != sibling_alm:
+                        raise ValueError(
+                            "checkpoint ALM state disagrees with sibling "
+                            "alm_state.partial.json at the same outer iteration"
+                        )
+                else:
                     if (
-                        "completed_outer_iterations" in sibling_rp
-                        and "total_inner_iterations" in sibling_rp
+                        not sibling_rp["resume_eligible"]
+                        or sibling_rp["termination_reason"] is not None
                     ):
-                        primary_outer = _int_value(
-                            "alm.resume_policy.completed_outer_iterations",
-                            primary_rp["completed_outer_iterations"],
-                            0,
-                            None,
+                        raise ValueError(
+                            "sibling alm_state.partial.json is terminal; primary checkpoint "
+                            "cannot advance past a terminal state"
                         )
-                        primary_inner = _int_value(
-                            "alm.resume_policy.total_inner_iterations",
-                            primary_rp["total_inner_iterations"],
-                            0,
-                            None,
-                        )
-                        sibling_outer = _int_value(
-                            "sibling alm_state.partial.json completed_outer_iterations",
-                            sibling_rp["completed_outer_iterations"],
-                            0,
-                            None,
-                        )
-                        sibling_inner = _int_value(
-                            "sibling alm_state.partial.json total_inner_iterations",
-                            sibling_rp["total_inner_iterations"],
-                            0,
-                            None,
-                        )
-                        if primary_inner < sibling_inner:
+                    for shared_key in (
+                        "stage",
+                        "constraint_names",
+                        "scale_rules_digest",
+                        "initial_x0",
+                        "projected_initial_x0",
+                    ):
+                        if primary_alm.get(shared_key) != sibling_alm.get(shared_key):
                             raise ValueError(
-                                "checkpoint total_inner_iterations is less than sibling "
+                                f"checkpoint ALM {shared_key} disagrees with sibling "
                                 "alm_state.partial.json"
                             )
-                        if primary_outer == sibling_outer and (
-                            primary_inner != sibling_inner
-                            or primary_alm.get("history") != sibling_alm.get("history")
-                        ):
+                    primary_penalty = _real_value("alm.penalty", primary_alm.get("penalty"))
+                    sibling_penalty = _real_value(
+                        "sibling alm_state.partial.json penalty",
+                        sibling_alm.get("penalty"),
+                    )
+                    if primary_penalty < sibling_penalty:
+                        raise ValueError(
+                            "checkpoint ALM penalty is less than sibling "
+                            "alm_state.partial.json penalty"
+                        )
+                    pri_hist = primary_alm.get("history")
+                    sib_hist = sibling_alm.get("history")
+                    if (
+                        not isinstance(pri_hist, list)
+                        or not all(isinstance(e, Mapping) for e in pri_hist)
+                        or not isinstance(sib_hist, list)
+                        or not all(isinstance(e, Mapping) for e in sib_hist)
+                    ):
+                        raise ValueError(
+                            "checkpoint and sibling alm_state.partial.json histories "
+                            "must be lists of mappings"
+                        )
+                    overlap_entries = []
+                    new_entries = []
+                    seen_new = False
+                    for idx, entry in enumerate(pri_hist):
+                        e_outer = _int_value(
+                            f"alm.history[{idx}].outer_iteration",
+                            entry.get("outer_iteration"),
+                            1,
+                            None,
+                        )
+                        _int_value(
+                            f"alm.history[{idx}].inner_iterations",
+                            entry.get("inner_iterations"),
+                            0,
+                            None,
+                        )
+                        if e_outer <= sibling_outer:
+                            if seen_new:
+                                raise ValueError(
+                                    "checkpoint ALM history outer_iteration is not non-decreasing"
+                                )
+                            overlap_entries.append(entry)
+                        else:
+                            seen_new = True
+                            new_entries.append(entry)
+                    if len(overlap_entries) > len(sib_hist):
+                        raise ValueError(
+                            "checkpoint ALM history has more entries through sibling outer "
+                            "iteration than sibling alm_state.partial.json"
+                        )
+                    if overlap_entries and (
+                        sib_hist[len(sib_hist) - len(overlap_entries) :] != overlap_entries
+                    ):
+                        raise ValueError(
+                            "checkpoint ALM overlapping history disagrees with sibling "
+                            "alm_state.partial.json"
+                        )
+                    new_inner_sum = sum(int(e["inner_iterations"]) for e in new_entries)
+                    history_cap = alm_adapter.history_max_entries()
+                    untruncated = history_cap is None or len(pri_hist) < int(history_cap)
+                    if untruncated:
+                        if len(overlap_entries) != len(sib_hist):
                             raise ValueError(
-                                "checkpoint ALM inner-iteration accounting disagrees with "
+                                "checkpoint ALM untruncated history omits entries from "
                                 "sibling alm_state.partial.json"
                             )
+                        if primary_inner != sibling_inner + new_inner_sum:
+                            raise ValueError(
+                                "checkpoint total_inner_iterations disagrees with sibling "
+                                "alm_state.partial.json plus subsequent history entries"
+                            )
+                    elif primary_inner < sibling_inner + new_inner_sum:
+                        raise ValueError(
+                            "checkpoint total_inner_iterations is less than sibling "
+                            "alm_state.partial.json plus subsequent history entries"
+                        )
     return _PreparedRun(
         args=args,
         device=device,
@@ -3872,22 +4004,28 @@ def _initial_context(
             alm_x = alm_payload.get("x")
             if not isinstance(alm_x, list):
                 raise ValueError("alm.x must be a list of floats")
-            if any(isinstance(item, (bool, np.bool_)) for item in alm_x):
-                raise ValueError("alm.x must hold real numbers, not booleans")
-            alm_x_array = np.asarray(alm_x)
-            if alm_x_array.dtype.kind not in "fiu":
-                raise ValueError(
-                    "alm.x must hold real numbers; got "
-                    f"dtype {alm_x_array.dtype}"
-                )
+            if not all(
+                isinstance(item, (int, float, np.integer, np.floating))
+                and not isinstance(item, (bool, np.bool_))
+                for item in alm_x
+            ):
+                raise ValueError("alm.x must hold real numbers, not booleans or non-numeric entries")
             resume_x0_override = _checked_dof_vector(
                 "alm.x",
-                np.asarray(alm_x_array, dtype=np.float64),
+                np.asarray(alm_x, dtype=np.float64),
                 len(problem.dof_names),
             )
             alm_init_raw = alm_payload.get("initial_x0")
             if not isinstance(alm_init_raw, list):
                 raise ValueError("alm.initial_x0 must be a list of floats")
+            if not all(
+                isinstance(item, (int, float, np.integer, np.floating))
+                and not isinstance(item, (bool, np.bool_))
+                for item in alm_init_raw
+            ):
+                raise ValueError(
+                    "alm.initial_x0 must hold real numbers, not booleans or non-numeric entries"
+                )
             alm_init_x0 = _checked_dof_vector(
                 "alm.initial_x0",
                 np.asarray(alm_init_raw, dtype=np.float64),

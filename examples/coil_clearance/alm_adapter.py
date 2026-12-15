@@ -130,6 +130,21 @@ def _require_alm_dependency(*, require_measurement: bool = True) -> None:
         )
 
 
+def alm_core_available() -> bool:
+    """Return True when the optional ``simsopt-alm`` core package is importable."""
+    return bool(_ALM_CORE_AVAILABLE)
+
+
+def alm_available() -> bool:
+    """Return True when ``simsopt-alm`` and ``simsopt_alm.measurement`` are importable."""
+    return bool(_ALM_CORE_AVAILABLE and _MEASUREMENT_AVAILABLE)
+
+
+def history_max_entries() -> int | None:
+    """Return the configured ``simsopt-alm`` history ring-buffer capacity."""
+    return ALMSettings().history_max_entries if _ALM_CORE_AVAILABLE else 512
+
+
 def require_alm_available() -> None:
     """Verify that the optional ``simsopt-alm`` dependency and measurement module are installed."""
     _require_alm_dependency(require_measurement=True)
@@ -1697,6 +1712,22 @@ def _validate_resume_loop_limits(
                         f"resume best-feasible x[{idx}] ({coord}) exceeds upper bound ({upper})"
                     )
     cap = settings.history_max_entries
+    if cap is not None and len(parsed_resume.history) > int(cap):
+        raise ValueError(
+            f"resume history length ({len(parsed_resume.history)}) exceeds "
+            f"history_max_entries ({int(cap)})"
+        )
+    max_entries_per_outer = int(settings.max_subproblem_continuations) + 1
+    counts_by_outer: dict[int, int] = {}
+    for entry in parsed_resume.history:
+        outer_it = int(entry["outer_iteration"])
+        counts_by_outer[outer_it] = counts_by_outer.get(outer_it, 0) + 1
+        if counts_by_outer[outer_it] > max_entries_per_outer:
+            raise ValueError(
+                f"resume history has {counts_by_outer[outer_it]} entries for "
+                f"outer_iteration {outer_it}, exceeding max_subproblem_continuations + 1 "
+                f"({max_entries_per_outer})"
+            )
     if snapshot.completed_outer_iterations >= 1 and (
         cap is None or len(parsed_resume.history) < int(cap)
     ):
@@ -2046,6 +2077,23 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
                 f"resume history[{idx}].effective_feasibility_tolerance must be positive"
             )
         validated_history.append(_owned_copy(dict(entry)))
+    for idx, entry in enumerate(validated_history):
+        same_next_outer = (
+            idx + 1 < len(validated_history)
+            and int(validated_history[idx + 1]["outer_iteration"]) == int(entry["outer_iteration"])
+        )
+        if same_next_outer:
+            if entry["action"] != "subproblem_continue":
+                raise ValueError(
+                    f"resume history[{idx}].action must be 'subproblem_continue' before "
+                    f"another entry for outer_iteration {entry['outer_iteration']}; "
+                    f"got {entry['action']!r}"
+                )
+        elif entry["action"] == "subproblem_continue":
+            raise ValueError(
+                f"resume history[{idx}].action cannot be 'subproblem_continue' on the "
+                f"final entry of outer_iteration {entry['outer_iteration']}"
+            )
     prior_history = tuple(validated_history)
     best_feasible = _parsed_best_feasible(resume["best_feasible"], m, n)
     stored_options = resume["inner_options"]
@@ -2063,14 +2111,37 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         raise ValueError("resume names a terminal checkpoint; it cannot be resumed")
     completed_outer = int(loop["completed_outer_iterations"])
     total_inner = int(loop["total_inner_iterations"])
-    if completed_outer == 0 and prior_history:
-        raise ValueError("resume history must be empty when completed_outer_iterations is 0")
-    if completed_outer >= 1 and not prior_history:
-        raise ValueError("resume history must not be empty when completed_outer_iterations >= 1")
-    if prior_history and int(prior_history[-1]["outer_iteration"]) != completed_outer:
-        raise ValueError(
-            "resume history last outer_iteration disagrees with completed_outer_iterations"
-        )
+    if completed_outer == 0:
+        if prior_history:
+            raise ValueError("resume history must be empty when completed_outer_iterations is 0")
+        if loop["completed_action"] != _INITIAL_ACTION:
+            raise ValueError(
+                f"resume completed_action must be {_INITIAL_ACTION!r} when "
+                f"completed_outer_iterations is 0; got {loop['completed_action']!r}"
+            )
+        if total_inner != 0:
+            raise ValueError(
+                "resume total_inner_iterations must be 0 when completed_outer_iterations is 0"
+            )
+        if not np.array_equal(x, projected_initial_x0):
+            raise ValueError(
+                "resume x must equal projected_initial_x0 when completed_outer_iterations is 0"
+            )
+        if unusable_evaluations != 0 or usable_evaluations_away_from_x0 != 0:
+            raise ValueError(
+                "resume evaluation counts must be 0 when completed_outer_iterations is 0"
+            )
+    else:
+        if not prior_history:
+            raise ValueError("resume history must not be empty when completed_outer_iterations >= 1")
+        if int(prior_history[-1]["outer_iteration"]) != completed_outer:
+            raise ValueError(
+                "resume history last outer_iteration disagrees with completed_outer_iterations"
+            )
+        if prior_history[-1]["action"] != loop["completed_action"]:
+            raise ValueError(
+                "resume history last action disagrees with resume_policy.completed_action"
+            )
     if total_inner == 0 and not np.array_equal(x, projected_initial_x0):
         raise ValueError(
             "resume total_inner_iterations cannot be 0 when x moved from projected_initial_x0"

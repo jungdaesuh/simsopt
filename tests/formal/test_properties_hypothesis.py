@@ -44,7 +44,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples" / "coil_
 
 import alm_adapter  # noqa: E402
 import constraint_table  # noqa: E402
-from simsopt_alm.errors import UnusableEvaluation  # noqa: E402
+try:
+    from simsopt_alm.errors import UnusableEvaluation  # noqa: E402
+except ModuleNotFoundError:  # pragma: no cover - optional simsopt-alm dependency
+    UnusableEvaluation = None  # type: ignore[assignment]
 from simsopt.configs.zoo import get_data  # noqa: E402
 from simsopt.geo import SurfaceXYZTensorFourier, Volume  # noqa: E402
 from simsopt.geo.boozersurface import BoozerSurface  # noqa: E402
@@ -65,6 +68,10 @@ def _circle(radius: float, z_shift: float = 0.0, n_quad: int = 24) -> CurveXYZFo
     return curve
 
 
+@pytest.mark.skipif(
+    not alm_adapter.alm_core_available(),
+    reason="requires optional simsopt-alm package",
+)
 @h_settings(max_examples=60, deadline=None)
 @given(
     g_raw=st.floats(
@@ -109,6 +116,10 @@ def test_alm_scaling_sign_soundness_and_positive_shift(g_raw, threshold, lam, mu
     assert float(terms.dual_update[0]) >= 0.0
 
 
+@pytest.mark.skipif(
+    not alm_adapter.alm_available(),
+    reason="requires optional simsopt-alm with simsopt_alm.measurement",
+)
 @h_settings(max_examples=50, deadline=None)
 @given(
     bad_value=st.one_of(
@@ -348,6 +359,10 @@ def test_constraint_table_scale_rules_digest_is_deterministic_and_sensitive():
     assert dataclasses.is_dataclass(alm_adapter.RawEvaluation)
 
 
+@pytest.mark.skipif(
+    not alm_adapter.alm_available(),
+    reason="requires optional simsopt-alm with simsopt_alm.measurement",
+)
 def test_checkpoint_atomic_write_crash_and_resume_contract_replay(tmp_path, monkeypatch):
     """Live Python replay of formalization/tla/ALMCheckpointResume.tla:
     atomic write (file + dir fsync), mid-write OSError leaving prior committed file

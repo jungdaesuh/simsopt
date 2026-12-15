@@ -60,7 +60,10 @@ def test_phr_augmented_term_c0_c1_continuity_and_live_adapter_parity():
     assert sp.simplify(sp.diff(d_inactive, g)) == 0
 
     # Cross-check exact symbolic formula against live alm_adapter.augmented_terms
-    # on active, inactive, and exact-knot points.
+    # on active, inactive, and exact-knot points when optional simsopt-alm is installed.
+    if not alm_adapter.alm_core_available():
+        del lam, mu
+        return
     row = "coil_coil_spacing"
     threshold = 0.05
     scale = threshold  # threshold-scaled row
@@ -118,7 +121,10 @@ def test_kkt_scale_invariance_and_effective_penalty_symbolic_proof():
     assert sp.simplify((lam_nn + mu_pos * g_norm) / s_pos - (lam_raw + mu_eff * g_raw)) == 0
     del s, lam_norm, mu
 
-    # Live cross-check against alm_adapter.augmented_terms at two distinct threshold scales.
+    # Live cross-check against alm_adapter.augmented_terms at two distinct threshold scales
+    # when optional simsopt-alm is installed.
+    if not alm_adapter.alm_core_available():
+        return
     row = "coil_coil_spacing"
     s1, s2 = 0.05, 0.50
     ratio = s2 / s1

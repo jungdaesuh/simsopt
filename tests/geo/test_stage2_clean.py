@@ -723,6 +723,10 @@ class CliAndValidationTests(SharedProblemsTestCase):
             with_keepout = stage2_objectives.Stage2Problem(settings)
         self.assertEqual(with_keepout.alm_row_names(), stage2_rows)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_core_available(),
+        "requires optional simsopt-alm package",
+    )
     def test_scaled_alm_gate_for_stage2(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1345,6 +1349,8 @@ class GradientTests(SharedProblemsTestCase):
         self.assertTrue(np.array_equal(problem.x, x0))
         self.assertEqual(problem.term_values(), entry_terms)
         self.assertEqual(problem._last_value, entry_value)
+        if not alm_adapter.alm_available():
+            return
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             spec = _write_spec(root, "alam_failure_spec.json")
@@ -1374,6 +1380,10 @@ class GradientTests(SharedProblemsTestCase):
             self.assertIn("rejected", str(payload["ALM_TERMINATION_REASON"]))
             self.assertIn("evaluation_rejected", str(payload["TERMINATION_MESSAGE"]))
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_recoverable_trial_reaches_real_alm_solver(self):
         problem = self.base_problem
         x0 = problem.x.copy()
@@ -1422,6 +1432,10 @@ class GradientTests(SharedProblemsTestCase):
         self.assertEqual(outcome.usable_evaluations_away_from_x0, 0)
         problem.restore(self.base_snapshot)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_row_build_code_error_propagates_and_restores(self):
         problem = self.base_problem
         x0 = problem.x.copy()
@@ -1801,6 +1815,10 @@ class FixRegressionTests(SharedProblemsTestCase):
                     initial_distance, initial_curvature
                 )
 
+    @unittest.skipUnless(
+        alm_adapter.alm_core_available(),
+        "requires optional simsopt-alm package",
+    )
     def test_live_activity_tolerances_follow_shrunk_widths(self):
         problem = self.active_problem
         x0 = problem.x.copy()
@@ -1896,6 +1914,10 @@ class FixRegressionTests(SharedProblemsTestCase):
             for name in shape_names:
                 self.assertEqual(bounds[index[name]], (None, None), name)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_seed_clipped_into_winding_surface_corridor(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2100,68 +2122,70 @@ class DriverAndResultsTests(SharedProblemsTestCase):
             self.assertEqual(payload["iterations"], 1)
             self.assertEqual(payload["TERMINATION_MESSAGE"], "spy_min")
 
-            alm_captured = {}
+            if alm_adapter.alm_available():
+                alm_captured = {}
 
-            def fake_alm(problem, controls, *, callbacks=alm_adapter.AlmCallbacks(), resume=None):
-                alm_captured["problem"] = problem
-                alm_captured["controls"] = controls
-                alm_captured["callbacks"] = callbacks
-                return SimpleNamespace(
-                    x=np.array(problem.x0, copy=True),
-                    nit=3,
-                    success=True,
-                    termination_reason="spy_alm",
-                    results_fields=lambda: {
-                        "ALM_SCHEMA_VERSION": alm_adapter.ALM_SCHEMA_VERSION,
-                        "ALM_SCALE_RULES_DIGEST": constraint_table.scale_rules_digest("stage2"),
-                        "ALM_SUCCESS": True,
-                        "ALM_CONVERGED_TO_TOLERANCES": False,
-                        "ALM_TERMINATION_REASON": "spy_alm",
-                        "ALM_OUTER_ITERATIONS": 1,
-                        "ALM_NIT": 3,
-                        "ALM_CONSTRAINT_NAMES": list(problem.row_names),
-                        "ALM_RAW_CONSTRAINT_VALUES": [],
-                        "ALM_NORMALIZED_CONSTRAINT_VALUES": [],
-                        "ALM_CONSTRAINT_SCALES": [1.0] * len(problem.row_names),
-                        "ALM_CONSTRAINT_SCALE_SOURCES": ["spy"] * len(problem.row_names),
-                        "ALM_MULTIPLIERS": [0.0] * len(problem.row_names),
-                        "ALM_PENALTY": 0.1,
-                        "ALM_RESTORED_BEST_FEASIBLE": False,
-                        "ALM_BEST_FEASIBLE_X": None,
-                        "ALM_HISTORY_LENGTH": 0,
-                    },
-                )
-
-            alm_out = root / "alm_out"
-            with self._reuse_base_problem(), mock.patch.object(
-                alm_adapter, "run_alm", side_effect=fake_alm
-            ):
-                code = run_stage2.main(
-                    _base_argv(
-                        spec,
-                        alm_out,
-                        "--filament-only",
-                        "--maxiter",
-                        "2",
-                        "--constraint-method",
-                        "alm",
+                def fake_alm(problem, controls, *, callbacks=alm_adapter.AlmCallbacks(), resume=None):
+                    alm_captured["problem"] = problem
+                    alm_captured["controls"] = controls
+                    alm_captured["callbacks"] = callbacks
+                    return SimpleNamespace(
+                        x=np.array(problem.x0, copy=True),
+                        nit=3,
+                        success=True,
+                        termination_reason="spy_alm",
+                        results_fields=lambda: {
+                            "ALM_SCHEMA_VERSION": alm_adapter.ALM_SCHEMA_VERSION,
+                            "ALM_SCALE_RULES_DIGEST": constraint_table.scale_rules_digest("stage2"),
+                            "ALM_SUCCESS": True,
+                            "ALM_CONVERGED_TO_TOLERANCES": False,
+                            "ALM_TERMINATION_REASON": "spy_alm",
+                            "ALM_OUTER_ITERATIONS": 1,
+                            "ALM_NIT": 3,
+                            "ALM_CONSTRAINT_NAMES": list(problem.row_names),
+                            "ALM_RAW_CONSTRAINT_VALUES": [],
+                            "ALM_NORMALIZED_CONSTRAINT_VALUES": [],
+                            "ALM_CONSTRAINT_SCALES": [1.0] * len(problem.row_names),
+                            "ALM_CONSTRAINT_SCALE_SOURCES": ["spy"] * len(problem.row_names),
+                            "ALM_MULTIPLIERS": [0.0] * len(problem.row_names),
+                            "ALM_PENALTY": 0.1,
+                            "ALM_RESTORED_BEST_FEASIBLE": False,
+                            "ALM_BEST_FEASIBLE_X": None,
+                            "ALM_HISTORY_LENGTH": 0,
+                        },
                     )
-                )
-            self.assertEqual(code, 0)
-            alm_problem = alm_captured["problem"]
-            self.assertIsInstance(alm_problem, alm_adapter.AlmProblem)
-            self.assertEqual(alm_problem.stage, "stage2")
-            self.assertEqual(alm_problem.row_names, self.base_problem.alm_row_names())
-            self.assertTrue(callable(alm_problem.evaluate))
-            self.assertTrue(callable(alm_problem.snapshot_state))
-            self.assertTrue(callable(alm_problem.restore_state))
-            self.assertIsNotNone(alm_captured["callbacks"].on_outer_boundary)
-            self.assertIsNotNone(alm_problem.activity_tolerances)
-            alm_payload = json.loads((alm_out / "results.json").read_text())
-            self.assertTrue(alm_payload["ALM_SUCCESS"])
-            self.assertEqual(alm_payload["ALM_NIT"], 3)
 
-            for method in ("penalty", "alm"):
+                alm_out = root / "alm_out"
+                with self._reuse_base_problem(), mock.patch.object(
+                    alm_adapter, "run_alm", side_effect=fake_alm
+                ):
+                    code = run_stage2.main(
+                        _base_argv(
+                            spec,
+                            alm_out,
+                            "--filament-only",
+                            "--maxiter",
+                            "2",
+                            "--constraint-method",
+                            "alm",
+                        )
+                    )
+                self.assertEqual(code, 0)
+                alm_problem = alm_captured["problem"]
+                self.assertIsInstance(alm_problem, alm_adapter.AlmProblem)
+                self.assertEqual(alm_problem.stage, "stage2")
+                self.assertEqual(alm_problem.row_names, self.base_problem.alm_row_names())
+                self.assertTrue(callable(alm_problem.evaluate))
+                self.assertTrue(callable(alm_problem.snapshot_state))
+                self.assertTrue(callable(alm_problem.restore_state))
+                self.assertIsNotNone(alm_captured["callbacks"].on_outer_boundary)
+                self.assertIsNotNone(alm_problem.activity_tolerances)
+                alm_payload = json.loads((alm_out / "results.json").read_text())
+                self.assertTrue(alm_payload["ALM_SUCCESS"])
+                self.assertEqual(alm_payload["ALM_NIT"], 3)
+
+            zero_methods = ("penalty", "alm") if alm_adapter.alm_available() else ("penalty",)
+            for method in zero_methods:
                 with self.subTest(method=method):
                     with self._reuse_base_problem(), mock.patch.object(
                         run_stage2, "minimize", side_effect=AssertionError("minimize called")
@@ -2186,6 +2210,10 @@ class DriverAndResultsTests(SharedProblemsTestCase):
                     self.assertIn("maxiter_budget_exhausted", zero_payload["TERMINATION_MESSAGE"])
                     self.assertEqual(zero_payload["iterations"], 0)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_every_later_trial_rejected_reports_explicit_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2295,6 +2323,8 @@ class DriverAndResultsTests(SharedProblemsTestCase):
             self.assertTrue((penalty_out / "biot_savart_opt.json").is_file())
             _assert_no_absolute_path(self, penalty)
 
+            if not alm_adapter.alm_available():
+                return
             alm_out = root / "alm"
             code = run_stage2.main(
                 _base_argv(

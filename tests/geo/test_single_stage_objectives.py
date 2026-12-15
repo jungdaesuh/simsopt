@@ -470,6 +470,10 @@ class SingleStageTests(unittest.TestCase):
         self.assertNotIn("lcfs_major_radius", edge.alm_row_names())
         self.assertIn("lcfs_minor_radius", edge.alm_row_names())
 
+    @unittest.skipUnless(
+        alm_adapter.alm_core_available(),
+        "requires optional simsopt-alm package",
+    )
     def test_equal_relative_breach_of_curvature_and_spacing(self):
         curvature_threshold = 4.0
         spacing_threshold = 0.5
@@ -1428,6 +1432,10 @@ class RealFieldTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._problem(winding_surface_free_ntor=1)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_core_available(),
+        "requires optional simsopt-alm package",
+    )
     def test_free_winding_augmented_lcfs_gradient_matches_fd(self):
         """Major 1: full ALM augmented gradient with free winding radii matches FD."""
         edge_settings = dataclasses.replace(

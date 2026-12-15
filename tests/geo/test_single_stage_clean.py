@@ -594,14 +594,15 @@ class SingleStageDriverTests(unittest.TestCase):
                 for name in names:
                     self.assertIn(name, str(caught.exception))
                 self.assertFalse(output.exists())
-        allowed_alm_args = self.parser.parse_args(
-            self._build_argv(
-                self._temp_dir() / "unused",
-                extra=["--constraint-method", "alm", "--length-weight", "0.0"],
+        if alm_adapter.alm_available():
+            allowed_alm_args = self.parser.parse_args(
+                self._build_argv(
+                    self._temp_dir() / "unused",
+                    extra=["--constraint-method", "alm", "--length-weight", "0.0"],
+                )
             )
-        )
-        prepared = rss._prepare_run(allowed_alm_args)
-        self.assertEqual(prepared.settings.weights["length"], 0.0)
+            prepared = rss._prepare_run(allowed_alm_args)
+            self.assertEqual(prepared.settings.weights["length"], 0.0)
 
     # --- Search policy -----------------------------------------------------------
 
@@ -1075,6 +1076,10 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertEqual(record["kwargs"]["options"]["maxiter"], 1)
             self.assertEqual(len(record["kwargs"]["bounds"]), len(problem.dof_names))
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_entry_calls_adapter_run_alm_module_attribute(self):
         record = {}
 
@@ -1132,6 +1137,10 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertEqual(results["ALM_SCHEMA_VERSION"], "fake_schema")
             self.assertFalse(results["OPTIMIZER_SUCCESS"])
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_accepted_budget_stop_reports_full_outcome(self):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "alm_budget"
@@ -1196,6 +1205,10 @@ class SingleStageDriverTests(unittest.TestCase):
                 expected_alm_keys,
             )
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_hard_hardware_row_violation_is_rejected_as_in_donor(self):
         trial = self.baseline_x.copy()
         trial[0] += 1.0e-5
@@ -1385,6 +1398,10 @@ class SingleStageDriverTests(unittest.TestCase):
         self.assertEqual(seen[0][1], accepted_iota)
         self.assertEqual(seen[0][2], accepted_G)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_acceptance_updates_restored_surface_state(self):
         captured = {}
         original_evaluate = sso.SingleStageProblem.evaluate_alm_raw
@@ -1499,6 +1516,10 @@ class SingleStageDriverTests(unittest.TestCase):
                 set(summary["row_values"]), set(self.problem.alm_row_names())
             )
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_runaway_trial_is_rejected_unscored(self):
         class Scored(Exception):
             pass
@@ -1602,6 +1623,10 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertIs(trace_lines[1]["surface_solve_success"], True)
             self.assertIs(trace_lines[1]["accepted"], False)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_nonfinite_evaluation_has_own_trace_reason_and_counter(self):
         original_evaluate = sso.SingleStageProblem.evaluate_alm_raw
 
@@ -1681,6 +1706,10 @@ class SingleStageDriverTests(unittest.TestCase):
             for line in trace_lines:
                 self.assertNotIn(line["rejection_reason"], ("surface_solve",))
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_warmstart_cache_survives_acceptances(self):
         extra = [
             "--constraint-method",
@@ -2288,6 +2317,10 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertFalse(os.path.isabs(payload))
             self.assertNotIn("/", payload)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_checkpoint_resume_matches_uninterrupted_run(self):
         base_extra = [
             "--constraint-method",
@@ -2487,6 +2520,10 @@ class SingleStageDriverTests(unittest.TestCase):
             self._assert_no_absolute_paths(final_checkpoint)
             self._assert_no_absolute_paths(resumed_results)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_inner_acceptance_resume_matches_uninterrupted_run(self):
         base_extra = [
             "--constraint-method",
@@ -3845,6 +3882,10 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertIn("bs_sha256", str(caught.exception))
             self.assertFalse(output.exists())
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_hard_mode_rejects_lcfs_violation_and_honors_curvature_rel_tol(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -3943,6 +3984,10 @@ class SingleStageDriverTests(unittest.TestCase):
                         self.assertIsNotNone(captured["raw0"].rejection_barrier_factor)
                         self.assertGreaterEqual(captured["raw0"].rejection_barrier_factor, 1.0)
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_nonfinite_objective_after_successful_solve_maps_to_nonfinite_evaluation(self):
         with tempfile.TemporaryDirectory() as directory:
             out_dir = Path(directory) / "nonfinite_alm"
@@ -4019,6 +4064,10 @@ class SingleStageDriverTests(unittest.TestCase):
             ]
             self.assertEqual(trace_lines[-1]["rejection_reason"], "nonfinite_evaluation")
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_restore_state_reanchors_search_accepted_x_and_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:
             out_dir = Path(directory) / "restore_reanchor"
@@ -4095,6 +4144,10 @@ class SingleStageDriverTests(unittest.TestCase):
                 observed["first_restore_on_eval"], observed["incumbent_snapshot"]
             )
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_refused_alm_resume_preserves_evaluation_trace(self):
         """Blocker 1: refused ALM resumes from a genuinely resumable checkpoint never truncate trace."""
         with tempfile.TemporaryDirectory() as directory:
@@ -4171,6 +4224,9 @@ class SingleStageDriverTests(unittest.TestCase):
                     bad_ckpt = copy.deepcopy(ckpt)
                     mutate(bad_ckpt)
                     checkpoint_path.write_text(json.dumps(bad_ckpt, indent=2), encoding="utf-8")
+                    (out_dir / "alm_state.partial.json").write_text(
+                        json.dumps(bad_ckpt["alm"], indent=2), encoding="utf-8"
+                    )
                     with self.assertRaisesRegex(ValueError, expected_pattern):
                         rss.main(
                             self._build_argv(
@@ -4237,6 +4293,9 @@ class SingleStageDriverTests(unittest.TestCase):
                 bad_hard_ckpt["accepted_incumbent"]["x"][8] = 0.135
                 hard_ckpt_path.write_text(
                     json.dumps(bad_hard_ckpt, indent=2), encoding="utf-8"
+                )
+                (hard_dir / "alm_state.partial.json").write_text(
+                    json.dumps(bad_hard_ckpt["alm"], indent=2), encoding="utf-8"
                 )
                 with self.assertRaisesRegex(ValueError, "hardware-search policy"):
                     rss.main(
@@ -4457,6 +4516,10 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertIn("nonfinite_evaluation", res_b["TERMINATION_MESSAGE"])
             self.assertNotIn("ABNORMAL", res_b["TERMINATION_MESSAGE"])
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_two_file_crash_window_recovery_and_second_relocated_restart(self):
         """Blocker 3 & Major 5: crash between solver_state_checkpoint and alm_state.partial,
         recover into a relocated folder, interrupt again, and perform a second restart."""
@@ -4653,26 +4716,30 @@ class SingleStageDriverTests(unittest.TestCase):
                     str(out_dir),
                 ]
 
-            for method, extra_method in (
+            lcfs_cases = [
                 ("penalty", ["--constraint-method", "penalty", "--maxiter", "1", "--gtol", "1e-15"]),
-                (
-                    "alm",
-                    [
-                        "--constraint-method",
+            ]
+            if alm_adapter.alm_available():
+                lcfs_cases.append(
+                    (
                         "alm",
-                        "--length-weight",
-                        "0.0",
-                        "--hardware-search-mode",
-                        "warn",
-                        "--alm-max-outer",
-                        "1",
-                        "--alm-inner-chunk-maxiter",
-                        "1",
-                        "--maxiter",
-                        "1",
-                    ],
-                ),
-            ):
+                        [
+                            "--constraint-method",
+                            "alm",
+                            "--length-weight",
+                            "0.0",
+                            "--hardware-search-mode",
+                            "warn",
+                            "--alm-max-outer",
+                            "1",
+                            "--alm-inner-chunk-maxiter",
+                            "1",
+                            "--maxiter",
+                            "1",
+                        ],
+                    )
+                )
+            for method, extra_method in lcfs_cases:
                 with self.subTest(method=method):
                     out_centered = root / f"{method}_centered"
                     self.assertEqual(
@@ -4741,6 +4808,10 @@ class SingleStageDriverTests(unittest.TestCase):
                             banana_coils[0].current.get_value(), 0.15, places=12
                         )
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_alm_resume_enforces_remaining_inner_budget_and_explicit_extension(self):
         """Finding 7: ordinary ALM restart spends only remaining inner iterations; continuation extends."""
         with tempfile.TemporaryDirectory() as directory:
@@ -5143,10 +5214,12 @@ class SingleStageDriverTests(unittest.TestCase):
                             )
                         )
 
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
     def test_r8_r9_alm_resume_hard_policy_nested_incumbent_history_and_zero_budget(self):
         """R8/R9 ALM resume guards: hard policy on accepted_incumbent, nested alm.best_feasible, coordinated budget tamper, zero-budget diagnostics."""
-        if not (alm_adapter._ALM_CORE_AVAILABLE and alm_adapter._MEASUREMENT_AVAILABLE):
-            self.skipTest("optional simsopt-alm with measurement not installed")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             alm_extra = [
@@ -5613,6 +5686,193 @@ class SingleStageDriverTests(unittest.TestCase):
                         ),
                         0,
                     )
+
+    @unittest.skipUnless(
+        alm_adapter.alm_available(),
+        "requires optional simsopt-alm with simsopt_alm.measurement",
+    )
+    def test_r12_sibling_cross_generation_and_input_error_guards(self):
+        """R12 guards: cross-generation sibling history/budget/terminal/penalty checks and ValueError on malformed fields."""
+        base_extra = [
+            "--constraint-method",
+            "alm",
+            "--length-weight",
+            "0.0",
+            "--hardware-search-mode",
+            "warn",
+            "--alm-max-outer-iters",
+            "4",
+            "--alm-inner-chunk-maxiter",
+            "2",
+            "--maxiter",
+            "4",
+            "--curvature-threshold",
+            "8.0",
+        ]
+        orig_write = alm_adapter.write_alm_partial_state
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Capture a real outer-2 primary with a genuine outer-1 sibling (crash window after outer 2).
+            run_dir = root / "crash_outer2"
+            calls = {"count": 0}
+
+            def stop_before_outer2_sibling(out_dir, chk):
+                calls["count"] += 1
+                if int(chk.payload["resume_policy"]["completed_outer_iterations"]) == 2:
+                    raise RuntimeError("crash_before_outer2_sibling")
+                return orig_write(out_dir, chk)
+
+            with mock.patch.object(
+                alm_adapter, "write_alm_partial_state", side_effect=stop_before_outer2_sibling
+            ):
+                with self.assertRaisesRegex(RuntimeError, "crash_before_outer2_sibling"):
+                    rss.main(self._build_argv(run_dir, extra=base_extra))
+
+            primary_path = run_dir / "solver_state_checkpoint.json"
+            sibling_path = run_dir / "alm_state.partial.json"
+            primary_ckpt = json.loads(primary_path.read_text(encoding="utf-8"))
+            sibling_alm = json.loads(sibling_path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                int(primary_ckpt["alm"]["resume_policy"]["completed_outer_iterations"]), 2
+            )
+            self.assertEqual(
+                int(sibling_alm["resume_policy"]["completed_outer_iterations"]), 1
+            )
+
+            # 1. Cross-generation Blocker: tampering primary's outer-1 history inner count
+            #    and total_inner_iterations must be refused against the outer-1 sibling.
+            tampered_dir = root / "tampered_cross_gen"
+            tampered_dir.mkdir()
+            (tampered_dir / "alm_state.partial.json").write_text(
+                json.dumps(sibling_alm), encoding="utf-8"
+            )
+            tampered_primary = copy.deepcopy(primary_ckpt)
+            orig_first_inner = int(tampered_primary["alm"]["history"][0]["inner_iterations"])
+            self.assertGreaterEqual(orig_first_inner, 1)
+            tampered_primary["alm"]["history"][0]["inner_iterations"] = orig_first_inner - 1
+            tampered_primary["alm"]["resume_policy"]["total_inner_iterations"] = (
+                int(tampered_primary["alm"]["resume_policy"]["total_inner_iterations"]) - 1
+            )
+            tampered_primary["remaining_inner_maxiter"] = (
+                int(tampered_primary["remaining_inner_maxiter"]) + 1
+            )
+            tampered_ckpt_path = tampered_dir / "solver_state_checkpoint.json"
+            tampered_ckpt_path.write_text(json.dumps(tampered_primary), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "overlapping history disagrees"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_tampered_cross_gen",
+                        extra=base_extra
+                        + ["--resume-solver-checkpoint", str(tampered_ckpt_path)],
+                    )
+                )
+
+            # 2. Backwards outer count (primary_outer < sibling_outer) must be refused.
+            sib_total_inner = int(sibling_alm["resume_policy"]["total_inner_iterations"])
+            backwards_dir = root / "backwards_outer"
+            backwards_dir.mkdir()
+            backwards_sib = copy.deepcopy(primary_ckpt["alm"])
+            (backwards_dir / "alm_state.partial.json").write_text(
+                json.dumps(backwards_sib), encoding="utf-8"
+            )
+            backwards_pri = copy.deepcopy(primary_ckpt)
+            backwards_pri["alm"] = copy.deepcopy(sibling_alm)
+            backwards_pri["remaining_inner_maxiter"] = max(
+                0, int(backwards_pri["runtime_inner_maxiter"]) - sib_total_inner
+            )
+            backwards_path = backwards_dir / "solver_state_checkpoint.json"
+            backwards_path.write_text(json.dumps(backwards_pri), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "behind sibling"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_backwards",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(backwards_path)],
+                    )
+                )
+
+            # 3. Same-outer terminal flip, penalty tamper, and missing sibling resume_policy refused.
+            same_dir = root / "same_outer"
+            same_dir.mkdir()
+            term_sib = copy.deepcopy(sibling_alm)
+            term_sib["resume_policy"]["resume_eligible"] = False
+            term_sib["resume_policy"]["termination_reason"] = "converged"
+            (same_dir / "alm_state.partial.json").write_text(
+                json.dumps(term_sib), encoding="utf-8"
+            )
+            same_pri = copy.deepcopy(primary_ckpt)
+            same_pri["alm"] = copy.deepcopy(sibling_alm)
+            same_pri["remaining_inner_maxiter"] = max(
+                0, int(same_pri["runtime_inner_maxiter"]) - sib_total_inner
+            )
+            same_path = same_dir / "solver_state_checkpoint.json"
+            same_path.write_text(json.dumps(same_pri), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "disagrees with sibling"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_term_flip",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(same_path)],
+                    )
+                )
+
+            pen_sib = copy.deepcopy(sibling_alm)
+            pen_sib["penalty"] = float(sibling_alm["penalty"]) * 2.0
+            (same_dir / "alm_state.partial.json").write_text(
+                json.dumps(pen_sib), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "disagrees with sibling"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_pen_tamper",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(same_path)],
+                    )
+                )
+
+            bad_sib = copy.deepcopy(sibling_alm)
+            del bad_sib["resume_policy"]
+            (same_dir / "alm_state.partial.json").write_text(
+                json.dumps(bad_sib), encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "missing a valid resume_policy"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_missing_rp",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(same_path)],
+                    )
+                )
+
+            # 4. Input-error regressions: missing completed_outer_iterations and object in initial_x0
+            #    must raise ValueError (not KeyError or TypeError).
+            (same_dir / "alm_state.partial.json").write_text(
+                json.dumps(sibling_alm), encoding="utf-8"
+            )
+            missing_outer_pri = copy.deepcopy(same_pri)
+            del missing_outer_pri["alm"]["resume_policy"]["completed_outer_iterations"]
+            missing_outer_path = same_dir / "missing_outer.json"
+            missing_outer_path.write_text(json.dumps(missing_outer_pri), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "completed_outer_iterations"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_missing_outer",
+                        extra=base_extra
+                        + ["--resume-solver-checkpoint", str(missing_outer_path)],
+                    )
+                )
+
+            obj_init_dir = root / "obj_init"
+            obj_init_dir.mkdir()
+            obj_init_pri = copy.deepcopy(primary_ckpt)
+            obj_init_pri["alm"]["initial_x0"] = [{"bad": 1}] * len(
+                obj_init_pri["alm"]["initial_x0"]
+            )
+            obj_init_path = obj_init_dir / "solver_state_checkpoint.json"
+            obj_init_path.write_text(json.dumps(obj_init_pri), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "alm.initial_x0 must hold real numbers"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_obj_init",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(obj_init_path)],
+                    )
+                )
 
 
 if __name__ == "__main__":
