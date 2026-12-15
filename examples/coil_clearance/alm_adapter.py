@@ -564,6 +564,7 @@ class RawEvaluation:
     rejected: bool
     diagnostics: Mapping[str, JSON]
     activity_tolerances: Mapping[str, float] | None = None  # replaces AlmProblem's when not None
+    rejection_barrier_factor: float | None = None  # optional >= 1.0 multiplier for rejected inner trials
 
     def __post_init__(self) -> None:
         # A non-mapping value stays as given; resolve_rows rejects it.
@@ -613,6 +614,16 @@ def _checked_raw(
         n = int(np.shape(raw.base_grad)[0]) if np.ndim(raw.base_grad) == 1 else -1
     if type(raw.rejected) is not bool:
         raise ValueError(f"raw.rejected must be a bool; got {raw.rejected!r}")
+    if raw.rejection_barrier_factor is not None:
+        if not raw.rejected:
+            raise ValueError("raw.rejection_barrier_factor requires raw.rejected=True")
+        barrier_factor = _finite_alm_value(
+            "raw.rejection_barrier_factor", raw.rejection_barrier_factor
+        )
+        if barrier_factor < 1.0:
+            raise ValueError(
+                f"raw.rejection_barrier_factor must be >= 1.0; got {raw.rejection_barrier_factor!r}"
+            )
     if not isinstance(raw.diagnostics, Mapping) or not isinstance(raw.thresholds, Mapping):
         raise ValueError("raw.diagnostics and raw.thresholds must be mappings")
     return raw, _CheckedRaw(
@@ -974,6 +985,7 @@ def _checked_problem(problem: AlmProblem) -> _CheckedProblem:
 class _Point:
     raw: RawEvaluation
     terms: AugmentedTerms
+    checked: _CheckedRaw
 
 
 def _projected_x0(x0: np.ndarray, base_bounds: tuple[tuple[float | None, float | None], ...] | None) -> np.ndarray:
@@ -1000,6 +1012,9 @@ class _Evaluator:
         self._checked = checked
         self._recent: OrderedDict[bytes, _Point] = OrderedDict()
         self._live_key: bytes | None = None
+        self._reference_usable: tuple[RawEvaluation, _CheckedRaw] | None = None
+        self._reference_cache_key: tuple[int, bytes, bytes] | None = None
+        self._reference_cache_eval: dict[str, object] | None = None
         self.unusable_evaluations = 0
         self.usable_evaluations_away_from_x0 = 0
         self.initial_x0 = np.array(checked.x0, dtype=np.float64)
@@ -1021,15 +1036,33 @@ class _Evaluator:
         self.unusable_evaluations = int(unusable_evaluations)
         self.usable_evaluations_away_from_x0 = int(usable_evaluations_away_from_x0)
 
-    def raw(self, x: np.ndarray, *, record: bool = True) -> tuple[RawEvaluation, _CheckedRaw]:
+    def set_reference(self, x: np.ndarray) -> None:
+        """Anchor rejected-trial barriers on accepted ``x``; fail closed if evicted."""
+        point = self.point(x)
+        self._reference_usable = None if point is None else (point.raw, point.checked)
+        self._reference_cache_key = None
+        self._reference_cache_eval = None
+
+    def _evaluate_raw(
+        self,
+        x: np.ndarray,
+        *,
+        record: bool = True,
+        allow_barrier_rejection: bool = False,
+    ) -> tuple[RawEvaluation, _CheckedRaw]:
         x_owned = np.array(x, dtype=np.float64)
         self._live_key = None
         raw = self._problem.evaluate(x_owned.copy())
-        self._live_key = x_owned.tobytes()
         raw, checked = _checked_raw(raw, self._checked.rows, x_owned.size)
         if raw.rejected:
             if record:
                 self.unusable_evaluations += 1
+            if (
+                allow_barrier_rejection
+                and raw.rejection_barrier_factor is not None
+                and self._reference_usable is not None
+            ):
+                return raw, checked
             raise UnusableEvaluation("the evaluation rejected this point")
         finite = math.isfinite(checked.base_value) and all(
             bool(np.all(np.isfinite(array)))
@@ -1048,9 +1081,77 @@ class _Evaluator:
             if record:
                 self.unusable_evaluations += 1
             raise UnusableEvaluation("the evaluation is not finite at this point")
+        self._live_key = x_owned.tobytes()
         if record and x_owned.tobytes() not in self._start_keys:
             self.usable_evaluations_away_from_x0 += 1
+        if self._reference_usable is None:
+            self._reference_usable = (raw, checked)
+            self._reference_cache_key = None
+            self._reference_cache_eval = None
         return raw, checked
+
+    def raw(self, x: np.ndarray, *, record: bool = True) -> tuple[RawEvaluation, _CheckedRaw]:
+        return self._evaluate_raw(x, record=record, allow_barrier_rejection=False)
+
+    def _barrier_evaluation(
+        self,
+        raw: RawEvaluation,
+        multipliers: object,
+        penalty: object,
+    ) -> dict[str, object]:
+        """Build a finite rejected-trial dict anchored at the current accepted point."""
+        if self._reference_usable is None or raw.rejection_barrier_factor is None:
+            raise UnusableEvaluation("the evaluation rejected this point")
+        ref_raw, ref_checked = self._reference_usable
+        m_bytes = np.asarray(multipliers, dtype=np.float64).tobytes()
+        p_bytes = np.asarray(penalty, dtype=np.float64).tobytes()
+        cache_key = (id(ref_raw), m_bytes, p_bytes)
+        if self._reference_cache_key == cache_key and self._reference_cache_eval is not None:
+            ref_eval = self._reference_cache_eval
+        else:
+            ref_activity_tolerances = (
+                ref_raw.activity_tolerances
+                if ref_raw.activity_tolerances is not None
+                else self._problem.activity_tolerances
+            )
+            _ref_terms, ref_eval = _augmented(
+                ref_raw,
+                self._checked.stage,
+                multipliers,
+                penalty,
+                ref_activity_tolerances,
+                checked=ref_checked,
+            )
+            self._reference_cache_key = cache_key
+            self._reference_cache_eval = ref_eval
+        ref_total = float(ref_eval["total"])
+        barrier_total = float(
+            ref_total + max(abs(ref_total), 1.0) * float(raw.rejection_barrier_factor)
+        )
+        if not math.isfinite(barrier_total):
+            raise UnusableEvaluation("the rejection barrier overflowed")
+        barrier = {
+            key: (
+                value.copy()
+                if isinstance(value, np.ndarray)
+                else [item.copy() if isinstance(item, np.ndarray) else item for item in value]
+                if isinstance(value, list)
+                else value
+            )
+            for key, value in ref_eval.items()
+        }
+        barrier["total"] = barrier_total
+        barrier["grad"] = np.array(ref_eval["grad"], dtype=np.float64, copy=True)
+        barrier["search_step_success"] = False
+        barrier["coil_clearance_diagnostics"] = _owned_copy(raw.diagnostics)
+        return barrier
+
+    def _store_point(self, x: np.ndarray, raw: RawEvaluation, terms: AugmentedTerms, checked: _CheckedRaw) -> None:
+        key = np.asarray(x, dtype=np.float64).tobytes()
+        self._recent[key] = _Point(raw, terms, checked)
+        self._recent.move_to_end(key)
+        while len(self._recent) > _RECENT_POINTS:
+            self._recent.popitem(last=False)
 
     def augmented(
         self, x: np.ndarray, multipliers: object, penalty: object
@@ -1064,17 +1165,25 @@ class _Evaluator:
         terms, evaluation = _augmented(
             raw, self._checked.stage, multipliers, penalty, activity_tolerances, checked=checked
         )
-        key = np.asarray(x, dtype=np.float64).tobytes()
-        self._recent[key] = _Point(raw, terms)
-        self._recent.move_to_end(key)
-        while len(self._recent) > _RECENT_POINTS:
-            self._recent.popitem(last=False)
+        self._store_point(x, raw, terms, checked)
         return terms, evaluation
 
     def __call__(
         self, x: np.ndarray, multipliers: np.ndarray, penalty: float | np.ndarray
     ) -> dict[str, object]:
-        return self.augmented(x, multipliers, penalty)[1]
+        raw, checked = self._evaluate_raw(x, record=True, allow_barrier_rejection=True)
+        if raw.rejected:
+            return self._barrier_evaluation(raw, multipliers, penalty)
+        activity_tolerances = (
+            raw.activity_tolerances
+            if raw.activity_tolerances is not None
+            else self._problem.activity_tolerances
+        )
+        terms, evaluation = _augmented(
+            raw, self._checked.stage, multipliers, penalty, activity_tolerances, checked=checked
+        )
+        self._store_point(x, raw, terms, checked)
+        return evaluation
 
     def point(self, x: np.ndarray) -> _Point | None:
         return self._recent.get(np.asarray(x, dtype=np.float64).tobytes())
@@ -1190,11 +1299,13 @@ class _Run:
 
     def on_step(self, event: ALMOuterStepEvent) -> None:
         self.recorder.record(event)
+        self.evaluator.set_reference(event.after.x)
         best = event.after.best_feasible
         if best is not None:
             self.best_feasible_x = _read_only(best.x)
 
     def on_accepted(self, x: np.ndarray) -> None:
+        self.evaluator.set_reference(x)
         if self.callbacks.on_accepted is not None:
             point = self.evaluator.point(x)
             if point is None:

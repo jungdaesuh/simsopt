@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import dataclasses
 import json
 import sys
 import tempfile
@@ -1072,6 +1073,220 @@ def test_write_alm_partial_state_rejects_a_missing_folder():
     with tempfile.TemporaryDirectory() as directory:
         with pytest.raises(ValueError, match="out_dir"):
             alm_adapter.write_alm_partial_state(Path(directory) / "absent", alm_adapter.AlmCheckpoint(payload={}))
+
+
+@pytest.mark.parametrize(
+    "rejected, factor, message",
+    [
+        (False, 1.0, "requires raw.rejected=True"),
+        (True, 0.5, ">= 1.0"),
+        (True, True, "real number"),
+        (True, np.bool_(True), "real number"),
+        (True, float("nan"), "finite"),
+        (True, float("inf"), "finite"),
+    ],
+)
+def test_rejection_barrier_factor_validation(rejected, factor, message):
+    problem, _dofs = _problem()
+    base_eval = problem.evaluate
+
+    def bad_eval(x):
+        raw = base_eval(x)
+        return dataclasses.replace(raw, rejected=rejected, rejection_barrier_factor=factor)
+
+    with pytest.raises(ValueError, match=message):
+        alm_adapter.run_alm(_replace(problem, evaluate=bad_eval), _controls())
+
+
+def test_rejected_x0_with_barrier_factor_still_raises_unusable():
+    problem, _dofs = _problem()
+    base_eval = problem.evaluate
+
+    def reject_start(x):
+        raw = base_eval(x)
+        return dataclasses.replace(raw, rejected=True, rejection_barrier_factor=2.5)
+
+    with pytest.raises(UnusableEvaluation):
+        alm_adapter.run_alm(_replace(problem, evaluate=reject_start), _controls())
+
+
+def test_rejected_trial_with_barrier_factor_returns_sloped_finite_dict_and_reanchors(monkeypatch):
+    x0 = np.array([3.0, 2.0])
+    problem, _dofs = _problem(x0)
+    base_eval = problem.evaluate
+
+    def eval_with_barrier(x):
+        raw = base_eval(x)
+        if not np.array_equal(x, x0):
+            factor = float(1.0 + np.linalg.norm(x - x0) / 0.02)
+            return dataclasses.replace(
+                raw,
+                base_value=float("nan"),
+                base_grad=np.full(2, float("nan")),
+                values=np.full(1, float("nan")),
+                grads=np.full((1, 2), float("nan")),
+                hard_values=np.full(1, float("nan")),
+                dual_update_values=np.full(1, float("nan")),
+                rejected=True,
+                diagnostics={"rejected_reason": "surface_solve"},
+                rejection_barrier_factor=factor,
+            )
+        return raw
+
+    observed_barriers = []
+    real_minimize = simsopt_alm.minimize_alm
+
+    def spy_minimize(x_init, names, evaluate_problem, settings, inner_options, **kwargs):
+        def wrapped_eval(x, multipliers, penalty):
+            result = evaluate_problem(x, multipliers, penalty)
+            if result.get("search_step_success") is False:
+                observed_barriers.append((np.array(x, copy=True), dict(result), np.array(multipliers, copy=True), float(penalty)))
+                assert kwargs["snapshot_inner_state_fn"](x) is None
+            return result
+
+        return real_minimize(x_init, names, wrapped_eval, settings, inner_options, **kwargs)
+
+    monkeypatch.setattr(simsopt_alm, "minimize_alm", spy_minimize)
+    outcome = alm_adapter.run_alm(
+        _replace(problem, evaluate=eval_with_barrier),
+        dataclasses.replace(_controls(), max_outer_iterations=2),
+    )
+    assert outcome.termination_reason == "every_trial_rejected"
+    assert outcome.unusable_evaluations > 0
+    assert observed_barriers, "expected finite barrier dicts to reach minimize_alm"
+    trial_x, barrier, multipliers, penalty = observed_barriers[0]
+    ref_terms = alm_adapter.augmented_terms(base_eval(x0), "single_stage", multipliers, penalty)
+    expected_factor = float(1.0 + np.linalg.norm(trial_x - x0) / 0.02)
+    expected_total = float(ref_terms.total + max(abs(ref_terms.total), 1.0) * expected_factor)
+    assert barrier["search_step_success"] is False
+    assert not barrier.get("nonfinite_evaluation", False)
+    assert barrier["total"] == pytest.approx(expected_total, rel=0.0, abs=1e-12)
+    assert np.array_equal(barrier["grad"], ref_terms.grad)
+    assert barrier["coil_clearance_diagnostics"] == {"rejected_reason": "surface_solve"}
+
+
+def test_sloped_barrier_changes_lbfgsb_backtracking_vs_flat_unusable():
+    x0 = np.array([0.5, 2.0])
+    problem_flat, _ = _problem(x0, reject_if=lambda x: np.linalg.norm(x - x0) > 0.15)
+    base_eval = problem_flat.evaluate
+    sloped_trials = []
+    flat_trials = []
+
+    def eval_flat(x):
+        flat_trials.append(np.array(x, copy=True))
+        return base_eval(x)
+
+    def eval_sloped(x):
+        sloped_trials.append(np.array(x, copy=True))
+        raw = base_eval(x)
+        if raw.rejected:
+            return dataclasses.replace(
+                raw,
+                rejection_barrier_factor=float(1.0 + np.linalg.norm(x - x0) / 0.02),
+            )
+        return raw
+
+    controls = dataclasses.replace(_controls(), max_outer_iterations=1, trust_radius_init=0.5)
+    alm_adapter.run_alm(_replace(problem_flat, evaluate=eval_flat), controls)
+    out_sloped = alm_adapter.run_alm(_replace(problem_flat, evaluate=eval_sloped), controls)
+    assert out_sloped.unusable_evaluations > 0
+    assert len(sloped_trials) >= 3 and len(flat_trials) >= 3
+    # The first rejected trial is the same; the very next backtracked trial differs.
+    first_diff = next(
+        (
+            (a, b)
+            for a, b in zip(flat_trials, sloped_trials)
+            if not np.allclose(a, b, rtol=0.0, atol=1e-12)
+        ),
+        None,
+    )
+    assert first_diff is not None, "sloped barrier should produce a different backtracked trial than flat unusable"
+
+
+def test_barrier_reanchors_after_acceptance_and_multiplier_update_and_overflow(monkeypatch):
+    x0 = np.array([0.2, 2.0])
+    problem, _dofs = _problem(x0)
+    base_eval = problem.evaluate
+    accepted_points = []
+    round2_rejected = []
+    reject_round2 = {"active": False, "overflow": False}
+
+    def eval_fn(x):
+        raw = base_eval(x)
+        if reject_round2["active"] and accepted_points and not np.array_equal(x, accepted_points[-1]):
+            factor = 1e308 if reject_round2["overflow"] else float(
+                1.0 + np.linalg.norm(x - accepted_points[-1]) / 0.02
+            )
+            return dataclasses.replace(
+                raw,
+                base_value=float("nan"),
+                base_grad=np.full(2, float("nan")),
+                values=np.full(1, float("nan")),
+                grads=np.full((1, 2), float("nan")),
+                hard_values=np.full(1, float("nan")),
+                dual_update_values=np.full(1, float("nan")),
+                rejected=True,
+                diagnostics={"rejected_reason": "surface_solve"},
+                rejection_barrier_factor=factor,
+            )
+        return raw
+
+    real_minimize = simsopt_alm.minimize_alm
+
+    def spy_minimize(x_init, names, evaluate_problem, settings, inner_options, **kwargs):
+        def wrapped_eval(x, multipliers, penalty):
+            result = evaluate_problem(x, multipliers, penalty)
+            if result.get("search_step_success") is False:
+                round2_rejected.append(
+                    (
+                        np.array(x, copy=True),
+                        dict(result),
+                        np.array(multipliers, copy=True),
+                        float(penalty),
+                        np.array(accepted_points[-1], copy=True),
+                    )
+                )
+            return result
+
+        return real_minimize(x_init, names, wrapped_eval, settings, inner_options, **kwargs)
+
+    def on_accepted(x, _terms):
+        accepted_points.append(np.array(x, copy=True))
+
+    def on_boundary(checkpoint):
+        if checkpoint.payload["resume_policy"]["completed_outer_iterations"] >= 1:
+            reject_round2["active"] = True
+
+    monkeypatch.setattr(simsopt_alm, "minimize_alm", spy_minimize)
+    controls = dataclasses.replace(_controls(), max_outer_iterations=2, inner_chunk_maxiter=2)
+    alm_adapter.run_alm(
+        _replace(problem, evaluate=eval_fn),
+        controls,
+        callbacks=alm_adapter.AlmCallbacks(on_accepted=on_accepted, on_outer_boundary=on_boundary),
+    )
+    assert accepted_points and not np.array_equal(accepted_points[-1], x0)
+    assert round2_rejected, "expected a round-2 rejected trial after acceptance + outer update"
+    trial_x, barrier, multipliers, penalty, anchor_x = round2_rejected[0]
+    ref_terms = alm_adapter.augmented_terms(base_eval(anchor_x), "single_stage", multipliers, penalty)
+    x0_terms = alm_adapter.augmented_terms(base_eval(x0), "single_stage", multipliers, penalty)
+    expected_factor = float(1.0 + np.linalg.norm(trial_x - anchor_x) / 0.02)
+    expected_total = float(ref_terms.total + max(abs(ref_terms.total), 1.0) * expected_factor)
+    assert barrier["total"] == pytest.approx(expected_total, rel=0.0, abs=1e-12)
+    assert np.array_equal(barrier["grad"], ref_terms.grad)
+    assert not np.allclose(barrier["grad"], x0_terms.grad)
+
+    # Overflowing barrier falls back cleanly to UnusableEvaluation rather than returning inf.
+    reject_round2["active"] = False
+    reject_round2["overflow"] = True
+    accepted_points.clear()
+    round2_rejected.clear()
+    outcome_overflow = alm_adapter.run_alm(
+        _replace(problem, evaluate=eval_fn),
+        controls,
+        callbacks=alm_adapter.AlmCallbacks(on_accepted=on_accepted, on_outer_boundary=on_boundary),
+    )
+    assert outcome_overflow.unusable_evaluations > 0
+    assert not round2_rejected, "overflowing barrier must raise UnusableEvaluation, not return inf"
 
 
 # --- Import rules --------------------------------------------------------------------
