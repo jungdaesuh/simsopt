@@ -230,6 +230,16 @@ def _realized_cws_winding_radii(curves: Sequence[Curve]) -> tuple[float, float] 
     return float(surf.get_rc(0, 0)), float(surf.get_rc(1, 0))
 
 
+def winding_r0_frame_derivative(
+    curves: Sequence[Curve], frame_partial: float
+) -> Derivative | None:
+    """Explicit ``rc(0,0)`` winding-surface derivative for a moving poloidal frame."""
+    master_surf = _master_cws_surf(curves)
+    if master_surf is None:
+        return None
+    return _winding_r0_frame_derivative(master_surf, frame_partial)
+
+
 def live_winding_r0(curves: Sequence[Curve], fallback: float) -> float:
     """Live winding major radius ``surf.get_rc(0, 0)``, else ``fallback``.
 

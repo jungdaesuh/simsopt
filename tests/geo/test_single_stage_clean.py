@@ -33,6 +33,7 @@ import single_stage_objectives as sso  # noqa: E402
 from simsopt.field import BiotSavart, Coil, Current  # noqa: E402
 from simsopt.geo import SurfaceRZFourier, SurfaceXYZTensorFourier, Volume  # noqa: E402
 from simsopt.geo.boozersurface import CHORD_NEWTON_ABORT_REASONS, BoozerSurface  # noqa: E402
+from simsopt.geo.curvecwsfourier import CurveCWSFourierCPP  # noqa: E402
 from simsopt.geo.curvexyzfourier import CurveXYZFourier  # noqa: E402
 
 WOUT = Path(__file__).resolve().parents[1] / "test_files" / "wout_LandremanPaul2021_QA_lowres.nc"
@@ -119,8 +120,8 @@ def _build_packet_objects():
             ),
         ]
     )
-    phis = np.linspace(0.0, 1.0, 6, endpoint=False)
-    thetas = np.linspace(0.0, 1.0, 6, endpoint=False)
+    phis = np.linspace(0.0, 1.0, 9, endpoint=False)
+    thetas = np.linspace(0.0, 1.0, 9, endpoint=False)
     rz = SurfaceRZFourier(
         nfp=1,
         stellsym=True,
@@ -304,9 +305,9 @@ class SingleStageDriverTests(unittest.TestCase):
             "--resume-surface-path",
             str(cls.packet.surface_path),
             "--nphi",
-            "8",
+            "9",
             "--ntheta",
-            "8",
+            "9",
             "--mpol",
             "2",
             "--ntor",
@@ -4115,6 +4116,171 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertIs(
                 observed["first_restore_on_eval"], observed["incumbent_snapshot"]
             )
+
+    def test_refused_alm_resume_preserves_evaluation_trace(self):
+        """Blocker 1: refused ALM resume (e.g. terminal checkpoint) never truncates trace."""
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "alm_refuse"
+            base_extra = [
+                "--constraint-method",
+                "alm",
+                "--length-weight",
+                "0",
+                "--hardware-search-mode",
+                "warn",
+                "--alm-max-outer-iters",
+                "2",
+                "--alm-inner-chunk-maxiter",
+                "2",
+                "--maxiter",
+                "8",
+            ]
+            rc = rss.main(self._build_argv(out_dir, extra=base_extra))
+            self.assertEqual(rc, 0)
+            trace_path = out_dir / "evaluation_trace.jsonl"
+            checkpoint_path = out_dir / "solver_state_checkpoint.json"
+            # Append one extra synthetic trailing line to prove truncation does NOT run on refusal.
+            original_lines = trace_path.read_text(encoding="utf-8").splitlines()
+            extra_entry = json.loads(original_lines[-1])
+            extra_entry["index"] = len(original_lines)
+            trace_path.write_text(
+                "\n".join(original_lines + [json.dumps(extra_entry)]) + "\n",
+                encoding="utf-8",
+            )
+            before_bytes = trace_path.read_bytes()
+            ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
+            ckpt["alm"]["resume_policy"]["resume_eligible"] = False
+            checkpoint_path.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                rss.main(
+                    self._build_argv(
+                        out_dir,
+                        extra=base_extra + ["--resume-solver-checkpoint", str(checkpoint_path)],
+                    )
+                )
+            self.assertEqual(trace_path.read_bytes(), before_bytes)
+
+    def test_two_file_crash_window_recovery_and_second_relocated_restart(self):
+        """Blocker 3 & Major 5: crash between solver_state_checkpoint and alm_state.partial,
+        recover into a relocated folder, interrupt again, and perform a second restart."""
+        base_extra = [
+            "--constraint-method",
+            "alm",
+            "--length-weight",
+            "0",
+            "--hardware-search-mode",
+            "warn",
+            "--alm-max-outer-iters",
+            "4",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--maxiter",
+            "20",
+            "--curvature-threshold",
+            "8.0",
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run1_dir = root / "run1"
+            original_write_alm = alm_adapter.write_alm_partial_state
+            calls = {"count": 0}
+
+            def crash_between_files(out_dir, checkpoint):
+                calls["count"] += 1
+                if calls["count"] == 2:
+                    # Crash BEFORE writing gen-1 alm_state.partial.json;
+                    # solver_state_checkpoint.json ALREADY holds gen 1!
+                    raise OSError("simulated crash in two-file publication window")
+                return original_write_alm(out_dir, checkpoint)
+
+            with mock.patch.object(
+                alm_adapter, "write_alm_partial_state", side_effect=crash_between_files
+            ):
+                with self.assertRaises(OSError):
+                    rss.main(self._build_argv(run1_dir, extra=base_extra))
+
+            primary_ckpt = json.loads(
+                (run1_dir / "solver_state_checkpoint.json").read_text(encoding="utf-8")
+            )
+            secondary_ckpt = json.loads(
+                (run1_dir / "alm_state.partial.json").read_text(encoding="utf-8")
+            )
+            primary_gen = int(
+                primary_ckpt["alm"]["resume_policy"]["completed_outer_iterations"]
+            )
+            secondary_gen = int(
+                secondary_ckpt["resume_policy"]["completed_outer_iterations"]
+            )
+            self.assertGreater(primary_gen, secondary_gen)
+
+            # First restart into a NEW relocated folder, interrupting after one more boundary.
+            reloc_dir = root / "relocated"
+            reloc_calls = {"count": 0}
+
+            def stop_reloc(out_dir, checkpoint):
+                path = original_write_alm(out_dir, checkpoint)
+                reloc_calls["count"] += 1
+                if reloc_calls["count"] == 1:
+                    raise OSError("simulated second crash in relocated folder")
+                return path
+
+            with mock.patch.object(
+                alm_adapter, "write_alm_partial_state", side_effect=stop_reloc
+            ):
+                with self.assertRaises(OSError):
+                    rss.main(
+                        self._build_argv(
+                            reloc_dir,
+                            extra=base_extra
+                            + [
+                                "--resume-solver-checkpoint",
+                                str(run1_dir / "solver_state_checkpoint.json"),
+                            ],
+                        )
+                    )
+            reloc_trace_lines = [
+                json.loads(line)
+                for line in (reloc_dir / "evaluation_trace.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(reloc_trace_lines)
+            self.assertEqual(
+                reloc_trace_lines[0]["index"], int(primary_ckpt["trace_next_index"])
+            )
+            self.assertGreater(reloc_trace_lines[0]["index"], 0)
+
+            # Second restart inside the SAME relocated folder must succeed cleanly!
+            rc = rss.main(
+                self._build_argv(
+                    reloc_dir,
+                    extra=base_extra
+                    + [
+                        "--resume-solver-checkpoint",
+                        str(reloc_dir / "solver_state_checkpoint.json"),
+                    ],
+                )
+            )
+            self.assertEqual(rc, 0)
+
+    def test_saved_packet_reflects_live_winding_surface_radius(self):
+        """Major 6: outgoing packet metadata uses live winding surface rc(0,0)."""
+        surf = SurfaceRZFourier(nfp=1, stellsym=True, mpol=1, ntor=0)
+        surf.set_rc(0, 0, 3.02)
+        surf.set_rc(1, 0, 0.55)
+        surf.set_zs(1, 0, 0.55)
+        cws = CurveCWSFourierCPP(32, 2, surf, G=0, H=0)
+        original_curves = self.problem._banana_curves
+        self.problem._banana_curves = (cws,)
+        try:
+            fields = rss._packet_fields_for_write(self.prepared, self.problem)
+        finally:
+            self.problem._banana_curves = original_curves
+        self.assertAlmostEqual(fields.winding_r0_coefficient_m, 3.02, places=9)
+        self.assertAlmostEqual(fields.winding_major_radius_m, float(surf.major_radius()), places=9)
+        self.assertAlmostEqual(fields.winding_minor_radius_m, float(surf.minor_radius()), places=9)
+        self.assertAlmostEqual(fields.banana_surf_radius_m, float(surf.minor_radius()), places=9)
 
 
 if __name__ == "__main__":

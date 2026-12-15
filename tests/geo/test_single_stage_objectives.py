@@ -1419,6 +1419,163 @@ class RealFieldTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._problem(winding_surface_free_ntor=1)
 
+    def test_free_winding_augmented_lcfs_gradient_matches_fd(self):
+        """Major 1: full ALM augmented gradient with free winding radii matches FD."""
+        edge_settings = dataclasses.replace(
+            self._centered_settings,
+            lcfs_constraint_mode="edge_envelope",
+            winding_surface_free=sso.WindingSurfaceFreedom(
+                mpol=0, ntor=0, r0=True, minor=True
+            ),
+        )
+        problem = sso.build_single_stage_problem(self.packet, WOUT, edge_settings)
+        x0 = problem.x.copy()
+        raw0 = problem.evaluate_alm_raw(x0)
+        self.assertFalse(raw0.rejected)
+        self.assertIn("lcfs_inboard_edge", raw0.threshold_grads)
+        lam = np.full(len(raw0.row_names), 0.25, dtype=float)
+        mu = 2.0
+        terms0 = alm_adapter.augmented_terms(raw0, "single_stage", lam, mu)
+        r0_idx = next(i for i, name in enumerate(problem.dof_names) if name.endswith(":rc(0,0)"))
+        a_idx = next(i for i, name in enumerate(problem.dof_names) if name.endswith(":rc(1,0)"))
+        for idx in (r0_idx, a_idx):
+            errors = []
+            for h in (1.0e-5, 5.0e-6, 2.5e-6):
+                xp, xm = x0.copy(), x0.copy()
+                xp[idx] += h
+                xm[idx] -= h
+                tp = alm_adapter.augmented_terms(
+                    problem.evaluate_alm_raw(xp), "single_stage", lam, mu
+                ).total
+                tm = alm_adapter.augmented_terms(
+                    problem.evaluate_alm_raw(xm), "single_stage", lam, mu
+                ).total
+                fd = (tp - tm) / (2.0 * h)
+                errors.append(abs(float(terms0.grad[idx]) - fd))
+            self.assertLess(errors[-1], 1.0e-5)
+
+    def test_moving_poloidal_frame_gradient_matches_fd(self):
+        """Major 2: freeing rc(0,0) includes explicit poloidal-frame derivative."""
+        surf = SurfaceRZFourier(nfp=1, stellsym=True, mpol=1, ntor=0)
+        surf.set_rc(0, 0, 3.0)
+        surf.set_rc(1, 0, 0.5)
+        surf.set_zs(1, 0, 0.5)
+        surf.fix_all()
+        curve = CurveCWSFourierCPP(64, 3, surf, G=0, H=0)
+        curve.x = np.concatenate(
+            (
+                np.zeros(4),
+                np.array([0.2, 0.0, 0.0]),
+                np.array([0.5, 0.2, 0.0, 0.0]),
+                np.zeros(3),
+            )
+        )
+        curve.fix_all()
+        surf.unfix("rc(0,0)")
+
+        # Pure radial shift of circular winding torus leaves inboard poloidal angles invariant -> d/d(rc(0,0)) == 0.
+        pol = coil_terms.PoloidalExtent(curve, 3.0, 0.25)
+        grad_pol = float(pol.dJ(partials=True)(surf)[0])
+        h = 1.0e-6
+        surf.set_rc(0, 0, 3.0 + h)
+        jp = pol.J()
+        surf.set_rc(0, 0, 3.0 - h)
+        jm = pol.J()
+        surf.set_rc(0, 0, 3.0)
+        self.assertAlmostEqual(grad_pol, (jp - jm) / (2.0 * h), places=6)
+
+        _sv, grad_smooth, _hv = coil_terms.smooth_max_poloidal_extent_signed_constraint(
+            curve, 3.0, 0.25, 0.05, surf, live_winding_frame=True
+        )
+        surf.set_rc(0, 0, 3.0 + h)
+        sp, _, _ = coil_terms.smooth_max_poloidal_extent_signed_constraint(
+            curve, 3.0, 0.25, 0.05, surf, live_winding_frame=True
+        )
+        surf.set_rc(0, 0, 3.0 - h)
+        sm, _, _ = coil_terms.smooth_max_poloidal_extent_signed_constraint(
+            curve, 3.0, 0.25, 0.05, surf, live_winding_frame=True
+        )
+        surf.set_rc(0, 0, 3.0)
+        self.assertAlmostEqual(float(grad_smooth[0]), (sp - sm) / (2.0 * h), places=6)
+        self.assertAlmostEqual(float(grad_smooth[0]), 0.0, places=6)
+
+    def test_hard_poloidal_and_self_intersect_independent_of_smooth_argmax(self):
+        """Major 3: hard/dual reductions take max(hard) independently of smooth argmax."""
+        problem, _settings_value = self._problem()
+        x0 = problem.x.copy()
+        fake_poloidal = [
+            (0.17844, np.zeros(len(problem.dof_names)), -0.02),
+            (0.11509, np.zeros(len(problem.dof_names)), +0.01),
+        ]
+        fake_self = [
+            (0.08, np.zeros(len(problem.dof_names)), -0.005),
+            (0.04, np.zeros(len(problem.dof_names)), +0.003),
+        ]
+        pol_iter = iter(fake_poloidal * 2)
+        self_iter = iter(fake_self * 2)
+        orig_curves = problem._banana_curves
+        problem._banana_curves = [orig_curves[0], orig_curves[0]]
+        try:
+            with (
+                mock.patch.object(
+                    coil_terms,
+                    "smooth_max_poloidal_extent_signed_constraint",
+                    side_effect=lambda *_a, **_kw: next(pol_iter),
+                ),
+                mock.patch.object(
+                    sso,
+                    "_self_intersect_signed_row",
+                    side_effect=lambda *_a, **_kw: next(self_iter),
+                ),
+            ):
+                raw = problem.evaluate_alm_raw(x0)
+        finally:
+            problem._banana_curves = orig_curves
+        idx_p = raw.row_names.index("poloidal_extent")
+        idx_s = raw.row_names.index("self_intersect")
+        self.assertAlmostEqual(float(raw.values[idx_p]), 0.17844)
+        self.assertAlmostEqual(float(raw.hard_values[idx_p]), 0.01)
+        self.assertAlmostEqual(float(raw.dual_update_values[idx_p]), 0.01)
+        self.assertAlmostEqual(float(raw.values[idx_s]), 0.08)
+        self.assertAlmostEqual(float(raw.hard_values[idx_s]), 0.003)
+        self.assertAlmostEqual(float(raw.dual_update_values[idx_s]), 0.003)
+
+    def test_rejected_public_evaluations_restore_coils_and_surface(self):
+        """Major 4: rejected public value_and_grad and evaluate_alm_raw restore full state."""
+        problem, _settings_value = self._problem()
+        x0 = problem.x.copy()
+        problem.value_and_grad(x0)
+        surf_before = problem.boozer_surface.surface.get_dofs().copy()
+        displaced = x0 + 0.01
+        val, _grad = problem.value_and_grad(
+            displaced, reject_solved=lambda _x: "forced_reject"
+        )
+        self.assertTrue(math.isnan(val))
+        self.assertTrue(np.array_equal(problem.x, x0))
+        self.assertTrue(
+            np.array_equal(problem.boozer_surface.surface.get_dofs(), surf_before)
+        )
+        raw = problem.evaluate_alm_raw(
+            displaced, reject_solved=lambda _x: "forced_reject"
+        )
+        self.assertTrue(raw.rejected)
+        self.assertTrue(np.array_equal(problem.x, x0))
+        self.assertTrue(
+            np.array_equal(problem.boozer_surface.surface.get_dofs(), surf_before)
+        )
+
+    def test_requested_resolution_controls_applied_to_surface(self):
+        """Major 7: settings (nphi, ntheta, mpol, ntor) construct the requested grid/modes."""
+        resized_settings = dataclasses.replace(
+            self._centered_settings, nphi=16, ntheta=17, mpol=4, ntor=5
+        )
+        problem = sso.build_single_stage_problem(self.packet, WOUT, resized_settings)
+        surf = problem.boozer_surface.surface
+        self.assertEqual(len(surf.quadpoints_phi), 16)
+        self.assertEqual(len(surf.quadpoints_theta), 17)
+        self.assertEqual(int(surf.mpol), 4)
+        self.assertEqual(int(surf.ntor), 5)
+
 
 class BananaFamilyTests(unittest.TestCase):
     @classmethod

@@ -81,7 +81,8 @@ _ALM_DISTANCE_GAP_NAMES = frozenset(
 )
 _ALM_CURVATURE_GAP_NAMES = frozenset({"max_curvature", "poloidal_extent"})
 _ALM_GAP_SHRINK_RATE = 0.25
-_ALM_SMOOTHING_FLOOR_FRACTION = 1.0 / 8.0
+ALM_SMOOTHING_FLOOR_FRACTION = 1.0 / 8.0
+_ALM_SMOOTHING_FLOOR_FRACTION = ALM_SMOOTHING_FLOOR_FRACTION
 # Geometry preflight target-radius search numerical method constants.
 _GEOMETRY_PREFLIGHT_RADIUS_ROUND_DIGITS = 12
 _GEOMETRY_PREFLIGHT_RADIUS_TOLERANCE_M = 1.0e-12
@@ -1081,13 +1082,16 @@ def adapt_alm_smoothing_from_history(
 
 
 @dataclasses.dataclass
-class _AlmSmoothingState:
+class AlmSmoothingState:
     distance_smoothing: float
     curvature_smoothing: float
     distance_smoothing_min: float
     curvature_smoothing_min: float
     events: list[dict[str, object]] = dataclasses.field(default_factory=list)
     processed_outer_iterations: set[int] = dataclasses.field(default_factory=set)
+
+
+_AlmSmoothingState = AlmSmoothingState
 
 
 def _segment_exact_clearance_fields(
@@ -1756,7 +1760,7 @@ class Stage2Problem:
             "stage2",
             self._row_names,
             self._thresholds,
-            activity_tolerances=self._alm_activity_tolerances(),
+            activity_tolerances=self.alm_activity_tolerances(),
         )
         self._rows_available = available
 
@@ -1845,7 +1849,7 @@ class Stage2Problem:
         """ALM rows in ``constraint_table.STAGE_ROWS['stage2']`` order."""
         return self._row_names
 
-    def _alm_activity_tolerances(self) -> dict[str, float]:
+    def alm_activity_tolerances(self) -> dict[str, float]:
         return _stage2_activity_tolerances(
             self._row_names,
             distance_smoothing=float(self._smoothing["distance"]),
@@ -1853,7 +1857,7 @@ class Stage2Problem:
             self_distance_smoothing=float(self._smoothing["self_distance"]),
         )
 
-    def _set_alm_smoothing(self, distance: float, curvature: float) -> None:
+    def set_alm_smoothing(self, distance: float, curvature: float) -> None:
         self._smoothing["distance"] = float(distance)
         self._smoothing["curvature"] = float(curvature)
 
@@ -2032,7 +2036,7 @@ class Stage2Problem:
         n = len(self._dof_names)
         m = len(self._row_names)
         thresholds = {name: float(self._thresholds[name]) for name in self._row_names}
-        activity_tolerances = self._alm_activity_tolerances()
+        activity_tolerances = self.alm_activity_tolerances()
         rejected = lambda reason: alm_adapter.RawEvaluation(
             base_value=float("nan"),
             base_grad=np.full(n, float("nan")),
@@ -2155,6 +2159,7 @@ class Stage2Problem:
                 thresholds["poloidal_extent"],
                 curvature_smoothing,
                 optimizable,
+                live_winding_frame=True,
             )
         )
         put(
@@ -2266,7 +2271,14 @@ class Stage2Problem:
             self._publish_evaluation(evaluation)
         return evaluation
 
-    def _set_x(self, x: np.ndarray) -> None:
+    def set_x(self, x: np.ndarray) -> None:
+        self._set_dofs_impl(x)
+
+    _set_x = set_x
+    _set_alm_smoothing = set_alm_smoothing
+    _alm_activity_tolerances = alm_activity_tolerances
+
+    def _set_dofs_impl(self, x: np.ndarray) -> None:
         self._biot_savart.x = np.array(
             self._checked_x(x), dtype=float, copy=True
         )

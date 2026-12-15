@@ -619,6 +619,7 @@ class _Evaluation:
     report: SurfaceSolveReport
     rows: tuple[np.ndarray, ...] | None
     thresholds: dict[str, float]
+    threshold_grads: dict[str, np.ndarray] = dataclasses.field(default_factory=dict)
 
 
 def _objective_gradient(objective: Optimizable, optimizable: Optimizable) -> np.ndarray:
@@ -1449,6 +1450,10 @@ class SingleStageProblem:
             thresholds=thresholds,
             rejected=False,
             diagnostics=self._diagnostics(),
+            threshold_grads={
+                key: np.array(grad, dtype=float, copy=True)
+                for key, grad in evaluation.threshold_grads.items()
+            },
         )
         self._record_last_evaluation(
             value=evaluation.value,
@@ -1484,6 +1489,19 @@ class SingleStageProblem:
                 else MappingProxyType(dict(hard_values))
             ),
         )
+
+    def winding_geometry_radii(self) -> tuple[float, float, float] | None:
+        """Live winding-surface (major_radius, minor_radius, rc(0,0)), metres."""
+        major, minor, surface = _live_winding_radii(
+            self._banana_curves,
+            self._settings.banana_surf_major_radius_m,
+            self._settings.banana_surf_radius_m,
+        )
+        if surface is None:
+            return None
+        major_radius = float(surface.major_radius()) if hasattr(surface, "major_radius") else major
+        minor_radius = float(surface.minor_radius()) if hasattr(surface, "minor_radius") else minor
+        return (major_radius, minor_radius, major)
 
     def snapshot(self):
         """Opaque copy of the free DOFs and Boozer solve state."""
@@ -1591,14 +1609,14 @@ class SingleStageProblem:
         reject_solved=None,
         with_hard_rows: bool = False,
     ) -> _Evaluation | None:
-        entry = self._snapshot_solve_state()
+        entry = self.snapshot()
         try:
             self._biot_savart.x = x
             thresholds = self._thresholds()
             self._last_thresholds = dict(thresholds)
             report = self._solve()
             if not report.success:
-                self._restore_solve_state(entry)
+                self.restore(entry)
                 self._last_report = report
                 self._last_term_values = {name: 0.0 for name in _TERM_NAMES}
                 self._last_value = float("nan")
@@ -1614,7 +1632,7 @@ class SingleStageProblem:
                         "reject_solved must return None or a non-empty reason string"
                     )
                 if reason is not None:
-                    self._restore_solve_state(entry)
+                    self.restore(entry)
                     self._last_report = report
                     self._last_term_values = {name: 0.0 for name in _TERM_NAMES}
                     self._last_value = float("nan")
@@ -1644,8 +1662,10 @@ class SingleStageProblem:
                         base_grad = base_grad + gradient
             rows = None
             hard_row_values = None
+            threshold_grads: dict[str, np.ndarray] = {}
             if with_rows:
                 rows = self._row_values(report, thresholds)
+                threshold_grads = self._threshold_grads()
                 hard_row_values = {
                     name: float(hard_value)
                     for name, hard_value in zip(self._row_names, rows[2])
@@ -1672,9 +1692,10 @@ class SingleStageProblem:
                 report,
                 rows,
                 thresholds,
+                threshold_grads,
             )
         except BaseException:
-            self._restore_solve_state(entry)
+            self.restore(entry)
             raise
 
     def _thresholds(self) -> dict[str, float]:
@@ -1702,6 +1723,33 @@ class SingleStageProblem:
                 self._settings.device.lcfs_inboard_edge_cap_m(major, minor),
             )
         return {name: thresholds[name] for name in self._row_names}
+
+    def _threshold_grads(self) -> dict[str, np.ndarray]:
+        _major, _minor, surface = _live_winding_radii(
+            self._banana_curves,
+            self._settings.banana_surf_major_radius_m,
+            self._settings.banana_surf_radius_m,
+        )
+        if surface is None:
+            return {}
+        grads: dict[str, np.ndarray] = {}
+        if "lcfs_minor_radius" in self._row_names:
+            grads["lcfs_minor_radius"] = _surface_coefficient_gradient(
+                surface, (("rc(1,0)", 1.0),), self._biot_savart
+            )
+        if "lcfs_major_radius" in self._row_names:
+            grads["lcfs_major_radius"] = _surface_coefficient_gradient(
+                surface, (("rc(0,0)", 1.0),), self._biot_savart
+            )
+        if "lcfs_outboard_edge" in self._row_names:
+            grads["lcfs_outboard_edge"] = _surface_coefficient_gradient(
+                surface, (("rc(0,0)", 1.0), ("rc(1,0)", 1.0)), self._biot_savart
+            )
+        if "lcfs_inboard_edge" in self._row_names:
+            grads["lcfs_inboard_edge"] = _surface_coefficient_gradient(
+                surface, (("rc(0,0)", 1.0), ("rc(1,0)", -1.0)), self._biot_savart
+            )
+        return grads
 
     def _lcfs_signed_values(self, thresholds) -> dict[str, float]:
         self._lcfs_major.recompute_bell()
@@ -1754,19 +1802,23 @@ class SingleStageProblem:
             for objective, _curve in length_rows
         )
 
+        live_r0, _live_minor, _live_surf = _live_winding_radii(
+            self._banana_curves,
+            settings.banana_surf_major_radius_m,
+            settings.banana_surf_radius_m,
+        )
         poloidal_rows = [
             coil_terms.smooth_max_poloidal_extent_signed_constraint(
                 curve,
-                settings.banana_surf_major_radius_m,
+                live_r0,
                 thresholds["poloidal_extent"],
                 curvature_smoothing,
                 self._biot_savart,
+                live_winding_frame=True,
             )
             for curve in self._banana_curves
         ]
-        hard["poloidal_extent"] = max(
-            poloidal_rows, key=lambda row: row[0]
-        )[2]
+        hard["poloidal_extent"] = max(row[2] for row in poloidal_rows)
 
         width_values = [
             float(coil_terms.EllipseWidth(curve).J())
@@ -1784,7 +1836,7 @@ class SingleStageProblem:
             )
             for curve in self._banana_curves
         ]
-        hard["self_intersect"] = max(self_rows, key=lambda row: row[0])[2]
+        hard["self_intersect"] = max(row[2] for row in self_rows)
 
         hard["banana_current_upper_bound"] = max(
             abs(float(coil.current.get_value()))
@@ -1893,20 +1945,26 @@ class SingleStageProblem:
         dual["coil_length_upper_bound"] = upper[0]
         dual["coil_length_min"] = lower[0]
 
+        live_r0, _live_minor, _live_surf = _live_winding_radii(
+            self._banana_curves,
+            settings.banana_surf_major_radius_m,
+            settings.banana_surf_radius_m,
+        )
         poloidal_rows = [
             coil_terms.smooth_max_poloidal_extent_signed_constraint(
                 curve,
-                settings.banana_surf_major_radius_m,
+                live_r0,
                 thresholds["poloidal_extent"],
                 curvature_smoothing,
                 self._biot_savart,
+                live_winding_frame=True,
             )
             for curve in self._banana_curves
         ]
         worst = max(poloidal_rows, key=lambda row: row[0])
         values["poloidal_extent"] = worst[0]
         grads["poloidal_extent"] = worst[1]
-        hard_poloidal = worst[2]
+        hard_poloidal = max(row[2] for row in poloidal_rows)
         hard["poloidal_extent"] = hard_poloidal
         dual["poloidal_extent"] = hard_poloidal
 
@@ -1939,7 +1997,7 @@ class SingleStageProblem:
         worst = max(self_rows, key=lambda row: row[0])
         values["self_intersect"] = worst[0]
         grads["self_intersect"] = worst[1]
-        hard_self = worst[2]
+        hard_self = max(row[2] for row in self_rows)
         hard["self_intersect"] = hard_self
         dual["self_intersect"] = hard_self
 
@@ -2098,7 +2156,7 @@ def build_single_stage_problem(
     if not isinstance(loaded_surface.surface, SurfaceXYZTensorFourier):
         raise ValueError("packet Boozer surface must use SurfaceXYZTensorFourier")
     created = _fix_and_unfix_coils(biot_savart, packet, settings)
-    surface = _clone_surface(loaded_surface.surface)
+    surface = _clone_surface(loaded_surface.surface, settings)
     volume = Volume(surface)
     boozer_surface = BoozerSurface(
         biot_savart,
@@ -2128,16 +2186,72 @@ def build_single_stage_problem(
     )
 
 
-def _clone_surface(surface: SurfaceXYZTensorFourier) -> SurfaceXYZTensorFourier:
+def _resampled_quadpoints(existing: np.ndarray, count: int, default_span: float) -> np.ndarray:
+    points = np.asarray(existing, dtype=float)
+    if points.size == count:
+        return points.copy()
+    if points.size >= 2:
+        step = float(points[1] - points[0])
+        span = float(points[-1] - points[0]) + step
+        start = float(points[0])
+    else:
+        start = 0.0
+        span = float(default_span)
+    return np.linspace(start, start + span, int(count), endpoint=False)
+
+
+def _clone_surface(
+    surface: SurfaceXYZTensorFourier,
+    settings: SingleStageSettings | None = None,
+) -> SurfaceXYZTensorFourier:
+    target_mpol = int(surface.mpol) if settings is None else int(settings.mpol)
+    target_ntor = int(surface.ntor) if settings is None else int(settings.ntor)
+    existing_phi = np.asarray(surface.quadpoints_phi, dtype=float)
+    existing_theta = np.asarray(surface.quadpoints_theta, dtype=float)
+    target_nphi = existing_phi.size if settings is None else int(settings.nphi)
+    target_ntheta = existing_theta.size if settings is None else int(settings.ntheta)
+    if (
+        target_mpol == int(surface.mpol)
+        and target_ntor == int(surface.ntor)
+        and target_nphi == existing_phi.size
+        and target_ntheta == existing_theta.size
+    ):
+        copied = SurfaceXYZTensorFourier(
+            mpol=target_mpol,
+            ntor=target_ntor,
+            stellsym=bool(surface.stellsym),
+            nfp=int(surface.nfp),
+            quadpoints_phi=existing_phi.copy(),
+            quadpoints_theta=existing_theta.copy(),
+        )
+        copied.set_dofs(np.asarray(surface.get_dofs(), dtype=float).copy())
+        return copied
+    default_phi_span = (
+        1.0 / (2.0 * int(surface.nfp)) if surface.stellsym else 1.0 / int(surface.nfp)
+    )
+    target_phis = _resampled_quadpoints(existing_phi, target_nphi, default_phi_span)
+    target_thetas = _resampled_quadpoints(existing_theta, target_ntheta, 1.0)
     copied = SurfaceXYZTensorFourier(
-        mpol=int(surface.mpol),
-        ntor=int(surface.ntor),
+        mpol=target_mpol,
+        ntor=target_ntor,
         stellsym=bool(surface.stellsym),
         nfp=int(surface.nfp),
-        quadpoints_phi=np.asarray(surface.quadpoints_phi, dtype=float).copy(),
-        quadpoints_theta=np.asarray(surface.quadpoints_theta, dtype=float).copy(),
+        quadpoints_phi=target_phis,
+        quadpoints_theta=target_thetas,
     )
-    copied.set_dofs(np.asarray(surface.get_dofs(), dtype=float).copy())
+    if target_mpol == int(surface.mpol) and target_ntor == int(surface.ntor):
+        copied.set_dofs(np.asarray(surface.get_dofs(), dtype=float).copy())
+    else:
+        resampled_source = SurfaceXYZTensorFourier(
+            mpol=int(surface.mpol),
+            ntor=int(surface.ntor),
+            stellsym=bool(surface.stellsym),
+            nfp=int(surface.nfp),
+            quadpoints_phi=target_phis,
+            quadpoints_theta=target_thetas,
+        )
+        resampled_source.set_dofs(np.asarray(surface.get_dofs(), dtype=float).copy())
+        copied.least_squares_fit(np.array(resampled_source.gamma(), dtype=float, copy=True))
     return copied
 
 

@@ -596,6 +596,72 @@ class HandoffTests(unittest.TestCase):
         ):
             self.assertFalse((target / name).exists(), name)
 
+    def test_failed_packet_replacement_preserves_existing_valid_packet(self):
+        target = Path(self.directory) / "replace_existing"
+        target.mkdir()
+        first = _write(target)
+        names = (
+            "biot_savart_opt.json",
+            "results.json",
+            "seed_boozer_surface.json",
+            "seed_boozer_state.json",
+        )
+        before_bytes = {name: (target / name).read_bytes() for name in names}
+        field, boozer, result = _base_objects()
+        updated_fields = dataclasses.replace(_fields(), toroidal_flux_s=0.75)
+
+        # 1. Mid-publish rename failure on second live target restores first target.
+        original_replace = os.replace
+        publish_calls = {"count": 0}
+
+        def fail_second_live_replace(source, destination):
+            if Path(destination).parent == target:
+                publish_calls["count"] += 1
+                if publish_calls["count"] == 2:
+                    raise OSError("simulated rename failure during replacement")
+            return original_replace(source, destination)
+
+        with mock.patch.object(handoff.os, "replace", side_effect=fail_second_live_replace):
+            with self.assertRaises(OSError):
+                handoff.write_resume_packet(
+                    target,
+                    biot_savart=field,
+                    boozer_surface=boozer,
+                    iota=float(result["iota"]),
+                    G=float(result["G"]) if result["G"] != 0.0 else simsoptpp.MU0,
+                    fields=updated_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+        for name in names:
+            self.assertTrue((target / name).is_file(), name)
+            self.assertEqual((target / name).read_bytes(), before_bytes[name], name)
+
+        # 2. Validation failure on staged packet leaves all four live files untouched.
+        with mock.patch.object(
+            handoff, "load_resume_packet", side_effect=ValueError("simulated staged validation failure")
+        ):
+            with self.assertRaises(ValueError):
+                handoff.write_resume_packet(
+                    target,
+                    biot_savart=field,
+                    boozer_surface=boozer,
+                    iota=float(result["iota"]),
+                    G=float(result["G"]) if result["G"] != 0.0 else simsoptpp.MU0,
+                    fields=updated_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+        for name in names:
+            self.assertEqual((target / name).read_bytes(), before_bytes[name], name)
+        reloaded = handoff.load_resume_packet(
+            target / "biot_savart_opt.json",
+            target / "seed_boozer_surface.json",
+            allow_off_spec=True,
+            device=_spec(),
+        )
+        self.assertEqual(reloaded.results_sha256, first.results_sha256)
+
     def test_solve_packet_surface(self):
         with tempfile.TemporaryDirectory() as name:
             real_packet, real_field = _real_packet(Path(name))

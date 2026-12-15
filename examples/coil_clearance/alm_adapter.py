@@ -140,9 +140,20 @@ def _checked_stage(stage: object) -> constraint_table.Stage:
     return "stage2" if stage == "stage2" else "single_stage"
 
 
+def _reject_bool_elements(name: str, value: object) -> None:
+    """Reject Python/NumPy booleans inside nested sequences before NumPy widens them."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{name} must hold real numbers; got boolean element {value!r}")
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _reject_bool_elements(name, item)
+
+
 def _float_array(name: str, value: object, shape: tuple[int, ...]) -> np.ndarray:
     """``value`` as an owned float64 array of ``shape``; the dtype and ndim are
-    checked before any element is read, so an empty bool array is rejected."""
+    checked before any element is read, so an empty bool array or mixed bool
+    sequence is rejected."""
+    _reject_bool_elements(name, value)
     raw = np.asarray(value)
     if raw.dtype.kind not in "fiu":
         raise ValueError(f"{name} must hold real numbers; got dtype {raw.dtype}")
@@ -565,12 +576,19 @@ class RawEvaluation:
     diagnostics: Mapping[str, JSON]
     activity_tolerances: Mapping[str, float] | None = None  # replaces AlmProblem's when not None
     rejection_barrier_factor: float | None = None  # optional >= 1.0 multiplier for rejected inner trials
+    threshold_grads: Mapping[str, np.ndarray] | None = None  # optional d(scale)/dx for live-threshold rows
 
     def __post_init__(self) -> None:
         # A non-mapping value stays as given; resolve_rows rejects it.
         if isinstance(self.activity_tolerances, Mapping):
             object.__setattr__(
                 self, "activity_tolerances", types.MappingProxyType(dict(self.activity_tolerances))
+            )
+        if isinstance(self.threshold_grads, Mapping):
+            object.__setattr__(
+                self,
+                "threshold_grads",
+                types.MappingProxyType(dict(self.threshold_grads)),
             )
 
 
@@ -595,6 +613,9 @@ class _CheckedRaw:
     grads: np.ndarray
     hard_values: np.ndarray
     dual_update_values: np.ndarray
+    threshold_grads: Mapping[str, np.ndarray] = dataclasses.field(
+        default_factory=lambda: types.MappingProxyType({})
+    )
 
 
 def _checked_raw(
@@ -626,6 +647,21 @@ def _checked_raw(
             )
     if not isinstance(raw.diagnostics, Mapping) or not isinstance(raw.thresholds, Mapping):
         raise ValueError("raw.diagnostics and raw.thresholds must be mappings")
+    checked_threshold_grads: dict[str, np.ndarray] = {}
+    if raw.threshold_grads is not None:
+        if not isinstance(raw.threshold_grads, Mapping):
+            raise ValueError(
+                f"raw.threshold_grads must be a mapping or None; got {type(raw.threshold_grads).__name__}"
+            )
+        allowed_rows = set(raw.row_names)
+        for key, grad_val in raw.threshold_grads.items():
+            if key not in allowed_rows:
+                raise ValueError(
+                    f"raw.threshold_grads key {key!r} is not in raw.row_names {tuple(raw.row_names)!r}"
+                )
+            checked_threshold_grads[key] = _float_array(
+                f"raw.threshold_grads[{key!r}]", grad_val, (n,)
+            )
     return raw, _CheckedRaw(
         base_value=float(raw.base_value),
         base_grad=_float_array("raw.base_grad", raw.base_grad, (n,)),
@@ -633,6 +669,7 @@ def _checked_raw(
         grads=_float_array("raw.grads", raw.grads, (m, n)),
         hard_values=_float_array("raw.hard_values", raw.hard_values, (m,)),
         dual_update_values=_float_array("raw.dual_update_values", raw.dual_update_values, (m,)),
+        threshold_grads=types.MappingProxyType(checked_threshold_grads),
     )
 
 
@@ -675,6 +712,9 @@ def _augmented(
     ):
         if not np.all(np.isfinite(array)):
             raise ValueError(f"{name} must be finite")
+    for key, t_grad in checked.threshold_grads.items():
+        if not np.all(np.isfinite(t_grad)):
+            raise ValueError(f"raw.threshold_grads[{key!r}] must be finite")
     if not math.isfinite(checked.base_value):
         raise ValueError(f"raw.base_value must be finite; got {checked.base_value!r}")
     resolved = constraint_table.resolve_rows(
@@ -694,7 +734,18 @@ def _augmented(
         checked.hard_values, grads, checked.dual_update_values, resolved.activity_tolerances, resolved.scales
     )
     normalized_values = surrogate["normalized_signed_values"]
-    normalized_grads = surrogate["normalized_constraint_grads"]
+    normalized_grads = [np.array(grad, dtype=np.float64, copy=True) for grad in surrogate["normalized_constraint_grads"]]
+    if checked.threshold_grads:
+        for index, name in enumerate(resolved.names):
+            d_scale = checked.threshold_grads.get(name)
+            if d_scale is None:
+                continue
+            row_spec = constraint_table.CONSTRAINT_ROWS[name]
+            if row_spec.rule is constraint_table.ScaleRule.THRESHOLD:
+                scale = float(resolved.scales[index])
+                normalized_grads[index] = (
+                    normalized_grads[index] - (float(checked.values[index]) / (scale * scale)) * d_scale
+                )
     evaluation = augmented_inequality_objective(
         checked.base_value,
         checked.base_grad,
@@ -929,7 +980,8 @@ def _checked_problem(problem: AlmProblem) -> _CheckedProblem:
     if not isinstance(problem, AlmProblem):
         raise ValueError(f"problem must be an AlmProblem; got {type(problem).__name__}")
     stage = _checked_stage(problem.stage)
-    # 1. DOFs: dtype and ndim before any element is read.
+    # 1. DOFs: dtype and ndim before any element is read (reject mixed bools too).
+    _reject_bool_elements("x0", problem.x0)
     x_raw = np.asarray(problem.x0)
     if x_raw.dtype.kind not in "fiu" or x_raw.ndim != 1:
         raise ValueError(f"x0 must be a 1-D real array; got dtype {x_raw.dtype}, shape {x_raw.shape}")
@@ -1079,7 +1131,7 @@ class _Evaluator:
         live_thresholds = [raw.thresholds.get(name) for name in self._checked.rows]
         if not finite or any(
             isinstance(value, float) and not math.isfinite(value) for value in live_thresholds
-        ):
+        ) or any(not np.all(np.isfinite(grad)) for grad in checked.threshold_grads.values()):
             if record:
                 self.unusable_evaluations += 1
             raise UnusableEvaluation("the evaluation is not finite at this point")
@@ -1463,6 +1515,32 @@ def _restore_after_failure(problem: AlmProblem, state_before: object, error: Bas
         problem.restore_state(state_before)
     except BaseException as restore_error:
         raise restore_error from error
+
+
+def validate_resume(
+    problem: AlmProblem,
+    controls: AlmControls,
+    resume: Mapping[str, JSON],
+) -> None:
+    """Validate an ALM resume payload and live scales without mutating state or disk.
+
+    Performs every structural, digest, option, non-terminal, and bit-identical
+    scale check that :func:`run_alm` performs on ``resume``, then restores
+    ``problem`` to its entry snapshot before returning.
+    """
+    checked = _checked_problem(problem)
+    if not isinstance(controls, AlmControls):
+        raise ValueError(f"controls must be AlmControls; got {type(controls).__name__}")
+    controls = _validated_controls(_controls_values(controls), checked.stage)
+    if checked.dof_scale is not None and controls.max_step_displacement_mm <= 0.0:
+        raise ValueError("dof_scale needs --alm-max-step-displacement-mm > 0 (the geometric trust box)")
+    run = _Run(problem, checked, controls, AlmCallbacks())
+    parsed_resume = _parsed_resume(resume, checked, run.inner_options)
+    state_before = problem.snapshot_state()
+    try:
+        run.check_resume_scales(parsed_resume)
+    finally:
+        problem.restore_state(state_before)
 
 
 def run_alm(

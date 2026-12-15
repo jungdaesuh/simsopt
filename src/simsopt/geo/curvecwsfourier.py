@@ -146,7 +146,7 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
         self.order = order
         self.G = G
         self.H = H
-        
+
         self.modes = [np.zeros((order+1,)), np.zeros((order,)), np.zeros((order+1,)), np.zeros((order,))]
 
         self.surf = surf
@@ -268,7 +268,7 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
 
     def num_dofs(self):
         return 2*(self.order+1) + 2*self.order
-    
+
     def get_dofs(self):
         return np.concatenate(self.modes)
 
@@ -295,14 +295,14 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
     def gamma_2d(self):
         cdofs = self.get_dofs()
         return self.gamma_2d_jax(cdofs)
-    
+
     def gamma_2d_impl(self, g2, quadpoints):
         cdofs = self.get_dofs()
         g2[:,:] =  self.gamma_2d_pure(cdofs, quadpoints)
-    
+
     def gamma(self):
         return np.asarray(self.gamma_jax(self.get_dofs(), self.surf.get_dofs()))
-    
+
     def gamma_impl(self, gamma, quadpoints):
         gamma[:, :] = np.asarray(
             self.gamma_impl_jax(self.get_dofs(), self.surf.get_dofs(), quadpoints)
@@ -326,7 +326,7 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
             self: self.dgamma_by_dcoeff_vjp_impl(v),
             self.surf: self.dgamma_by_dsurf_vjp_impl(v),
         })
-        
+
     def dgamma_by_dcoeff_vjp_impl(self, v):
         return np.asarray(
             self.dgamma_by_dcoeff_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
@@ -340,7 +340,7 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
     def gammadash_2d(self):
         cdofs = self.get_dofs()
         return self.gammadash_2d_jax(cdofs)
-    
+
     def gammadash_2d_impl(self, g2, quadpoints):
         cdofs = self.get_dofs()
         g2[:,:] =  self.gammadash_2d_pure(cdofs, quadpoints)
@@ -348,10 +348,10 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
     def dgammadash_2d_by_dcoeff(self):
         cdofs = self.get_dofs()
         return self.dgammadash_2d_by_dcoeff_jax(cdofs)
-    
+
     def gammadash(self):
         return np.asarray(self.gammadash_jax(self.get_dofs(), self.surf.get_dofs()))
-    
+
     def gammadash_impl(self, gammadash):
         gammadash[:,:] = self.gammadash()
 
@@ -369,7 +369,7 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
             self: self.dgammadash_by_dcoeff_vjp_impl(v),
             self.surf: self.dgammadash_by_dsurf_vjp_impl(v),
         })
-        
+
     def dgammadash_by_dcoeff_vjp_impl(self, v):
         return np.asarray(
             self.dgammadash_by_dcoeff_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
@@ -380,19 +380,19 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
             self.dgammadash_by_dsurf_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
         )
 
- 
+
     def gammadashdash_2d(self):
         cdofs = self.get_dofs()
         return self.gammadashdash_2d_jax(cdofs)
-    
+
     def gammadashdash_2d_impl(self, g2, quadpoints):
         cdofs = self.get_dofs()
         g2[:,:] =  self.gammadashdash_2d_pure(cdofs, quadpoints)
-    
+
     def gammadashdash(self):
         return np.asarray(self.gammadashdash_jax(self.get_dofs(), self.surf.get_dofs()))
-        
-    
+
+
     def gammadashdash_impl(self, gammadashdash):
         gammadashdash[:,:] = self.gammadashdash()
 
@@ -410,7 +410,7 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
             self: self.dgammadashdash_by_dcoeff_vjp_impl(v),
             self.surf: self.dgammadashdash_by_dsurf_vjp_impl(v),
         })
-        
+
     def dgammadashdash_by_dcoeff_vjp_impl(self, v):
         return np.asarray(
             self.dgammadashdash_by_dcoeff_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
@@ -455,4 +455,3 @@ def _require_quadpoints(quadpoints):
         raise ValueError(f"quadpoints must hold between {lower} and {upper} finite values; "
                          f"got {array.size} values")
     return array
-

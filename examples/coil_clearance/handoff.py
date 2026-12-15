@@ -16,6 +16,7 @@ import hashlib
 import json
 import math
 import os
+import shutil
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -805,16 +806,43 @@ def _write_temp_json(payload: Mapping[str, object], target: Path) -> Path:
     return temp
 
 
-def _publish(temporary: Mapping[Path, Path]) -> None:
-    """Rename every temporary file, removing this call's finals on a failure."""
+def _fsync_directory(directory: Path) -> None:
+    flags = getattr(os, "O_RDONLY", None)
+    if flags is None or os.name == "nt":
+        return
+    dir_fd = os.open(directory, flags | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _publish(temporary: Mapping[Path, Path], backup_dir: Path) -> None:
+    """Replace target files with rollback to pre-existing targets on any error.
+
+    Pre-existing targets are backed up into ``backup_dir`` before replacement so
+    a mid-publish failure restores previously valid artifacts instead of
+    deleting them. Newly created targets with no prior file are unlinked on
+    failure so no partial packet is left behind.
+    """
+    backups: dict[Path, Path] = {}
     published: list[Path] = []
     try:
+        for index, target in enumerate(temporary):
+            if target.exists():
+                backup = backup_dir / f"backup_{index}_{target.name}"
+                shutil.copy2(target, backup)
+                backups[target] = backup
         for target, temp in temporary.items():
             os.replace(temp, target)
             published.append(target)
     except BaseException:
-        for target in published:
-            target.unlink(missing_ok=True)
+        for target in reversed(published):
+            backup = backups.get(target)
+            if backup is not None and backup.exists():
+                os.replace(backup, target)
+            else:
+                target.unlink(missing_ok=True)
         for temp in temporary.values():
             temp.unlink(missing_ok=True)
         raise
@@ -877,69 +905,88 @@ def write_resume_packet(
     surface_target = directory / f"{stem}_boozer_surface.json"
     state_target = _state_sidecar_path(surface_target)
 
-    bs_temp = _save_temp(biot_savart, bs_target)
-    surface_temp = _save_temp(boozer_surface, surface_target)
-    state_temp = _write_temp_json(
-        {
-            "schema_version": _STATE_SCHEMA_VERSION,
-            "surface_file": surface_target.name,
-            "iota": iota_value,
-            "G": G_value,
-            "I": 0.0,
-        },
-        state_target,
+    staging_root = Path(
+        tempfile.mkdtemp(prefix=".resume_packet_staging.", dir=str(directory))
     )
-    bs_sha = _sha256_file(bs_temp)
-    surface_sha = _sha256_file(surface_temp)
-    state_sha = _sha256_file(state_temp)
-    groups = fields.coil_groups
-    payload = {
-        "RESUME_PACKET_SCHEMA_VERSION": RESUME_PACKET_SCHEMA_VERSION,
-        "TF_CURRENT_A": float(fields.tf_current_A),
-        "MAJOR_RADIUS": float(fields.major_radius_m),
-        "TOROIDAL_FLUX": float(fields.toroidal_flux_s),
-        "banana_surf_radius": float(fields.banana_surf_radius_m),
-        "order": int(fields.order),
-        "banana_init_current_A": float(fields.banana_init_current_A),
-        "FLIP_BANANA": bool(fields.flip_banana),
-        "COIL_GROUPS": groups.json_payload(),
-        "NUM_TF_COILS": groups.tf[1],
-        "NUM_BANANA_COILS": groups.banana[1],
-        "NUM_PROXY_COILS": 0,
-        "NUM_VF_COILS": 0,
-        "FINITE_CURRENT_MODE": "vacuum",
-        "BOOZER_CURRENT_CONVENTION": "mu0",
-        "PROXY_PLASMA_CURRENT_A": 0.0,
-        "VF_CURRENT_A": 0.0,
-        "COIL_WINDING_SURFACE_MAJOR_RADIUS_M": float(fields.winding_major_radius_m),
-        "COIL_WINDING_SURFACE_MINOR_RADIUS_M": float(fields.winding_minor_radius_m),
-        "COIL_WINDING_SURFACE_R0_COEFFICIENT_M": float(fields.winding_r0_coefficient_m),
-        "WOUT_CONVENTION": convention.lane,
-        "WOUT_OFF_SPEC": bool(wout_off_spec),
-        "WOUT_SHA256": _sha256_file(wout_path),
-        "BS_SHA256": bs_sha,
-        "SURFACE_SHA256": surface_sha,
-        "STATE_SHA256": state_sha,
-        "CC_THRESHOLD": float(fields.cc_threshold_m),
-        "CURVATURE_THRESHOLD": float(fields.curvature_threshold_inv_m),
-    }
-    results_temp = _write_temp_json(payload, results_target)
-    _publish(
-        {
-            bs_target: bs_temp,
-            surface_target: surface_temp,
-            results_target: results_temp,
-            state_target: state_temp,
-        }
-    )
+    backup_dir = staging_root / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
     try:
+        staged_bs = staging_root / bs_target.name
+        staged_results = staging_root / results_target.name
+        staged_surface = staging_root / surface_target.name
+        staged_state = staging_root / state_target.name
+
+        bs_temp = _save_temp(biot_savart, staged_bs)
+        os.replace(bs_temp, staged_bs)
+        surface_temp = _save_temp(boozer_surface, staged_surface)
+        os.replace(surface_temp, staged_surface)
+        state_temp = _write_temp_json(
+            {
+                "schema_version": _STATE_SCHEMA_VERSION,
+                "surface_file": surface_target.name,
+                "iota": iota_value,
+                "G": G_value,
+                "I": 0.0,
+            },
+            staged_state,
+        )
+        os.replace(state_temp, staged_state)
+        bs_sha = _sha256_file(staged_bs)
+        surface_sha = _sha256_file(staged_surface)
+        state_sha = _sha256_file(staged_state)
+        groups = fields.coil_groups
+        payload = {
+            "RESUME_PACKET_SCHEMA_VERSION": RESUME_PACKET_SCHEMA_VERSION,
+            "TF_CURRENT_A": float(fields.tf_current_A),
+            "MAJOR_RADIUS": float(fields.major_radius_m),
+            "TOROIDAL_FLUX": float(fields.toroidal_flux_s),
+            "banana_surf_radius": float(fields.banana_surf_radius_m),
+            "order": int(fields.order),
+            "banana_init_current_A": float(fields.banana_init_current_A),
+            "FLIP_BANANA": bool(fields.flip_banana),
+            "COIL_GROUPS": groups.json_payload(),
+            "NUM_TF_COILS": groups.tf[1],
+            "NUM_BANANA_COILS": groups.banana[1],
+            "NUM_PROXY_COILS": 0,
+            "NUM_VF_COILS": 0,
+            "FINITE_CURRENT_MODE": "vacuum",
+            "BOOZER_CURRENT_CONVENTION": "mu0",
+            "PROXY_PLASMA_CURRENT_A": 0.0,
+            "VF_CURRENT_A": 0.0,
+            "COIL_WINDING_SURFACE_MAJOR_RADIUS_M": float(fields.winding_major_radius_m),
+            "COIL_WINDING_SURFACE_MINOR_RADIUS_M": float(fields.winding_minor_radius_m),
+            "COIL_WINDING_SURFACE_R0_COEFFICIENT_M": float(fields.winding_r0_coefficient_m),
+            "WOUT_CONVENTION": convention.lane,
+            "WOUT_OFF_SPEC": bool(wout_off_spec),
+            "WOUT_SHA256": _sha256_file(wout_path),
+            "BS_SHA256": bs_sha,
+            "SURFACE_SHA256": surface_sha,
+            "STATE_SHA256": state_sha,
+            "CC_THRESHOLD": float(fields.cc_threshold_m),
+            "CURVATURE_THRESHOLD": float(fields.curvature_threshold_inv_m),
+        }
+        results_temp = _write_temp_json(payload, staged_results)
+        os.replace(results_temp, staged_results)
+        # Validate the staged packet BEFORE touching any live target file so a
+        # validation error can never destroy previously valid artifacts.
+        load_resume_packet(
+            staged_bs, staged_surface, allow_off_spec=True, device=device
+        )
+        _publish(
+            {
+                bs_target: staged_bs,
+                surface_target: staged_surface,
+                results_target: staged_results,
+                state_target: staged_state,
+            },
+            backup_dir,
+        )
+        _fsync_directory(directory)
         return load_resume_packet(
             bs_target, surface_target, allow_off_spec=True, device=device
         )
-    except BaseException:
-        for target in (bs_target, results_target, surface_target, state_target):
-            target.unlink(missing_ok=True)
-        raise
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
 
 
 def _clone_surface(surface: SurfaceXYZTensorFourier) -> SurfaceXYZTensorFourier:

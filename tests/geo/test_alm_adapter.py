@@ -1295,16 +1295,17 @@ def test_evicted_reference_fails_closed_without_rearming_on_unaccepted_trial():
     problem, _dofs = _problem(x0)
     checked = alm_adapter._checked_problem(problem)
     evaluator = alm_adapter._Evaluator(problem, checked)
-    # Seed initial accepted reference at x0.
-    evaluator.augmented(x0, np.zeros(1), 1.0)
+    # Seed initial accepted reference at x0 via __call__.
+    evaluator(x0, np.zeros(1), 1.0)
     # Simulate cache eviction of an accepted point -> set_reference must fail closed.
     evaluator.set_reference(np.array([99.0, 99.0]))
     assert evaluator._reference_usable is None
     # A usable but unaccepted inner trial must NOT silently re-arm the barrier reference.
-    evaluator.augmented(np.array([1.8, 1.8]), np.zeros(1), 1.0)
+    evaluator(np.array([1.8, 1.8]), np.zeros(1), 1.0)
     assert evaluator._reference_usable is None
 
-    # A rejected trial with rejection_barrier_factor must therefore raise UnusableEvaluation.
+    # A rejected trial with rejection_barrier_factor must therefore raise UnusableEvaluation
+    # even through __call__ (where barrier rejection is enabled).
     base_eval = problem.evaluate
     reject_problem = _replace(
         problem,
@@ -1314,12 +1315,64 @@ def test_evicted_reference_fails_closed_without_rearming_on_unaccepted_trial():
     )
     evaluator._problem = reject_problem
     with pytest.raises(UnusableEvaluation):
-        evaluator.augmented(np.array([1.7, 1.7]), np.zeros(1), 1.0)
+        evaluator(np.array([1.7, 1.7]), np.zeros(1), 1.0)
 
     # Re-anchoring via set_reference on a cached accepted point restores barrier support.
-    evaluator._problem = problem
     evaluator.set_reference(np.array([1.8, 1.8]))
     assert evaluator._reference_usable is not None
+    barrier = evaluator(np.array([1.7, 1.7]), np.zeros(1), 1.0)
+    assert barrier["search_step_success"] is False
+    assert np.isfinite(barrier["total"])
+
+
+def test_mixed_bool_vectors_rejected():
+    problem, _dofs = _problem()
+    for bad_x0 in ([True, 2.0], [np.bool_(True), 2.0]):
+        with pytest.raises(ValueError, match="boolean"):
+            alm_adapter.run_alm(_replace(problem, x0=bad_x0), _controls())
+    raw = problem.evaluate(np.array([1.0, 2.0]))
+    for bad_vec in ([True, 2.0], [np.bool_(False), 1.0]):
+        bad_raw = dataclasses.replace(raw, base_grad=bad_vec)
+        with pytest.raises(ValueError, match="boolean"):
+            alm_adapter.augmented_terms(bad_raw, "single_stage", np.zeros(1), 1.0)
+
+
+def test_threshold_grads_quotient_rule_matches_fd():
+    """Verify d(g(x)/s(x))/dx = dg/s - (g/s^2)*ds matches centered FD on augmented total."""
+    lam = np.array([0.7])
+    mu = 3.5
+
+    def eval_raw(x: np.ndarray) -> alm_adapter.RawEvaluation:
+        g_val = float(2.0 * x[0] - 0.5 * x[1] + 0.3)
+        g_grad = np.array([2.0, -0.5], dtype=float)
+        s_val = float(1.5 + 0.4 * x[0] - 0.2 * x[1])
+        s_grad = np.array([0.4, -0.2], dtype=float)
+        return alm_adapter.RawEvaluation(
+            base_value=float(0.5 * np.dot(x, x)),
+            base_grad=x.copy(),
+            row_names=(LIVE_ROW,),
+            values=np.array([g_val]),
+            grads=g_grad.reshape(1, 2),
+            hard_values=np.array([g_val]),
+            dual_update_values=np.array([g_val]),
+            thresholds={LIVE_ROW: s_val},
+            rejected=False,
+            diagnostics={},
+            threshold_grads={LIVE_ROW: s_grad},
+        )
+
+    x = np.array([0.6, -0.4], dtype=float)
+    terms = alm_adapter.augmented_terms(eval_raw(x), "single_stage", lam, mu)
+    h = 1e-6
+    fd = np.zeros(2)
+    for idx in range(2):
+        xp, xm = x.copy(), x.copy()
+        xp[idx] += h
+        xm[idx] -= h
+        tp = alm_adapter.augmented_terms(eval_raw(xp), "single_stage", lam, mu).total
+        tm = alm_adapter.augmented_terms(eval_raw(xm), "single_stage", lam, mu).total
+        fd[idx] = (tp - tm) / (2.0 * h)
+    np.testing.assert_allclose(terms.grad, fd, rtol=1e-7, atol=1e-8)
 
 
 def test_write_alm_partial_state_fsyncs_parent_directory(tmp_path, monkeypatch):

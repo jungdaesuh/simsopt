@@ -8,62 +8,66 @@
  *   1. ``solver_state_checkpoint.json`` (SSOT for single-stage resume; embeds full ALM payload)
  *   2. ``alm_state.partial.json`` (secondary ALM transition snapshot)
  *
- * A crash may happen in any phase:
- *   - while staging ``solver_state_checkpoint.json`` (orphan temp, disk unchanged),
- *   - in the two-file window AFTER committing ``solver_state_checkpoint.json`` and
- *     BEFORE committing ``alm_state.partial.json`` (leaving solverDisk ahead of almDisk),
- *   - while staging ``alm_state.partial.json`` (orphan temp, almDisk unchanged).
- *
- * After a crash, single-stage resume reads ``solver_state_checkpoint.json`` (NOT
- * ``alm_state.partial.json``) and verifies the 4-tuple contract (``scale_rules_digest``,
- * bit-identical scales re-evaluated at restored DOFs, ``inner_options``, non-terminal)
- * before mutating DOFs or advancing ``nextGen`` to ``solverDisk.gen + 1``.
+ * Models two sequential run actors (``Runs = {"r1", "r2"}``):
+ *   - ``r1`` may crash while staging ``solver_state_checkpoint.json``, inside the
+ *     two-file window AFTER committing ``solver_state_checkpoint.json`` and BEFORE
+ *     committing ``alm_state.partial.json``, or while staging ``alm_state.partial.json``.
+ *   - ``r2`` attempts to resume from ``solver_state_checkpoint.json`` and validates
+ *     the 4-tuple contract (``scale_rules_digest``, bit-identical scales at restored
+ *     DOFs, ``inner_options``, non-terminal) BEFORE mutating DOFs or trace files.
+ *   - Once a terminal checkpoint is committed, no further boundary writes are allowed.
+ *   - Stuttering ``Done`` covers completed/terminal states so TLC passes with zero
+ *     deadlocks (without ``-deadlock``).
  *
  * Anti-vacuity: mutating ``ResumeFromSolver`` to read ``almDisk`` instead of
- * ``solverDisk`` breaks ``SolverNeverRewinds`` and ``NoDuplicateGenOverwrite`` after
- * a crash in ``"solver_committed"``.
+ * ``solverDisk`` breaks ``DurableGenMonotonic`` after a crash in ``"solver_committed"``.
  *
  * Replayed against live Python in
- * ``tests/formal/test_properties_hypothesis.py::test_checkpoint_atomic_write_crash_and_resume_contract_replay``.
+ * ``tests/formal/test_properties_hypothesis.py::test_checkpoint_atomic_write_crash_and_resume_contract_replay``
+ * and ``tests/geo/test_single_stage_clean.py``.
  *)
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
+    Runs,         \* e.g. {"r1", "r2"}
     MaxGen,       \* e.g. 3
     DigestSet,    \* e.g. {"d1", "d2"}
     ScaleSet,     \* e.g. {"s1", "s2"}
     OptionSet     \* e.g. {"o1", "o2"}
 
 VARIABLES
-    runState,         \* "active" | "writing_solver_tmp" | "solver_committed" | "writing_alm_tmp" | "crashed"
+    activeOwner,      \* Runs (which process currently owns the output directory)
+    runState,         \* "active" | "writing_solver_tmp" | "solver_committed" | "writing_alm_tmp" | "crashed" | "terminal"
     nextGen,          \* 1..(MaxGen + 1)
-    solverTmp,        \* SnapDomain (uncommitted temp file for solver_state_checkpoint.json)
-    almTmp,           \* SnapDomain (uncommitted temp file for alm_state.partial.json)
+    solverTmp,        \* SnapDomain
+    almTmp,           \* SnapDomain
     solverDisk,       \* SnapDomain (durable solver_state_checkpoint.json)
     almDisk,          \* SnapDomain (durable alm_state.partial.json)
-    committedHistory, \* SUBSET ValidSnapDomain (exact boundary tuples committed to disk)
-    maxSolverGen,     \* 0..MaxGen (monotonic high-water mark for solverDisk.gen)
-    maxAlmGen,        \* 0..MaxGen (monotonic high-water mark for almDisk.gen)
+    committedHistory, \* SUBSET ValidSnapDomain
+    maxSolverGen,     \* 0..MaxGen
+    maxAlmGen,        \* 0..MaxGen
     resumeStatus,     \* "idle" | "refused" | "running"
     resumedSnap,      \* SnapDomain
-    dofsMutated,      \* BOOLEAN (TRUE only after resume passes all contract checks)
+    dofsMutated,      \* BOOLEAN
+    traceMutated,     \* BOOLEAN (TRUE only after resume passes all contract checks)
     liveDigest,       \* DigestSet
     liveScales,       \* ScaleSet
     liveOptions       \* OptionSet
 
 vars == <<
-    runState, nextGen, solverTmp, almTmp, solverDisk, almDisk,
+    activeOwner, runState, nextGen, solverTmp, almTmp, solverDisk, almDisk,
     committedHistory, maxSolverGen, maxAlmGen,
-    resumeStatus, resumedSnap, dofsMutated,
+    resumeStatus, resumedSnap, dofsMutated, traceMutated,
     liveDigest, liveScales, liveOptions
 >>
 
-EmptySnap == [gen |-> 0, digest |-> "none", scales |-> "none", options |-> "none", terminal |-> FALSE]
-ValidSnapDomain == [gen: 1..MaxGen, digest: DigestSet, scales: ScaleSet, options: OptionSet, terminal: BOOLEAN]
+EmptySnap == [gen |-> 0, owner |-> "none", digest |-> "none", scales |-> "none", options |-> "none", terminal |-> FALSE]
+ValidSnapDomain == [gen: 1..MaxGen, owner: Runs, digest: DigestSet, scales: ScaleSet, options: OptionSet, terminal: BOOLEAN]
 SnapDomain == ValidSnapDomain \cup {EmptySnap}
 
 TypeOK ==
-    /\ runState \in {"active", "writing_solver_tmp", "solver_committed", "writing_alm_tmp", "crashed"}
+    /\ activeOwner \in Runs
+    /\ runState \in {"active", "writing_solver_tmp", "solver_committed", "writing_alm_tmp", "crashed", "terminal"}
     /\ nextGen \in 1..(MaxGen + 1)
     /\ solverTmp \in SnapDomain
     /\ almTmp \in SnapDomain
@@ -75,11 +79,13 @@ TypeOK ==
     /\ resumeStatus \in {"idle", "refused", "running"}
     /\ resumedSnap \in SnapDomain
     /\ dofsMutated \in BOOLEAN
+    /\ traceMutated \in BOOLEAN
     /\ liveDigest \in DigestSet
     /\ liveScales \in ScaleSet
     /\ liveOptions \in OptionSet
 
 Init ==
+    /\ activeOwner = "r1"
     /\ runState = "active"
     /\ nextGen = 1
     /\ solverTmp = EmptySnap
@@ -92,16 +98,20 @@ Init ==
     /\ resumeStatus = "idle"
     /\ resumedSnap = EmptySnap
     /\ dofsMutated = FALSE
+    /\ traceMutated = FALSE
     /\ liveDigest \in DigestSet
     /\ liveScales \in ScaleSet
     /\ liveOptions \in OptionSet
 
 \* Step 1: At an outer boundary, stage solver_state_checkpoint.json into a temp file.
+\* Forbidden once a terminal checkpoint has been committed.
 StageSolverTmp(term) ==
     /\ runState = "active"
     /\ nextGen <= MaxGen
+    /\ ~solverDisk.terminal
     /\ solverTmp' = [
            gen |-> nextGen,
+           owner |-> activeOwner,
            digest |-> liveDigest,
            scales |-> liveScales,
            options |-> liveOptions,
@@ -109,8 +119,8 @@ StageSolverTmp(term) ==
        ]
     /\ runState' = "writing_solver_tmp"
     /\ UNCHANGED <<
-           nextGen, almTmp, solverDisk, almDisk, committedHistory,
-           maxSolverGen, maxAlmGen, resumeStatus, resumedSnap, dofsMutated,
+           activeOwner, nextGen, almTmp, solverDisk, almDisk, committedHistory,
+           maxSolverGen, maxAlmGen, resumeStatus, resumedSnap, dofsMutated, traceMutated,
            liveDigest, liveScales, liveOptions
        >>
 
@@ -118,14 +128,15 @@ StageSolverTmp(term) ==
 CommitSolverFile ==
     /\ runState = "writing_solver_tmp"
     /\ solverTmp.gen > 0
+    /\ solverTmp.owner = activeOwner
     /\ solverDisk' = solverTmp
     /\ committedHistory' = committedHistory \cup {solverTmp}
     /\ maxSolverGen' = IF solverTmp.gen > maxSolverGen THEN solverTmp.gen ELSE maxSolverGen
     /\ solverTmp' = EmptySnap
     /\ runState' = "solver_committed"
     /\ UNCHANGED <<
-           nextGen, almTmp, almDisk, maxAlmGen,
-           resumeStatus, resumedSnap, dofsMutated,
+           activeOwner, nextGen, almTmp, almDisk, maxAlmGen,
+           resumeStatus, resumedSnap, dofsMutated, traceMutated,
            liveDigest, liveScales, liveOptions
        >>
 
@@ -135,23 +146,24 @@ StageAlmTmp ==
     /\ almTmp' = solverDisk
     /\ runState' = "writing_alm_tmp"
     /\ UNCHANGED <<
-           nextGen, solverTmp, solverDisk, almDisk, committedHistory,
-           maxSolverGen, maxAlmGen, resumeStatus, resumedSnap, dofsMutated,
+           activeOwner, nextGen, solverTmp, solverDisk, almDisk, committedHistory,
+           maxSolverGen, maxAlmGen, resumeStatus, resumedSnap, dofsMutated, traceMutated,
            liveDigest, liveScales, liveOptions
        >>
 
-\* Step 4: Atomic publish of alm_state.partial.json, then advance nextGen.
+\* Step 4: Atomic publish of alm_state.partial.json; terminal commits halt further writes.
 CommitAlmFile ==
     /\ runState = "writing_alm_tmp"
     /\ almTmp.gen > 0
+    /\ almTmp.owner = activeOwner
     /\ almDisk' = almTmp
     /\ maxAlmGen' = IF almTmp.gen > maxAlmGen THEN almTmp.gen ELSE maxAlmGen
     /\ almTmp' = EmptySnap
     /\ nextGen' = almTmp.gen + 1
-    /\ runState' = "active"
+    /\ runState' = IF almTmp.terminal THEN "terminal" ELSE "active"
     /\ UNCHANGED <<
-           solverTmp, solverDisk, committedHistory, maxSolverGen,
-           resumeStatus, resumedSnap, dofsMutated,
+           activeOwner, solverTmp, solverDisk, committedHistory, maxSolverGen,
+           resumeStatus, resumedSnap, dofsMutated, traceMutated,
            liveDigest, liveScales, liveOptions
        >>
 
@@ -163,17 +175,19 @@ Crash ==
     /\ resumeStatus' = "idle"
     /\ resumedSnap' = EmptySnap
     /\ dofsMutated' = FALSE
+    /\ traceMutated' = FALSE
     /\ UNCHANGED <<
-           nextGen, solverTmp, almTmp, solverDisk, almDisk,
+           activeOwner, nextGen, solverTmp, almTmp, solverDisk, almDisk,
            committedHistory, maxSolverGen, maxAlmGen,
            liveDigest, liveScales, liveOptions
        >>
 
-\* Resume after a crash from solver_state_checkpoint.json (the single-stage SSOT).
-\* Note: almDisk is NOT rewritten at resume time — it stays at its prior committed
-\* generation until the next outer boundary completes both writes.
-ResumeFromSolver(reqDigest, reqScales, reqOptions) ==
+\* Resume after a crash under successor owner ``newOwner`` from solver_state_checkpoint.json.
+\* Validates digest, live scales at restored DOFs, inner options, and non-terminal
+\* BEFORE mutating DOFs or truncating evaluation_trace.jsonl.
+ResumeFromSolver(newOwner, reqDigest, reqScales, reqOptions) ==
     /\ runState = "crashed"
+    /\ newOwner \in Runs
     /\ liveDigest' = reqDigest
     /\ liveScales' = reqScales
     /\ liveOptions' = reqOptions
@@ -182,9 +196,11 @@ ResumeFromSolver(reqDigest, reqScales, reqOptions) ==
           /\ solverDisk.digest = reqDigest
           /\ solverDisk.scales = reqScales
           /\ solverDisk.options = reqOptions
-       THEN /\ resumeStatus' = "running"
+       THEN /\ activeOwner' = newOwner
+            /\ resumeStatus' = "running"
             /\ resumedSnap' = solverDisk
             /\ dofsMutated' = TRUE
+            /\ traceMutated' = TRUE
             /\ nextGen' = solverDisk.gen + 1
             /\ solverTmp' = EmptySnap
             /\ almTmp' = EmptySnap
@@ -192,8 +208,14 @@ ResumeFromSolver(reqDigest, reqScales, reqOptions) ==
        ELSE /\ resumeStatus' = "refused"
             /\ resumedSnap' = EmptySnap
             /\ dofsMutated' = FALSE
-            /\ UNCHANGED <<nextGen, solverTmp, almTmp, runState>>
+            /\ traceMutated' = FALSE
+            /\ UNCHANGED <<activeOwner, nextGen, solverTmp, almTmp, runState>>
     /\ UNCHANGED <<solverDisk, almDisk, committedHistory, maxSolverGen, maxAlmGen>>
+
+\* Clean terminal/bounded completion (eliminates artificial dead ends at MaxGen or terminal).
+Done ==
+    /\ (runState = "terminal" \/ (runState = "active" /\ (nextGen > MaxGen \/ solverDisk.terminal)))
+    /\ UNCHANGED vars
 
 Next ==
     \/ \E term \in BOOLEAN : StageSolverTmp(term)
@@ -201,8 +223,9 @@ Next ==
     \/ StageAlmTmp
     \/ CommitAlmFile
     \/ Crash
-    \/ \E d \in DigestSet, sc \in ScaleSet, opt \in OptionSet :
-           ResumeFromSolver(d, sc, opt)
+    \/ \E r \in Runs, d \in DigestSet, sc \in ScaleSet, opt \in OptionSet :
+           ResumeFromSolver(r, d, sc, opt)
+    \/ Done
 
 Spec == Init /\ [][Next]_vars
 
@@ -212,24 +235,23 @@ Spec == Init /\ [][Next]_vars
 TwoFileOrder ==
     almDisk.gen <= solverDisk.gen
 
-\* 2. Committed generations on disk never regress backward across any crash/resume sequence,
-\*    and once active after a resume, nextGen is strictly ahead of solverDisk.gen (no re-issue).
+\* 2. Committed generations never regress backward, and active runs never re-issue committed gens.
 DurableGenMonotonic ==
     /\ solverDisk.gen = maxSolverGen
     /\ almDisk.gen = maxAlmGen
     /\ (runState = "active" => nextGen > solverDisk.gen)
 
-\* 3. Every visible file on disk is either empty or an exact previously committed tuple,
-\*    and every committed generation has a unique snapshot (no conflicting overwrite).
-NoTornOrConflictingHistory ==
+\* 3. Every visible file on disk is empty or an exact committed tuple, with unique gen -> snapshot,
+\*    and no snapshot is ever committed after a terminal generation.
+NoTornOrPostTerminalHistory ==
     /\ (solverDisk = EmptySnap \/ solverDisk \in committedHistory)
     /\ (almDisk = EmptySnap \/ almDisk \in committedHistory)
     /\ \A s1, s2 \in committedHistory : s1.gen = s2.gen => s1 = s2
+    /\ \A s1, s2 \in committedHistory : s1.terminal => s2.gen <= s1.gen
 
-\* 4. DOFs are never mutated unless resume verified all 4 contract checks and resumed
-\*    without regressing behind solverDisk.
+\* 4. Neither DOFs nor evaluation_trace.jsonl are mutated unless resume verified all 4 checks.
 NoMutationOnContractViolation ==
-    dofsMutated =>
+    (dofsMutated \/ traceMutated) =>
         /\ resumeStatus = "running"
         /\ resumedSnap \in committedHistory
         /\ ~resumedSnap.terminal

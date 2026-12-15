@@ -985,7 +985,7 @@ def _alm_fallback_fields(
         "stage2",
         rows,
         problem.thresholds,
-        activity_tolerances=problem._alm_activity_tolerances(),
+        activity_tolerances=problem.alm_activity_tolerances(),
     )
     return {
         "ALM_SCHEMA_VERSION": alm_adapter.ALM_SCHEMA_VERSION,
@@ -1012,7 +1012,7 @@ def _make_outer_boundary_callback(
     output_root: Path,
     problem: stage2_objectives.Stage2Problem,
     controls: alm_adapter.AlmControls,
-    smoothing_state: stage2_objectives._AlmSmoothingState,
+    smoothing_state: stage2_objectives.AlmSmoothingState,
 ):
     """Build the ALM outer-boundary callback that saves state and adapts widths."""
     def callback(checkpoint: alm_adapter.AlmCheckpoint) -> None:
@@ -1043,7 +1043,7 @@ def _make_outer_boundary_callback(
                 or smoothing_state.curvature_smoothing != previous_curvature
             )
             if changed:
-                problem._set_alm_smoothing(
+                problem.set_alm_smoothing(
                     smoothing_state.distance_smoothing,
                     smoothing_state.curvature_smoothing,
                 )
@@ -1389,7 +1389,7 @@ def _results_payload(
     optimizer_success: bool,
     alm_outcome,
     alm_failure_reason: str | None,
-    smoothing_state: stage2_objectives._AlmSmoothingState | None,
+    smoothing_state: stage2_objectives.AlmSmoothingState | None,
     packet_written: bool,
     packet_failure: str | None,
     output_bs_sha256: str,
@@ -1783,7 +1783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         result_x = getattr(result, "x", None)
         if result_x is not None:
-            problem._set_x(np.asarray(result_x, dtype=float))
+            problem.set_x(np.asarray(result_x, dtype=float))
         iterations = int(getattr(result, "nit", 0) or 0)
         optimizer_success = bool(getattr(result, "success", False))
         termination_message = str(getattr(result, "message", "optimizer_complete"))
@@ -1799,15 +1799,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 [np.inf if pair[1] is None else pair[1] for pair in bounds]
             )
             x0 = np.clip(x0, lower, upper)
-            problem._set_x(x0)
+            problem.set_x(x0)
         widths = controls.smoothing
-        smoothing_state = stage2_objectives._AlmSmoothingState(
+        smoothing_state = stage2_objectives.AlmSmoothingState(
             distance_smoothing=float(widths["distance"]),
             curvature_smoothing=float(widths["curvature"]),
             distance_smoothing_min=float(widths["distance"])
-            * stage2_objectives._ALM_SMOOTHING_FLOOR_FRACTION,
+            * stage2_objectives.ALM_SMOOTHING_FLOOR_FRACTION,
             curvature_smoothing_min=float(widths["curvature"])
-            * stage2_objectives._ALM_SMOOTHING_FLOOR_FRACTION,
+            * stage2_objectives.ALM_SMOOTHING_FLOOR_FRACTION,
         )
         callback = _make_outer_boundary_callback(
             output_root, problem, controls, smoothing_state
@@ -1822,7 +1822,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             restore_state=problem.restore,
             base_bounds=bounds,
             dof_scale=None,
-            activity_tolerances=problem._alm_activity_tolerances(),
+            activity_tolerances=problem.alm_activity_tolerances(),
         )
         callbacks = alm_adapter.AlmCallbacks(on_outer_boundary=callback)
         try:
@@ -1840,7 +1840,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if alm_outcome is not None:
             outcome_x = getattr(alm_outcome, "x", None)
             if outcome_x is not None:
-                problem._set_x(np.asarray(outcome_x, dtype=float))
+                problem.set_x(np.asarray(outcome_x, dtype=float))
             iterations = int(getattr(alm_outcome, "nit", 0) or 0)
             optimizer_success = bool(getattr(alm_outcome, "success", False))
             termination_message = str(

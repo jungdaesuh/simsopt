@@ -111,7 +111,8 @@ def create_multifilament_grid(curve, numfilaments_n, numfilaments_b, gapsize_n, 
                winding surface; required for that frame and ignored otherwise.
         surface_midplane_z: for ``frame='surface_tangent'``, the height of that axis circle.
     """
-    assert frame in ['centroid', 'frenet', 'surface_tangent']
+    if frame not in ('centroid', 'frenet', 'surface_tangent'):
+        raise ValueError(f"frame must be 'centroid', 'frenet', or 'surface_tangent'; got {frame!r}")
     if numfilaments_n % 2 == 1:
         shifts_n = np.arange(numfilaments_n) - numfilaments_n//2
     else:

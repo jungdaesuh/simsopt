@@ -258,3 +258,10 @@ class MultifilamentTesting(unittest.TestCase):
                 assert err_new < 0.55**2 * err
                 err = err_new
                 print("err", err)
+
+    def test_invalid_frame_raises_value_error(self):
+        base_curves, _, _, _, _ = get_data("ncsx", coil_order=4, points_per_period=10)
+        with self.assertRaises(ValueError):
+            create_multifilament_grid(
+                base_curves[0], 2, 2, 0.01, 0.01, frame="surface-tangent"
+            )

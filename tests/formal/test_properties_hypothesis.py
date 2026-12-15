@@ -133,8 +133,11 @@ def test_threshold_and_barrier_validators_reject_hostile_inputs(bad_value):
         with pytest.raises(ValueError):
             alm_adapter.require_positive_alm_threshold("threshold", bad_value)
     if bad_value is not None:
-        live_dofs = np.array([1.0, 2.0])
-        initial_dofs = live_dofs.copy()
+        # Distinct entry vs trial DOFs so failure restoration must actually move
+        # live_dofs back to entry_dofs after evaluate() mutates it to x0.
+        entry_dofs = np.array([9.0, 9.0])
+        live_dofs = entry_dofs.copy()
+        trial_x0 = np.array([1.0, 2.0])
         raw = alm_adapter.RawEvaluation(
             base_value=1.0,
             base_grad=np.array([0.0, 0.0]),
@@ -158,7 +161,7 @@ def test_threshold_and_barrier_validators_reject_hostile_inputs(bad_value):
 
         problem = alm_adapter.AlmProblem(
             stage="single_stage",
-            x0=initial_dofs.copy(),
+            x0=trial_x0.copy(),
             dof_names=("a", "b"),
             row_names=("coil_coil_spacing",),
             evaluate=eval_fn,
@@ -175,7 +178,7 @@ def test_threshold_and_barrier_validators_reject_hostile_inputs(bad_value):
         with pytest.raises(ValueError, match="rejection_barrier_factor") as exc_info:
             alm_adapter.run_alm(problem, controls)
         assert not isinstance(exc_info.value, UnusableEvaluation)
-        assert np.array_equal(live_dofs, initial_dofs)
+        assert np.array_equal(live_dofs, entry_dofs)
 
 
 @h_settings(max_examples=30, deadline=None)
@@ -311,13 +314,17 @@ def test_boozer_chord_newton_cache_stateful_invariants(giuliani_boozer_seed, ops
             saved_cache_len = len(getattr(boozer, "_chord_cache", ()))
             hits_before = boozer.chord_newton_stats.chord_hits
             before_dofs = surf.x.copy()
-            perturbed = before_dofs + 1e-3
+            # Perturb strongly and allow 2 Newton steps so Newton actually steps
+            # and diverges, exercising real rollback to ``perturbed``.
+            perturbed = before_dofs.copy()
+            perturbed[0] += 0.25
             surf.x = perturbed.copy()
             boozer.need_to_run_code = True
             res_fail = boozer.minimize_boozer_penalty_constraints_newton(
-                tol=1e-30, maxiter=0, constraint_weight=1.0, iota=0.4, G=None
+                tol=1e-30, maxiter=2, constraint_weight=1.0, iota=0.4, G=None
             )
             assert not res_fail["success"]
+            assert res_fail["iter"] >= 1
             assert np.array_equal(surf.x, perturbed)
             assert len(getattr(boozer, "_chord_cache", ())) == saved_cache_len
             assert boozer.chord_newton_stats.chord_hits == hits_before
@@ -409,8 +416,9 @@ def test_checkpoint_atomic_write_crash_and_resume_contract_replay(tmp_path, monk
     assert len(checkpoints) >= 2
     state_file = tmp_path / "alm_state.partial.json"
     committed_bytes = state_file.read_bytes()
-    # Both temp file and parent directory were fsynced on each publish.
-    assert len(fsync_fds) >= 2 * len(checkpoints)
+    # Both temp file and parent directory (on POSIX) were fsynced on each publish.
+    min_fsyncs_per_write = 1 if os.name == "nt" else 2
+    assert len(fsync_fds) >= min_fsyncs_per_write * len(checkpoints)
 
     # Crash simulation: mid-write OSError during os.replace leaves committed file
     # byte-identical and cleans up temporary file.

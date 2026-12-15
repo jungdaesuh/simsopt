@@ -1293,28 +1293,42 @@ class _TraceWriter:
         if resume_existing:
             checkpoint_index = int(start_index)
             if existing:
-                if len(existing) < checkpoint_index:
+                origin = existing[0].get("index")
+                if type(origin) is not int or origin < 0 or origin > checkpoint_index:
+                    raise ValueError(
+                        "evaluation_trace.jsonl line 1 carries invalid starting index "
+                        f"{origin!r} for checkpoint index {checkpoint_index}"
+                    )
+                expected_count = checkpoint_index - origin
+                if len(existing) < expected_count:
                     raise ValueError(
                         "trace_next_index exceeds the existing evaluation_trace.jsonl "
-                        f"line count ({len(existing)} lines, checkpoint index {checkpoint_index})"
+                        f"line count ({len(existing)} lines starting at {origin}, checkpoint index {checkpoint_index})"
                     )
-                for position, entry in enumerate(existing[:checkpoint_index]):
+                for position, entry in enumerate(existing[:expected_count]):
                     line_index = entry.get("index")
-                    if type(line_index) is not int or line_index != position:
+                    expected_index = origin + position
+                    if type(line_index) is not int or line_index != expected_index:
                         raise ValueError(
                             "evaluation_trace.jsonl line "
-                            f"{position + 1} carries index {line_index!r}; expected {position}"
+                            f"{position + 1} carries index {line_index!r}; expected {expected_index}"
                         )
-                if len(existing) > checkpoint_index:
-                    existing = existing[:checkpoint_index]
+                if len(existing) > expected_count:
+                    existing = existing[:expected_count]
                     self._write_jsonl_atomic(existing)
+                self._origin_index = origin
+            else:
+                self._origin_index = checkpoint_index
             # An empty trace may resume from a checkpoint written into another
             # folder; indices continue from trace_next_index without old lines.
         else:
             existing = []
+            self._origin_index = 0
         self._lines: list[dict[str, object]] = existing
         self._process_start_position = len(existing)
-        self._has_complete_history = len(existing) == int(start_index)
+        self._has_complete_history = (
+            self._origin_index == 0 and len(existing) == int(start_index)
+        )
         self._next_index = int(start_index) if existing or resume_existing else 0
         if existing:
             last_index = existing[-1].get("index")
@@ -3164,22 +3178,32 @@ def _seed_runtime_fields(prepared: _PreparedRun) -> dict[str, object]:
 
 def _packet_fields_for_write(
     prepared: _PreparedRun,
+    problem: single_stage_objectives.SingleStageProblem | None = None,
 ) -> handoff.ResumePacketFields:
-    """Resume-packet metadata fields reflecting this run's settings and packet."""
+    """Resume-packet metadata fields reflecting live winding geometry when present."""
     packet = prepared.packet
     settings = prepared.settings
+    live_radii = None if problem is None else problem.winding_geometry_radii()
+    if live_radii is not None:
+        winding_major_radius_m, winding_minor_radius_m, winding_r0_coefficient_m = live_radii
+        banana_surf_radius_m = winding_minor_radius_m
+    else:
+        winding_major_radius_m = float(settings.banana_surf_major_radius_m)
+        winding_minor_radius_m = float(packet.winding_minor_radius_m)
+        winding_r0_coefficient_m = float(settings.banana_surf_major_radius_m)
+        banana_surf_radius_m = float(settings.banana_surf_radius_m)
     return handoff.ResumePacketFields(
         tf_current_A=float(packet.tf_current_A),
         major_radius_m=float(packet.major_radius_m),
         toroidal_flux_s=float(packet.toroidal_flux_s),
-        banana_surf_radius_m=float(settings.banana_surf_radius_m),
+        banana_surf_radius_m=float(banana_surf_radius_m),
         order=int(packet.order),
         banana_init_current_A=float(packet.banana_init_current_A),
         flip_banana=bool(packet.flip_banana),
         coil_groups=packet.coil_groups,
-        winding_major_radius_m=float(settings.banana_surf_major_radius_m),
-        winding_minor_radius_m=float(packet.winding_minor_radius_m),
-        winding_r0_coefficient_m=float(settings.banana_surf_major_radius_m),
+        winding_major_radius_m=float(winding_major_radius_m),
+        winding_minor_radius_m=float(winding_minor_radius_m),
+        winding_r0_coefficient_m=float(winding_r0_coefficient_m),
         wout_path=Path(prepared.args.equilibrium_path),
         cc_threshold_m=float(settings.thresholds["coil_coil_spacing"]),
         curvature_threshold_inv_m=float(settings.thresholds["max_curvature"]),
@@ -3233,7 +3257,7 @@ class _RunContext:
             boozer_surface=self.problem.boozer_surface,
             iota=iota_value,
             G=G_value,
-            fields=_packet_fields_for_write(self.prepared),
+            fields=_packet_fields_for_write(self.prepared, self.problem),
             stem="single_stage",
             device=self.prepared.device,
         )
@@ -3593,6 +3617,30 @@ def _initial_context(
                     raise ValueError(
                         f"realized_scales differs from alm.constraint_scales for row {row!r}"
                     )
+            validation_controls = (
+                dataclasses.replace(
+                    prepared.controls,
+                    maxiter=int(args.resume_solver_continuation_maxiter),
+                )
+                if args.resume_solver_continuation_maxiter is not None
+                else prepared.controls
+            )
+            validation_problem = alm_adapter.AlmProblem(
+                stage="single_stage",
+                x0=resume_x0_override.copy(),
+                dof_names=problem.dof_names,
+                row_names=row_names,
+                evaluate=problem.evaluate_alm_raw,
+                snapshot_state=problem.snapshot,
+                restore_state=problem.restore,
+                base_bounds=None,
+                dof_scale=None,
+            )
+            alm_adapter.validate_resume(
+                validation_problem,
+                validation_controls,
+                alm_payload,
+            )
             resumed_snapshot = problem.snapshot()
             resumed_rows = None
             accepted_thresholds = {}
@@ -3604,6 +3652,30 @@ def _initial_context(
                 raise ValueError(
                     "accepted_incumbent.x does not solve for the resumed problem"
                 )
+            validation_controls = (
+                dataclasses.replace(
+                    prepared.controls,
+                    maxiter=int(args.resume_solver_continuation_maxiter),
+                )
+                if args.resume_solver_continuation_maxiter is not None
+                else prepared.controls
+            )
+            validation_problem = alm_adapter.AlmProblem(
+                stage="single_stage",
+                x0=resume_x0_override.copy(),
+                dof_names=problem.dof_names,
+                row_names=row_names,
+                evaluate=problem.evaluate_alm_raw,
+                snapshot_state=problem.snapshot,
+                restore_state=problem.restore,
+                base_bounds=None,
+                dof_scale=None,
+            )
+            alm_adapter.validate_resume(
+                validation_problem,
+                validation_controls,
+                alm_payload,
+            )
             resumed_snapshot = problem.snapshot()
             thresholds_from_raw = {
                 str(key): float(value) for key, value in raw.thresholds.items()
@@ -3754,7 +3826,7 @@ def _write_best_feasible_artifacts(context: _RunContext) -> None:
             boozer_surface=context.problem.boozer_surface,
             iota=iota,
             G=G,
-            fields=_packet_fields_for_write(context.prepared),
+            fields=_packet_fields_for_write(context.prepared, context.problem),
             stem="single_stage",
             device=context.prepared.device,
         )

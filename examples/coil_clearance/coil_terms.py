@@ -279,7 +279,7 @@ class PoloidalExtent(Optimizable):
             )
         )
         self._dJ_dprimal = jit(
-            lambda g, gd, r0: grad(self._J_jax, argnums=(0, 1))(g, gd, r0)
+            lambda g, gd, r0: grad(self._J_jax, argnums=(0, 1, 2))(g, gd, r0)
         )
 
     def live_R_winding(self) -> float:
@@ -295,12 +295,16 @@ class PoloidalExtent(Optimizable):
     def dJ(self):
         gamma = self.curve.gamma()
         gammadash = self.curve.gammadash()
-        dJ_dgamma, dJ_dgammadash = self._dJ_dprimal(
+        dJ_dgamma, dJ_dgammadash, dJ_dr0 = self._dJ_dprimal(
             gamma, gammadash, self.live_R_winding()
         )
-        return self.curve.dgamma_by_dcoeff_vjp(
+        total = self.curve.dgamma_by_dcoeff_vjp(
             np.asarray(dJ_dgamma)
         ) + self.curve.dgammadash_by_dcoeff_vjp(np.asarray(dJ_dgammadash))
+        frame_deriv = keepout.winding_r0_frame_derivative([self.curve], float(dJ_dr0))
+        if frame_deriv is not None:
+            total = total + frame_deriv
+        return total
 
     return_fn_map = {"J": J, "dJ": dJ}
 
@@ -323,13 +327,22 @@ def max_poloidal_extent_rad(curve, R_winding, Z_winding=0.0) -> float:
     return float(np.max(np.abs(_poloidal_angles(gamma, r0, z0))))
 
 
-def poloidal_extent_signed_constraint(curve, R_winding, theta_threshold, *, Z_winding=0.0):
+def poloidal_extent_signed_constraint(
+    curve, R_winding, theta_threshold, *, Z_winding=0.0, live_winding_frame: bool = False
+):
     """Hard signed value and gradient of ``max|theta_in| - theta_threshold``.
 
     The gradient is with respect to the free DOFs of ``curve``; the value and
     angle are in radians. The gradient follows the single maximal sample.
+    When ``live_winding_frame=True`` and ``curve`` lies on a winding surface,
+    ``R_winding`` tracks ``surf.get_rc(0, 0)`` and its explicit frame derivative
+    is included.
     """
-    r0 = _positive("R_winding", R_winding)
+    r0 = (
+        keepout.live_winding_r0([curve], _positive("R_winding", R_winding))
+        if live_winding_frame
+        else _positive("R_winding", R_winding)
+    )
     z0 = _finite("Z_winding", Z_winding)
     threshold = _finite("theta_threshold", theta_threshold)
     if not 0.0 < threshold <= math.pi:
@@ -348,9 +361,17 @@ def poloidal_extent_signed_constraint(curve, R_winding, theta_threshold, *, Z_wi
     theta_grad[:, 1] = a * gamma[:, 1] / (safe_R * denominator)
     theta_grad[:, 2] = b / denominator
     point_gradient = np.zeros_like(gamma)
+    d_r0 = 0.0
     if theta[index] != 0.0:
-        point_gradient[index] = np.sign(theta[index]) * theta_grad[index]
-    grad_value = np.asarray(curve.dgamma_by_dcoeff_vjp(point_gradient)(curve), dtype=float)
+        sign_i = float(np.sign(theta[index]))
+        point_gradient[index] = sign_i * theta_grad[index]
+        d_r0 = sign_i * float(-a[index] / denominator[index])
+    deriv = curve.dgamma_by_dcoeff_vjp(point_gradient)
+    if live_winding_frame and d_r0 != 0.0:
+        frame_deriv = keepout.winding_r0_frame_derivative([curve], d_r0)
+        if frame_deriv is not None:
+            deriv = deriv + frame_deriv
+    grad_value = np.asarray(deriv(curve), dtype=float)
     return signed_value, grad_value
 
 
@@ -362,6 +383,7 @@ def smooth_max_poloidal_extent_signed_constraint(
     objective_optimizable,
     *,
     Z_winding=0.0,
+    live_winding_frame: bool = False,
 ):
     """Smooth, hard and gradient ``max|theta_in| - theta_threshold``, radians.
 
@@ -369,8 +391,15 @@ def smooth_max_poloidal_extent_signed_constraint(
     inboard angle, so it is differentiable through the absolute-value corner at
     zero. Returns ``(smooth_signed_value, gradient, hard_signed_value)``; the
     gradient is taken over ``objective_optimizable``'s free DOFs.
+    When ``live_winding_frame=True`` and ``curve`` lies on a winding surface,
+    ``R_winding`` tracks ``surf.get_rc(0, 0)`` and its explicit frame derivative
+    is included.
     """
-    r0 = _positive("R_winding", R_winding)
+    r0 = (
+        keepout.live_winding_r0([curve], _positive("R_winding", R_winding))
+        if live_winding_frame
+        else _positive("R_winding", R_winding)
+    )
     z0 = _finite("Z_winding", Z_winding)
     threshold = _finite("theta_threshold", theta_threshold)
     temperature_value = _positive("temperature", temperature)
@@ -392,12 +421,13 @@ def smooth_max_poloidal_extent_signed_constraint(
     theta_grad[:, 1] = a * gamma[:, 1] / (safe_R * denominator)
     theta_grad[:, 2] = b / denominator
     angle_weights = weights[: len(theta)] - weights[len(theta) :]
-    grad_value = np.asarray(
-        curve.dgamma_by_dcoeff_vjp(angle_weights[:, None] * theta_grad)(
-            objective_optimizable
-        ),
-        dtype=float,
-    )
+    deriv = curve.dgamma_by_dcoeff_vjp(angle_weights[:, None] * theta_grad)
+    if live_winding_frame:
+        d_r0 = float(np.sum(angle_weights * (-a / denominator)))
+        frame_deriv = keepout.winding_r0_frame_derivative([curve], d_r0)
+        if frame_deriv is not None:
+            deriv = deriv + frame_deriv
+    grad_value = np.asarray(deriv(objective_optimizable), dtype=float)
     return smooth_max - threshold, grad_value, hard_max - threshold
 
 
