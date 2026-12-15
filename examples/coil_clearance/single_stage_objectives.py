@@ -1316,6 +1316,10 @@ class SingleStageProblem:
         """ALM rows in ``constraint_table.ROW_ORDER`` order."""
         return self._row_names
 
+    def hardware_keepout_objective(self) -> Optimizable | None:
+        """The hardware keep-out term's objective, or None without a keep-out term."""
+        return self._terms["hardware_keepout"].objective
+
     def value_and_grad(
         self,
         x: np.ndarray,
@@ -1356,16 +1360,31 @@ class SingleStageProblem:
         )
         return evaluation.value, evaluation.grad
 
-    def evaluate_alm_raw(self, x: np.ndarray) -> alm_adapter.RawEvaluation:
-        """Raw signed ALM rows and donor base value at ``x``."""
+    def evaluate_alm_raw(
+        self,
+        x: np.ndarray,
+        *,
+        reject_solved=None,
+    ) -> alm_adapter.RawEvaluation:
+        """Raw signed ALM rows and donor base value at ``x``.
+
+        ``reject_solved`` is called with the trial DOF vector after a successful
+        surface solve and before any term or row is evaluated; a non-empty
+        reason string rejects the trial with the failed-solve RawEvaluation.
+        """
+        if reject_solved is not None and not callable(reject_solved):
+            raise ValueError("reject_solved must be None or callable")
         checked = self._checked_x(x)
-        evaluation = self._evaluate(checked, with_rows=True)
+        evaluation = self._evaluate(
+            checked, with_rows=True, reject_solved=reject_solved
+        )
         n = len(self.dof_names)
         m = len(self._row_names)
         thresholds = (
             dict(evaluation.thresholds) if evaluation is not None else dict(self._last_thresholds)
         )
         if evaluation is None or not math.isfinite(evaluation.value):
+            rejection_reason = self._last_rejection_reason
             raw = alm_adapter.RawEvaluation(
                 base_value=float("nan"),
                 base_grad=np.full(n, float("nan")),
@@ -1376,12 +1395,18 @@ class SingleStageProblem:
                 dual_update_values=np.full(m, float("nan")),
                 thresholds=thresholds,
                 rejected=True,
-                diagnostics={"rejected_reason": "surface_solve_failed"},
+                diagnostics={
+                    "rejected_reason": (
+                        rejection_reason
+                        if rejection_reason is not None
+                        else "surface_solve_failed"
+                    )
+                },
             )
             self._record_last_evaluation(
                 value=float("nan"),
                 grad=np.full(n, float("nan")),
-                rejection_reason=None,
+                rejection_reason=rejection_reason,
             )
             return raw
         values, grads, hard, dual = evaluation.rows

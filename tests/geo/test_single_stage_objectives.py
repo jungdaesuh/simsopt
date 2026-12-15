@@ -1115,6 +1115,56 @@ class RealFieldTests(unittest.TestCase):
         self.assertEqual(value_before, value_after)
         self.assertTrue(np.array_equal(gradient_before, gradient_after))
 
+    def test_evaluate_alm_raw_reject_solved_skips_rows_and_terms_and_restores_state(self):
+        problem = self.centered_problem
+        x0 = problem.x.copy()
+        raw_before = problem.evaluate_alm_raw(x0)
+        self.assertFalse(raw_before.rejected)
+        trial = self._trial_x(problem)
+        seen = []
+        reason = "synthetic_rejected_alm_trial"
+
+        def reject(trial_x):
+            seen.append(np.array(trial_x, copy=True))
+            return reason
+
+        with mock.patch.object(
+            problem._terms["length"],
+            "value",
+            side_effect=AssertionError("term evaluated"),
+        ), mock.patch.object(
+            sso.SingleStageProblem,
+            "_row_values",
+            side_effect=AssertionError("rows evaluated"),
+        ):
+            raw = problem.evaluate_alm_raw(trial, reject_solved=reject)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(np.array_equal(seen[0], trial))
+        self.assertTrue(raw.rejected)
+        self.assertEqual(raw.diagnostics["rejected_reason"], reason)
+        self.assertEqual(raw.row_names, problem.alm_row_names())
+        self.assertTrue(math.isnan(raw.base_value))
+        self.assertTrue(np.all(np.isnan(raw.base_grad)))
+        self.assertTrue(np.all(np.isnan(raw.values)))
+        self.assertTrue(np.all(np.isnan(raw.grads)))
+        self.assertTrue(np.all(np.isnan(raw.hard_values)))
+        self.assertTrue(np.all(np.isnan(raw.dual_update_values)))
+        evaluation = problem.last_evaluation()
+        self.assertIsNotNone(evaluation)
+        self.assertEqual(evaluation.rejection_reason, reason)
+        self.assertTrue(math.isnan(evaluation.value))
+        self.assertTrue(np.all(np.isnan(evaluation.grad)))
+        self.assertIsNone(evaluation.hard_row_values)
+        self.assertTrue(evaluation.report.success)
+        raw_after = problem.evaluate_alm_raw(x0)
+        self.assertFalse(raw_after.rejected)
+        self.assertEqual(raw_after.base_value, raw_before.base_value)
+        self.assertTrue(np.array_equal(raw_after.base_grad, raw_before.base_grad))
+        self.assertTrue(np.array_equal(raw_after.values, raw_before.values))
+        self.assertTrue(np.array_equal(raw_after.hard_values, raw_before.hard_values))
+        with self.assertRaises(ValueError):
+            problem.evaluate_alm_raw(x0, reject_solved="not callable")
+
     def test_value_and_grad_keep_callbacks_match_plain_call(self):
         problem = self.centered_problem
         x0 = problem.x.copy()
@@ -1485,7 +1535,8 @@ class KeepoutWiringTests(unittest.TestCase):
         settings = sso.single_stage_settings_from_args(args, self.packet, loaded, device=spec)
         problem = sso.build_single_stage_problem(self.packet, WOUT, settings)
         self.assertIn("hardware_keepout", problem.alm_row_names())
-        term = problem._terms["hardware_keepout"].objective
+        term = problem.hardware_keepout_objective()
+        self.assertIsNotNone(term)
         _signed, _gradient, hard, _dual = term.alm_row()
         raw = problem.evaluate_alm_raw(problem.x)
         index = problem.alm_row_names().index("hardware_keepout")
@@ -1505,6 +1556,13 @@ class KeepoutWiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             args, manifest = self._sdf_config(Path(name))
             self._check_only(args, manifest)
+
+    def test_hardware_keepout_objective_accessor(self):
+        settings = sso.single_stage_settings_from_args(
+            _args(), self.packet, None, device=_spec()
+        )
+        problem = sso.build_single_stage_problem(self.packet, WOUT, settings)
+        self.assertIsNone(problem.hardware_keepout_objective())
 
     def test_values_only_hard_rows_match_gradient_path_without_row_gradients(self):
         with tempfile.TemporaryDirectory() as name:
@@ -1530,7 +1588,8 @@ class KeepoutWiringTests(unittest.TestCase):
                 row_name: float(hard_value)
                 for row_name, hard_value in zip(raw.row_names, raw.hard_values)
             }
-            keepout_term = problem._terms["hardware_keepout"].objective
+            keepout_term = problem.hardware_keepout_objective()
+            self.assertIsNotNone(keepout_term)
             with mock.patch.object(
                 sso,
                 "smooth_min_curve_curve_signed_constraint",
