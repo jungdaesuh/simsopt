@@ -2075,7 +2075,11 @@ def _validate_resume_loop_limits(
             if last_raise_idx is not None or starts_at_outer1:
                 start_idx = 0 if last_raise_idx is None else last_raise_idx + 1
                 exp_f, exp_s = float(base_ftol), float(base_stol)
-                had_stall_continue = last_raise_idx is None and max_evicted > 0
+                had_stall_continue = (
+                    last_raise_idx is None
+                    and max_evicted > 0
+                    and int(settings.max_subproblem_continuations) > 0
+                )
                 for entry in parsed_resume.history[start_idx:]:
                     if entry["action"] == "dual_update":
                         exp_f = max(exp_f / pen_scale_f, min_f)
@@ -2125,6 +2129,7 @@ def _validate_resume_loop_limits(
                     + (1 if h0_is_dual else 0)
                     + vis_duals_after_0
                 )
+                evicted_stall_possible = int(settings.max_subproblem_continuations) > 0
                 tol_reachable = False
                 cand_f, cand_s = float(base_ftol), float(base_stol)
                 for d_step in range(max_duals + 1):
@@ -2134,7 +2139,7 @@ def _validate_resume_loop_limits(
                         allow_stall = (
                             vis_stall_after_0
                             if (d_step == vis_duals_after_0 and h0_can_be_raise)
-                            else True
+                            else (vis_stall_after_0 or evicted_stall_possible)
                         )
                         if allow_stall:
                             if cur_stol <= cand_s * (1.0 + 1e-12):

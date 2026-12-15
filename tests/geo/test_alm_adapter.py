@@ -2263,6 +2263,60 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="below stationarity_tol"):
         alm_adapter.validate_resume(p_sf_res, c_small_floor, sf_below_floor)
 
+    # Evicted history with max_subproblem_continuations=0 cannot have any evicted stall continuation,
+    # so dividing the genuine outer-513 stationarity tolerance by 10 must be rejected.
+    c_nocont = _controls(
+        argv=(
+            "--alm-max-outer",
+            "514",
+            "--alm-max-subproblem-continuations",
+            "0",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--alm-penalty-init",
+            "1.0",
+            "--alm-penalty-scale",
+            "1.0005",
+            "--alm-penalty-max",
+            "100.0",
+            "--alm-trust-radius-init",
+            "0.001",
+            "--alm-trust-radius-grow",
+            "1.0001",
+            "--maxiter",
+            "2000",
+        )
+    )
+    p_nc513, _ = _problem(
+        x0=(20.0, 5.0), limit=10.0, f_scale=100.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
+    )
+    nc513_last: dict | None = None
+
+    def _capture_o513(ckpt):
+        nonlocal nc513_last
+        if int(ckpt.payload["resume_policy"]["completed_outer_iterations"]) == 513:
+            nc513_last = alm_adapter._owned_copy(ckpt.payload)
+            raise _Boom("stop_513")
+
+    with pytest.raises(_Boom):
+        alm_adapter.run_alm(
+            p_nc513,
+            c_nocont,
+            callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=_capture_o513),
+        )
+    assert nc513_last is not None
+    assert int(nc513_last["history"][0]["outer_iteration"]) == 2
+    p_nc513_res, _ = _problem(
+        x0=nc513_last["x"], limit=10.0, f_scale=100.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
+    )
+    alm_adapter.validate_resume(p_nc513_res, c_nocont, nc513_last)
+    nc513_tight = json.loads(json.dumps(nc513_last))
+    nc513_tight["resume_policy"]["update_stationarity_tol"] = (
+        float(nc513_last["resume_policy"]["update_stationarity_tol"]) * 0.1
+    )
+    with pytest.raises(ValueError, match="not reachable from penalty"):
+        alm_adapter.validate_resume(p_nc513_res, c_nocont, nc513_tight)
+
     # R18b Major #3 & R19 continuation-tightening path: altered update_stationarity_tol after a
     # penalty increase must fail, while a continuation-tightened stationarity tol after a stall
     # subproblem_continue stays valid when within [stationarity_tol, scheduled_tol].
