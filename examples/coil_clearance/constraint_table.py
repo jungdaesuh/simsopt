@@ -311,6 +311,10 @@ class DeviceSpec:
       major radius (min < max).
     - ``winding_minor_radius_min_m``, ``winding_minor_radius_max_m``: corridor for
       a freed winding-surface minor radius (min < max).
+    - ``target_lcfs_search_min_major_radius_m``: smallest target LCFS major
+      radius the geometry preflight considers, metres.
+    - ``target_lcfs_search_step_m``: step between target LCFS major-radius
+      preflight candidates, metres.
     - ``tf_current_default_a``, ``banana_current_default_a``: default currents.
     - ``volume_target_m3``: plasma volume target.
     - ``toroidal_flux_s``: VMEC normalized toroidal-flux label s of the target
@@ -348,6 +352,8 @@ class DeviceSpec:
     winding_surface_major_radius_max_m: float
     winding_minor_radius_min_m: float
     winding_minor_radius_max_m: float
+    target_lcfs_search_min_major_radius_m: float
+    target_lcfs_search_step_m: float
     tf_current_default_a: float
     banana_current_default_a: float
     volume_target_m3: float

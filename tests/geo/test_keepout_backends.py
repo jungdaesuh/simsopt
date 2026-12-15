@@ -68,6 +68,8 @@ def _spec(**overrides):
         "winding_surface_major_radius_max_m": 3.5,
         "winding_minor_radius_min_m": 1.5,
         "winding_minor_radius_max_m": 2.5,
+        "target_lcfs_search_min_major_radius_m": 2.0,
+        "target_lcfs_search_step_m": 0.5,
         "tf_current_default_a": -1000.0,
         "banana_current_default_a": 1000.0,
         "volume_target_m3": 2.0,

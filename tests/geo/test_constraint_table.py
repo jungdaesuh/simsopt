@@ -78,6 +78,8 @@ SYNTHETIC_SPEC = {
     "winding_surface_major_radius_max_m": 3.5,
     "winding_minor_radius_min_m": 1.5,
     "winding_minor_radius_max_m": 2.5,
+    "target_lcfs_search_min_major_radius_m": 2.0,
+    "target_lcfs_search_step_m": 0.5,
     "tf_current_default_a": -1000.0,
     "banana_current_default_a": 1000.0,
     "volume_target_m3": 2.0,
@@ -258,6 +260,8 @@ def test_device_spec_loads_synthetic_values_and_derived_members():
     assert spec.coil_length_min_m == 1.0
     assert spec.target_lcfs_max_major_radius_m == 3.0
     assert spec.target_lcfs_max_minor_radius_m == 1.5
+    assert spec.target_lcfs_search_min_major_radius_m == 2.0
+    assert spec.target_lcfs_search_step_m == 0.5
     assert spec.lcfs_outboard_edge_cap_m(3.0, 2.0) == 4.5
     assert spec.lcfs_inboard_edge_cap_m(3.0, 2.0) == 1.5
     assert isinstance(spec.finite_build_numfilaments_n, int)
@@ -304,6 +308,8 @@ NEW_DEVICE_SPEC_KEYS = (
     "winding_surface_major_radius_max_m",
     "winding_minor_radius_min_m",
     "winding_minor_radius_max_m",
+    "target_lcfs_search_min_major_radius_m",
+    "target_lcfs_search_step_m",
     "channel_inner_radius_margin_m",
     "toroidal_flux_s",
 )
@@ -343,6 +349,10 @@ def test_device_spec_json_round_trip_and_key_closure():
         ({"winding_surface_major_radius_max_m": 2.5}, "winding_surface_major_radius_max_m"),
         ({"winding_minor_radius_min_m": 2.5}, "winding_minor_radius_min_m"),
         ({"winding_minor_radius_max_m": 1.5}, "winding_minor_radius_max_m"),
+        ({"target_lcfs_search_min_major_radius_m": 0.0}, "target_lcfs_search_min_major_radius_m"),
+        ({"target_lcfs_search_min_major_radius_m": -0.1}, "target_lcfs_search_min_major_radius_m"),
+        ({"target_lcfs_search_step_m": 0.0}, "target_lcfs_search_step_m"),
+        ({"target_lcfs_search_step_m": -0.1}, "target_lcfs_search_step_m"),
         ({"coil_plasma_min_dist_m": 2.0}, "coil_plasma_min_dist_m"),
         ({"coil_plasma_min_dist_m": 2.5}, "coil_plasma_min_dist_m"),
         ({"winding_minor_radius_m": 0.0}, "winding_minor_radius_m"),
