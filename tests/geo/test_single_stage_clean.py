@@ -4204,7 +4204,13 @@ class SingleStageDriverTests(unittest.TestCase):
                     "completed_outer_iterations",
                     lambda c: c["alm"]["resume_policy"].__setitem__("completed_outer_iterations", 99),
                 ),
-                ("penalty_max", lambda c: c["alm"].__setitem__("penalty", 1.0e30)),
+                (
+                    "penalty_max",
+                    lambda c: (
+                        c["alm"].__setitem__("penalty", 1.0e30),
+                        c["alm"]["history"][-1].__setitem__("penalty", 1.0e30),
+                    ),
+                ),
                 (
                     "multiplier_max",
                     lambda c: c["alm"].__setitem__(
@@ -5291,6 +5297,9 @@ class SingleStageDriverTests(unittest.TestCase):
                     lambda c: (
                         [e.__setitem__("inner_iterations", 0) for e in c["alm"]["history"]],
                         c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c.__setitem__("accepted_iterations", 0),
+                        c["run_counters"].__setitem__("accepted_iterations", 0),
+                        c.__setitem__("remaining_maxiter", c["runtime_maxiter"]),
                         c.__setitem__("remaining_inner_maxiter", 2),
                     ),
                     "cannot be 0",
@@ -5300,6 +5309,9 @@ class SingleStageDriverTests(unittest.TestCase):
                     lambda c: (
                         [e.__setitem__("inner_iterations", 0) for e in c["alm"]["history"]],
                         c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c.__setitem__("accepted_iterations", 0),
+                        c["run_counters"].__setitem__("accepted_iterations", 0),
+                        c.__setitem__("remaining_maxiter", c["runtime_maxiter"]),
                         c["alm"].__setitem__("projected_initial_x0", list(c["alm"]["x"])),
                         c.__setitem__("remaining_inner_maxiter", 2),
                     ),
@@ -5310,11 +5322,23 @@ class SingleStageDriverTests(unittest.TestCase):
                     lambda c: (
                         [e.__setitem__("inner_iterations", 0) for e in c["alm"]["history"]],
                         c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c.__setitem__("accepted_iterations", 0),
+                        c["run_counters"].__setitem__("accepted_iterations", 0),
+                        c.__setitem__("remaining_maxiter", c["runtime_maxiter"]),
                         c["alm"].__setitem__("initial_x0", list(c["alm"]["x"])),
                         c["alm"].__setitem__("projected_initial_x0", list(c["alm"]["x"])),
                         c.__setitem__("remaining_inner_maxiter", 2),
                     ),
                     "alm.initial_x0 disagrees",
+                ),
+                (
+                    "inner_below_accepted",
+                    lambda c: (
+                        [e.__setitem__("inner_iterations", 0) for e in c["alm"]["history"]],
+                        c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c.__setitem__("remaining_inner_maxiter", 2),
+                    ),
+                    "less than accepted_iterations",
                 ),
                 (
                     "truncated_history_head",
@@ -5871,6 +5895,79 @@ class SingleStageDriverTests(unittest.TestCase):
                     self._build_argv(
                         root / "out_obj_init",
                         extra=base_extra + ["--resume-solver-checkpoint", str(obj_init_path)],
+                    )
+                )
+
+            # 5. R13 guards: malformed cross-generation siblings (missing completed_action,
+            #    missing x, negative penalty), same-gen bool/int conflation (True == 1),
+            #    penalty/history mismatch, and terminal action resurrection all raise ValueError.
+            malformed_sib_cases = [
+                ("missing_completed_action", lambda s: s["resume_policy"].pop("completed_action")),
+                ("missing_x", lambda s: s.pop("x")),
+                ("negative_penalty", lambda s: s.__setitem__("penalty", -2.0)),
+            ]
+            for label, mutate_sib in malformed_sib_cases:
+                with self.subTest(malformed_sibling=label):
+                    mdir = root / f"malformed_sib_{label}"
+                    mdir.mkdir()
+                    bad_cross_sib = copy.deepcopy(sibling_alm)
+                    mutate_sib(bad_cross_sib)
+                    (mdir / "alm_state.partial.json").write_text(
+                        json.dumps(bad_cross_sib), encoding="utf-8"
+                    )
+                    mckpt = mdir / "solver_state_checkpoint.json"
+                    mckpt.write_text(json.dumps(primary_ckpt), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        rss.main(
+                            self._build_argv(
+                                root / f"out_malformed_{label}",
+                                extra=base_extra + ["--resume-solver-checkpoint", str(mckpt)],
+                            )
+                        )
+
+            bool_dir = root / "same_gen_bool"
+            bool_dir.mkdir()
+            bool_sib = copy.deepcopy(sibling_alm)
+            bool_sib["history"][0]["outer_iteration"] = True
+            (bool_dir / "alm_state.partial.json").write_text(
+                json.dumps(bool_sib), encoding="utf-8"
+            )
+            bool_ckpt = bool_dir / "solver_state_checkpoint.json"
+            bool_ckpt.write_text(json.dumps(same_pri), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "disagrees with sibling"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_same_bool",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(bool_ckpt)],
+                    )
+                )
+
+            pen_dir = root / "pen_mismatch"
+            pen_dir.mkdir()
+            pen_pri = copy.deepcopy(primary_ckpt)
+            pen_pri["alm"]["penalty"] = 20.0
+            pen_ckpt = pen_dir / "solver_state_checkpoint.json"
+            pen_ckpt.write_text(json.dumps(pen_pri), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "disagrees with history"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_pen_mismatch",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(pen_ckpt)],
+                    )
+                )
+
+            resurrect_dir = root / "resurrect_term"
+            resurrect_dir.mkdir()
+            resurrect_pri = copy.deepcopy(same_pri)
+            resurrect_pri["alm"]["resume_policy"]["completed_action"] = "process_budget_exhausted"
+            resurrect_pri["alm"]["history"][-1]["action"] = "process_budget_exhausted"
+            resurrect_ckpt = resurrect_dir / "solver_state_checkpoint.json"
+            resurrect_ckpt.write_text(json.dumps(resurrect_pri), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "not a resumable non-terminal outer action"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_resurrect_term",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(resurrect_ckpt)],
                     )
                 )
 

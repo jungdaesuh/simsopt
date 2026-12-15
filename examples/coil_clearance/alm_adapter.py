@@ -154,6 +154,19 @@ _POSITIVE_MAX: Final[float] = 1e6
 _STATE_FILE_NAME: Final[str] = "alm_state.partial.json"
 # The iteration-0 checkpoint's action; a run resumed from it starts outer 1.
 _INITIAL_ACTION: Final[str] = "initial_state"
+# The only non-terminal outer-ending actions that a resumable boundary (outer >= 1)
+# or a completed non-final outer iteration in history can carry.
+_RESUMABLE_OUTER_ACTIONS: Final[frozenset[str]] = frozenset(
+    {
+        "dual_update",
+        "penalty_increase",
+        "sufficient_decrease_hold",
+        "infeasible_stall_penalty_increase",
+        "subproblem_limit_penalty_increase",
+        "signal_mismatch_penalty_increase",
+        "signal_mismatch_subproblem_limit_penalty_increase",
+    }
+)
 # Accepted points whose evaluation stays available to callbacks and checkpoints.
 _RECENT_POINTS: Final[int] = 64
 
@@ -1649,15 +1662,24 @@ def _validate_resume_loop_limits(
     checked: _CheckedProblem,
     settings: ALMSettings,
     inner_options: Mapping[str, object],
+    *,
+    allow_terminal: bool = False,
 ) -> None:
     """Mirror outer-loop resume cap/bound checks before touching caller state or disk."""
     snapshot = parsed_resume.snapshot
-    alm_checkpointing(inner_options, snapshot)
+    if not allow_terminal:
+        alm_checkpointing(inner_options, snapshot)
     if not np.array_equal(_projected_x0(parsed_resume.x, checked.base_bounds), parsed_resume.x):
         raise ValueError("resume x lies outside base_bounds")
-    if int(snapshot.completed_outer_iterations) >= int(settings.max_outer_iterations):
+    if not allow_terminal and int(snapshot.completed_outer_iterations) >= int(
+        settings.max_outer_iterations
+    ):
         raise ValueError(
             "resume completed_outer_iterations must be less than max_outer_iterations"
+        )
+    if int(snapshot.completed_outer_iterations) > int(settings.max_outer_iterations):
+        raise ValueError(
+            "resume completed_outer_iterations exceeds max_outer_iterations"
         )
 
     def _check_multipliers(values: object, label: str) -> None:
@@ -1711,6 +1733,48 @@ def _validate_resume_loop_limits(
                     raise ValueError(
                         f"resume best-feasible x[{idx}] ({coord}) exceeds upper bound ({upper})"
                     )
+    if int(snapshot.completed_outer_iterations) == 0 and not allow_terminal:
+        if float(snapshot.penalty) != float(settings.penalty_init):
+            raise ValueError(
+                f"resume outer-0 penalty ({snapshot.penalty}) disagrees with "
+                f"penalty_init ({settings.penalty_init})"
+            )
+        if not np.all(np.asarray(snapshot.multipliers, dtype=np.float64) == 0.0):
+            raise ValueError("resume outer-0 multipliers must all be 0.0")
+        if settings.trust_radius_init is None:
+            if snapshot.trust_radius is not None:
+                raise ValueError("resume outer-0 trust_radius must be None")
+        elif snapshot.trust_radius is None or float(snapshot.trust_radius) != float(
+            settings.trust_radius_init
+        ):
+            raise ValueError(
+                f"resume outer-0 trust_radius ({snapshot.trust_radius}) disagrees with "
+                f"trust_radius_init ({settings.trust_radius_init})"
+            )
+        expected_ftol, expected_stol = alm_penalty_schedule_tolerances(
+            settings, float(settings.penalty_init)
+        )
+        if float(snapshot.update_feasibility_tol) != float(expected_ftol):
+            raise ValueError(
+                "resume outer-0 update_feasibility_tol disagrees with penalty_init schedule"
+            )
+        if float(snapshot.update_stationarity_tol) != float(expected_stol):
+            raise ValueError(
+                "resume outer-0 update_stationarity_tol disagrees with penalty_init schedule"
+            )
+        if (
+            snapshot.last_cap_binding_active
+            or snapshot.cap_binding_detected
+            or len(snapshot.cap_binding_indices) != 0
+            or snapshot.penalty_cap_reached
+            or snapshot.penalty_cap_requested is not None
+            or snapshot.sufficient_decrease_measure is not None
+            or snapshot.sufficient_decrease_multipliers is not None
+            or snapshot.sufficient_decrease_penalty is not None
+        ):
+            raise ValueError(
+                "resume outer-0 cap/sufficient-decrease state must be at initial values"
+            )
     cap = settings.history_max_entries
     if cap is not None and len(parsed_resume.history) > int(cap):
         raise ValueError(
@@ -1767,6 +1831,39 @@ def validate_resume(
         run.check_resume_scales(parsed_resume)
     finally:
         problem.restore_state(state_before)
+
+
+def validate_sibling_state(
+    problem: AlmProblem,
+    controls: AlmControls,
+    sibling: Mapping[str, JSON],
+) -> None:
+    """Validate a sibling ``alm_state.partial.json`` payload's full typed schema.
+
+    Allows terminal sibling states and an older generation's ``x`` while
+    enforcing every schema key, numeric type, bound, cap, and history invariant.
+    """
+    checked = _checked_problem(problem)
+    if not isinstance(controls, AlmControls):
+        raise ValueError(f"controls must be AlmControls; got {type(controls).__name__}")
+    controls = _validated_controls(_controls_values(controls), checked.stage)
+    if checked.dof_scale is not None and controls.max_step_displacement_mm <= 0.0:
+        raise ValueError("dof_scale needs --alm-max-step-displacement-mm > 0 (the geometric trust box)")
+    run = _Run(problem, checked, controls, AlmCallbacks())
+    parsed_sibling = _parsed_resume(
+        sibling,
+        checked,
+        run.inner_options,
+        allow_terminal=True,
+        check_x_matches_x0=False,
+    )
+    _validate_resume_loop_limits(
+        parsed_sibling,
+        checked,
+        run.settings,
+        run.inner_options,
+        allow_terminal=True,
+    )
 
 
 def run_alm(
@@ -1921,7 +2018,14 @@ def _parsed_best_feasible(best: object, m: int, n: int) -> ALMFeasibleIncumbentS
         raise ValueError(f"resume best_feasible.evaluation is not a transition encoding: {error}") from error
 
 
-def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapping[str, object]) -> _Resume:
+def _parsed_resume(
+    resume: object,
+    checked: _CheckedProblem,
+    inner_options: Mapping[str, object],
+    *,
+    allow_terminal: bool = False,
+    check_x_matches_x0: bool = True,
+) -> _Resume:
     """The state file's checks that need no evaluation: keys, types, schema,
     stage, scale-rules digest, rows, x and inner options."""
     if not isinstance(resume, Mapping):
@@ -1960,7 +2064,7 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
     if vectors["constraint_scale_sources"] != checked.sources:
         raise ValueError("resume constraint_scale_sources differ from the table's")
     x = np.array(vectors["x"], dtype=np.float64)
-    if not np.array_equal(x, checked.x0):
+    if check_x_matches_x0 and not np.array_equal(x, checked.x0):
         raise ValueError("resume x differs from problem.x0; start the problem at the stored x")
     initial_x0 = np.array(vectors["initial_x0"], dtype=np.float64)
     projected_initial_x0 = np.array(vectors["projected_initial_x0"], dtype=np.float64)
@@ -1991,6 +2095,7 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
     expected_history_keys = set(_HISTORY_FIELDS)
     validated_history: list[dict[str, JSON]] = []
     prev_outer_it = 0
+    prev_pen_val = 0.0
     history_inner_sum = 0
     for idx, entry in enumerate(resume["history"]):
         if set(entry) != expected_history_keys:
@@ -2037,6 +2142,9 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         pen_val = _finite_alm_value(f"resume history[{idx}].penalty", entry["penalty"])
         if pen_val <= 0.0:
             raise ValueError(f"resume history[{idx}].penalty must be positive")
+        if prev_pen_val > 0.0 and pen_val < prev_pen_val:
+            raise ValueError(f"resume history[{idx}].penalty decreased from {prev_pen_val} to {pen_val}")
+        prev_pen_val = pen_val
         tr_val = _finite_alm_value_or_none(f"resume history[{idx}].trust_radius", entry["trust_radius"])
         if tr_val is not None and tr_val <= 0.0:
             raise ValueError(f"resume history[{idx}].trust_radius must be positive or None")
@@ -2089,11 +2197,20 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
                     f"another entry for outer_iteration {entry['outer_iteration']}; "
                     f"got {entry['action']!r}"
                 )
-        elif entry["action"] == "subproblem_continue":
-            raise ValueError(
-                f"resume history[{idx}].action cannot be 'subproblem_continue' on the "
-                f"final entry of outer_iteration {entry['outer_iteration']}"
-            )
+        else:
+            if entry["action"] == "subproblem_continue":
+                raise ValueError(
+                    f"resume history[{idx}].action cannot be 'subproblem_continue' on the "
+                    f"final entry of outer_iteration {entry['outer_iteration']}"
+                )
+            is_last_entry = idx + 1 == len(validated_history)
+            if (not allow_terminal or not is_last_entry) and (
+                entry["action"] not in _RESUMABLE_OUTER_ACTIONS
+            ):
+                raise ValueError(
+                    f"resume history[{idx}].action {entry['action']!r} is not a resumable "
+                    f"non-terminal outer action"
+                )
     prior_history = tuple(validated_history)
     best_feasible = _parsed_best_feasible(resume["best_feasible"], m, n)
     stored_options = resume["inner_options"]
@@ -2107,14 +2224,14 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
     if not isinstance(policy, Mapping) or set(policy) != {key for key, _kind in _RESUME_POLICY_FIELDS}:
         raise ValueError("resume resume_policy keys differ from the state file schema")
     loop = {key: _typed(f"resume_policy[{key!r}]", kind, policy[key]) for key, kind in _RESUME_POLICY_FIELDS}
-    if not loop["resume_eligible"] or loop["termination_reason"] is not None:
+    if not allow_terminal and (not loop["resume_eligible"] or loop["termination_reason"] is not None):
         raise ValueError("resume names a terminal checkpoint; it cannot be resumed")
     completed_outer = int(loop["completed_outer_iterations"])
     total_inner = int(loop["total_inner_iterations"])
     if completed_outer == 0:
         if prior_history:
             raise ValueError("resume history must be empty when completed_outer_iterations is 0")
-        if loop["completed_action"] != _INITIAL_ACTION:
+        if not allow_terminal and loop["completed_action"] != _INITIAL_ACTION:
             raise ValueError(
                 f"resume completed_action must be {_INITIAL_ACTION!r} when "
                 f"completed_outer_iterations is 0; got {loop['completed_action']!r}"
@@ -2138,18 +2255,32 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
             raise ValueError(
                 "resume history last outer_iteration disagrees with completed_outer_iterations"
             )
-        if prior_history[-1]["action"] != loop["completed_action"]:
-            raise ValueError(
-                "resume history last action disagrees with resume_policy.completed_action"
-            )
+        if not allow_terminal:
+            if loop["completed_action"] not in _RESUMABLE_OUTER_ACTIONS:
+                raise ValueError(
+                    f"resume completed_action {loop['completed_action']!r} is terminal or invalid "
+                    "for a resumable checkpoint"
+                )
+            if prior_history[-1]["action"] != loop["completed_action"]:
+                raise ValueError(
+                    "resume history last action disagrees with resume_policy.completed_action"
+                )
+            if float(penalty) != float(prior_history[-1]["penalty"]):
+                raise ValueError(
+                    f"resume penalty ({penalty}) disagrees with history[-1].penalty "
+                    f"({prior_history[-1]['penalty']})"
+                )
+            if trust_radius != prior_history[-1]["trust_radius"]:
+                raise ValueError(
+                    f"resume trust_radius ({trust_radius!r}) disagrees with "
+                    f"history[-1].trust_radius ({prior_history[-1]['trust_radius']!r})"
+                )
     if total_inner == 0 and not np.array_equal(x, projected_initial_x0):
         raise ValueError(
             "resume total_inner_iterations cannot be 0 when x moved from projected_initial_x0"
         )
     if total_inner < history_inner_sum:
         raise ValueError("resume total_inner_iterations is less than the sum of history inner_iterations")
-    if prior_history and int(prior_history[0]["outer_iteration"]) == 1 and total_inner != history_inner_sum:
-        raise ValueError("resume total_inner_iterations disagrees with complete history inner_iterations")
     # The caller's state is opaque to this module, so neither the boundary nor
     # the incumbent carries it (accepted_state None).
     snapshot = ALMTransitionSnapshot(

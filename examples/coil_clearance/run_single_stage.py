@@ -2846,6 +2846,22 @@ class _PreparedRun:
     off_spec_reasons: tuple[str, ...]
     resume_policy_digest: str
     resume_checkpoint: Mapping[str, object] | None
+    sibling_alm_payload: Mapping[str, object] | None = None
+
+
+def _strict_json_equal(left: object, right: object) -> bool:
+    """Recursive JSON equality that rejects Python bool/int conflation (True == 1)."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Mapping):
+        if len(left) != len(right) or set(left) != set(right):
+            return False
+        return all(_strict_json_equal(left[k], right[k]) for k in left)
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _strict_json_equal(a, b) for a, b in zip(left, right)
+        )
+    return left == right
 
 
 def _classify_run_wout(
@@ -3185,8 +3201,14 @@ def _validate_resume_checkpoint_payload(
                         "checkpoint alm.history last outer_iteration disagrees with "
                         "completed_outer_iterations"
                     )
+                history_cap_static = alm_adapter.history_max_entries()
+                untruncated_static = (
+                    history_cap_static is None
+                    or len(alm_history_raw) < int(history_cap_static)
+                )
                 if (
-                    alm_history_raw
+                    untruncated_static
+                    and alm_history_raw
                     and isinstance(alm_history_raw[0], Mapping)
                     and alm_history_raw[0].get("outer_iteration") == 1
                     and spent_inner_static != hist_inner_sum
@@ -3195,6 +3217,11 @@ def _validate_resume_checkpoint_payload(
                         "checkpoint alm.resume_policy.total_inner_iterations disagrees with "
                         "complete alm.history inner_iterations"
                     )
+            if spent_inner_static < accepted_iterations:
+                raise ValueError(
+                    "checkpoint alm.resume_policy.total_inner_iterations cannot be less than "
+                    "accepted_iterations"
+                )
         alm_payload_copy: Mapping[str, object] | None = dict(alm_payload)
     else:
         if remaining_inner_maxiter != max(runtime_inner_maxiter - accepted_iterations, 0):
@@ -3317,6 +3344,7 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
     )
     policy_digest = _resume_policy_digest(policy_payload)
     resume_checkpoint: Mapping[str, object] | None = None
+    sibling_alm_payload: Mapping[str, object] | None = None
     if args.resume_solver_checkpoint is not None:
         ckpt_path = Path(args.resume_solver_checkpoint)
         raw_payload = _load_solver_checkpoint_file(ckpt_path)
@@ -3339,6 +3367,7 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                     raise ValueError(
                         "sibling alm_state.partial.json must hold a JSON object"
                     )
+                sibling_alm_payload = dict(sibling_alm)
                 primary_alm = resume_checkpoint.get("alm")
                 if not isinstance(primary_alm, Mapping):
                     raise ValueError("alm must be a mapping for an ALM resume")
@@ -3352,6 +3381,7 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                     )
                 for req_key in (
                     "completed_outer_iterations",
+                    "completed_action",
                     "total_inner_iterations",
                     "resume_eligible",
                     "termination_reason",
@@ -3365,6 +3395,31 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                             "sibling alm_state.partial.json resume_policy is missing "
                             f"required key {req_key!r}"
                         )
+                if not isinstance(sibling_rp["completed_action"], str) or not sibling_rp["completed_action"]:
+                    raise ValueError(
+                        "sibling alm_state.partial.json completed_action must be a non-empty string"
+                    )
+                sibling_x_raw = sibling_alm.get("x")
+                if not isinstance(sibling_x_raw, list) or not sibling_x_raw or not all(
+                    isinstance(item, (int, float, np.integer, np.floating))
+                    and not isinstance(item, (bool, np.bool_))
+                    and math.isfinite(float(item))
+                    for item in sibling_x_raw
+                ):
+                    raise ValueError(
+                        "sibling alm_state.partial.json x must be a non-empty list of finite real numbers"
+                    )
+                sibling_penalty = _real_value(
+                    "sibling alm_state.partial.json penalty",
+                    sibling_alm.get("penalty"),
+                )
+                if sibling_penalty <= 0.0:
+                    raise ValueError(
+                        "sibling alm_state.partial.json penalty must be positive"
+                    )
+                primary_penalty = _real_value("alm.penalty", primary_alm.get("penalty"))
+                if primary_penalty <= 0.0:
+                    raise ValueError("alm.penalty must be positive")
                 primary_outer = _int_value(
                     "alm.resume_policy.completed_outer_iterations",
                     primary_rp["completed_outer_iterations"],
@@ -3410,7 +3465,7 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                         "alm_state.partial.json"
                     )
                 if primary_outer == sibling_outer:
-                    if primary_alm != sibling_alm:
+                    if not _strict_json_equal(primary_alm, sibling_alm):
                         raise ValueError(
                             "checkpoint ALM state disagrees with sibling "
                             "alm_state.partial.json at the same outer iteration"
@@ -3431,16 +3486,13 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                         "initial_x0",
                         "projected_initial_x0",
                     ):
-                        if primary_alm.get(shared_key) != sibling_alm.get(shared_key):
+                        if not _strict_json_equal(
+                            primary_alm.get(shared_key), sibling_alm.get(shared_key)
+                        ):
                             raise ValueError(
                                 f"checkpoint ALM {shared_key} disagrees with sibling "
                                 "alm_state.partial.json"
                             )
-                    primary_penalty = _real_value("alm.penalty", primary_alm.get("penalty"))
-                    sibling_penalty = _real_value(
-                        "sibling alm_state.partial.json penalty",
-                        sibling_alm.get("penalty"),
-                    )
                     if primary_penalty < sibling_penalty:
                         raise ValueError(
                             "checkpoint ALM penalty is less than sibling "
@@ -3488,8 +3540,9 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                             "checkpoint ALM history has more entries through sibling outer "
                             "iteration than sibling alm_state.partial.json"
                         )
-                    if overlap_entries and (
-                        sib_hist[len(sib_hist) - len(overlap_entries) :] != overlap_entries
+                    if overlap_entries and not _strict_json_equal(
+                        sib_hist[len(sib_hist) - len(overlap_entries) :],
+                        overlap_entries,
                     ):
                         raise ValueError(
                             "checkpoint ALM overlapping history disagrees with sibling "
@@ -3527,6 +3580,7 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
         off_spec_reasons=off_spec_reasons,
         resume_policy_digest=policy_digest,
         resume_checkpoint=resume_checkpoint,
+        sibling_alm_payload=sibling_alm_payload,
     )
 
 
@@ -4099,6 +4153,12 @@ def _initial_context(
                 validation_controls,
                 alm_payload,
             )
+            if prepared.sibling_alm_payload is not None:
+                alm_adapter.validate_sibling_state(
+                    validation_problem,
+                    validation_controls,
+                    prepared.sibling_alm_payload,
+                )
             preflight_snap = problem.snapshot()
             try:
                 preflight_raw = problem.evaluate_alm_raw(resume_x0_override)

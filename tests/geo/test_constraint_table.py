@@ -99,6 +99,10 @@ def _raw(rows, values, thresholds, n=3):
     )
 
 
+@pytest.mark.skipif(
+    not alm_adapter.alm_core_available(),
+    reason="requires optional simsopt-alm package",
+)
 @pytest.mark.parametrize("stage", ["stage2", "single_stage"])
 def test_equal_relative_breach_gives_equal_alm_terms(stage):
     # A 10% breach of each row; thresholds that are powers of two make 0.1 * t / t

@@ -7,7 +7,6 @@ import json
 import os
 import sys
 import tempfile
-import unittest
 from pathlib import Path
 
 import numpy as np
@@ -19,15 +18,22 @@ try:
     from simsopt_alm.errors import UnusableEvaluation
     import simsopt_alm.measurement  # noqa: F401
     from simsopt_alm.policy import ALMInnerPlanView
-except ModuleNotFoundError as exc:
-    raise unittest.SkipTest(
-        f"requires optional simsopt-alm with simsopt_alm.measurement ({exc})"
-    ) from exc
+except ModuleNotFoundError:
+    simsopt_alm = None
+    ALMSettings = None
+    alm_problem_physics = None
+    UnusableEvaluation = None
+    ALMInnerPlanView = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples" / "coil_clearance"))
 
 import alm_adapter  # noqa: E402
 import constraint_table  # noqa: E402
+
+pytestmark = pytest.mark.skipif(
+    not alm_adapter.alm_available(),
+    reason="requires optional simsopt-alm with simsopt_alm.measurement",
+)
 
 ROW = "coil_coil_spacing"
 LIVE_ROW = "lcfs_major_radius"
@@ -1706,3 +1712,34 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     over_cap["resume_policy"]["total_inner_iterations"] = int(final_entry["inner_iterations"])
     with pytest.raises(ValueError, match="history_max_entries"):
         alm_adapter.validate_resume(res_problem, controls, over_cap)
+
+    # R13 Major #1: terminal completed_action resurrected with resume_eligible=True must fail.
+    resurrected = json.loads(json.dumps(base_payload))
+    resurrected["resume_policy"]["completed_action"] = "process_budget_exhausted"
+    resurrected["history"][-1]["action"] = "process_budget_exhausted"
+    with pytest.raises(ValueError, match="not a resumable non-terminal outer action"):
+        alm_adapter.validate_resume(res_problem, controls, resurrected)
+
+    # R13 Major #2: penalty mismatch vs history[-1].penalty and outer-0 penalty != penalty_init must fail.
+    pen_mismatch = json.loads(json.dumps(base_payload))
+    pen_mismatch["penalty"] = float(base_payload["penalty"]) * 0.5
+    with pytest.raises(ValueError, match="disagrees with history"):
+        alm_adapter.validate_resume(res_problem, controls, pen_mismatch)
+
+    bad_outer0_pen = json.loads(json.dumps(outer0_payload))
+    bad_outer0_pen["penalty"] = float(outer0_payload["penalty"]) * 2.0
+    with pytest.raises(ValueError, match="disagrees with penalty_init"):
+        alm_adapter.validate_resume(outer0_problem, controls, bad_outer0_pen)
+
+    # R13 Minor #1: genuine 513-step outer-1 history truncated to cap=512 must be accepted.
+    trunc_controls = _controls(
+        argv=("--alm-max-outer", "3", "--alm-inner-chunk-maxiter", "1", "--alm-max-subproblem-continuations", "600")
+    )
+    trunc_outer1 = json.loads(json.dumps(base_payload))
+    trunc_outer1["history"] = [
+        json.loads(json.dumps(cont_entry)) for _ in range(cap - 1)
+    ] + [json.loads(json.dumps(final_entry))]
+    trunc_outer1["resume_policy"]["total_inner_iterations"] = (
+        int(final_entry["inner_iterations"]) + 1
+    )
+    alm_adapter.validate_resume(res_problem, trunc_controls, trunc_outer1)
