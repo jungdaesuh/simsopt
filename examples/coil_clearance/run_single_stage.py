@@ -3144,6 +3144,43 @@ def _validate_resume_checkpoint_payload(
                 "checkpoint remaining_inner_maxiter disagrees with "
                 "runtime_inner_maxiter - total_inner_iterations"
             )
+        alm_history_raw = alm_payload.get("history")
+        if isinstance(alm_history_raw, list):
+            hist_inner_sum = 0
+            for hist_idx, hist_entry in enumerate(alm_history_raw):
+                if isinstance(hist_entry, Mapping) and "inner_iterations" in hist_entry:
+                    hist_inner_sum += _int_value(
+                        f"alm.history[{hist_idx}].inner_iterations",
+                        hist_entry["inner_iterations"],
+                        0,
+                        None,
+                    )
+            if spent_inner_static < hist_inner_sum:
+                raise ValueError(
+                    "checkpoint alm.resume_policy.total_inner_iterations is less than "
+                    "the sum of alm.history inner_iterations"
+                )
+            if "completed_outer_iterations" in alm_policy_raw:
+                completed_outer_static = _int_value(
+                    "alm.resume_policy.completed_outer_iterations",
+                    alm_policy_raw["completed_outer_iterations"],
+                    0,
+                    None,
+                )
+                if completed_outer_static == 0 and alm_history_raw:
+                    raise ValueError(
+                        "checkpoint alm.history must be empty when completed_outer_iterations is 0"
+                    )
+                if (
+                    alm_history_raw
+                    and isinstance(alm_history_raw[0], Mapping)
+                    and alm_history_raw[0].get("outer_iteration") == 1
+                    and spent_inner_static != hist_inner_sum
+                ):
+                    raise ValueError(
+                        "checkpoint alm.resume_policy.total_inner_iterations disagrees with "
+                        "complete alm.history inner_iterations"
+                    )
         alm_payload_copy: Mapping[str, object] | None = dict(alm_payload)
     else:
         if remaining_inner_maxiter != max(runtime_inner_maxiter - accepted_iterations, 0):
@@ -3868,12 +3905,17 @@ def _initial_context(
                         "alm.x violates the active hardware-search policy for the resumed run"
                     )
                 preflight_solved_snap = problem.snapshot()
+                preflight_last_eval = problem.last_evaluation()
             finally:
                 problem.restore(preflight_snap)
             if resume_x0_override.tobytes() == resumed_accepted_x.tobytes():
                 resumed_snapshot = preflight_solved_snap
                 resumed_rows = (preflight_rows, preflight_hard)
                 accepted_thresholds = preflight_thresholds
+                if preflight_last_eval is not None and math.isfinite(
+                    float(preflight_last_eval.value)
+                ):
+                    resumed_J = float(preflight_last_eval.value)
             else:
                 accepted_snap_before = problem.snapshot()
                 try:
@@ -3886,11 +3928,61 @@ def _initial_context(
                     accepted_thresholds = {
                         str(name): float(val) for name, val in accepted_raw.thresholds.items()
                     }
+                    accepted_hw_ok = _alm_search_hardware_ok(
+                        accepted_hard_dict, accepted_thresholds, row_names
+                    )
+                    accepted_action = _decide_hardware_search_action(
+                        str(args.hardware_search_mode),
+                        hardware_ok=accepted_hw_ok,
+                        accepted_iterations=int(counters["accepted_iterations"]),
+                        gate_scale=_POSITIVE_SCALE_SINGLE_SURFACE,
+                        previous_objective=resumed_J,
+                    )
+                    if accepted_action.reject:
+                        raise ValueError(
+                            "accepted_incumbent.x violates the active hardware-search policy "
+                            "for the resumed run"
+                        )
+                    accepted_last_eval = problem.last_evaluation()
+                    if accepted_last_eval is None or not math.isfinite(
+                        float(accepted_last_eval.value)
+                    ):
+                        raise ValueError(
+                            "accepted_incumbent.x did not produce a finite objective evaluation"
+                        )
+                    resumed_J = float(accepted_last_eval.value)
                     resumed_rows = (accepted_rows_dict, accepted_hard_dict)
                     resumed_snapshot = problem.snapshot()
                 finally:
                     problem.restore(accepted_snap_before)
-            accepted_scales = dict(stored_scale_values)
+            alm_bf_nested = alm_payload.get("best_feasible")
+            if alm_bf_nested is not None:
+                if not isinstance(alm_bf_nested, Mapping) or "x" not in alm_bf_nested:
+                    raise ValueError("alm.best_feasible must be null or a mapping with 'x'")
+                alm_bf_x = _checked_dof_vector(
+                    "alm.best_feasible.x",
+                    np.asarray(alm_bf_nested["x"], dtype=np.float64),
+                    len(problem.dof_names),
+                )
+                alm_bf_snap = problem.snapshot()
+                try:
+                    alm_bf_raw = problem.evaluate_alm_raw(alm_bf_x)
+                    if alm_bf_raw.rejected:
+                        raise ValueError(
+                            "alm.best_feasible.x does not evaluate cleanly for the resumed problem"
+                        )
+                    _alm_bf_rows, alm_bf_hard = _row_dicts_from_raw(alm_bf_raw)
+                    _c, _oc, _hw_ok, alm_bf_all_ok = _all_active_hard_rows_feasible(
+                        alm_bf_hard, row_names
+                    )
+                    if not alm_bf_all_ok:
+                        raise ValueError(
+                            "alm.best_feasible.x violates an active hard constraint "
+                            "for the resumed problem"
+                        )
+                finally:
+                    problem.restore(alm_bf_snap)
+            accepted_scales = _scales_from_thresholds(problem, accepted_thresholds)
             resumed_dJ = np.zeros(len(problem.dof_names), dtype=np.float64)
         else:
             raw = problem.evaluate_alm_raw(resumed_accepted_x)
@@ -4687,14 +4779,24 @@ def _run_alm(
             zero_resolved = constraint_table.resolve_rows(
                 "single_stage", zero_raw.row_names, zero_thresholds
             )
+            zero_last_eval = problem.last_evaluation()
+            if zero_last_eval is None or not math.isfinite(float(zero_last_eval.value)):
+                raise RuntimeError(
+                    "restored accepted_incumbent.x did not produce a finite objective on zero-budget ALM exit"
+                )
             zero_raw_values = [float(v) for v in np.asarray(zero_raw.values, dtype=np.float64)]
             zero_norm_values = [
                 float(v)
                 for v in np.asarray(zero_raw.values, dtype=np.float64)
                 / np.asarray(zero_resolved.scales, dtype=np.float64)
             ]
+            context.accepted_J = float(zero_last_eval.value)
             context.accepted_rows = (zero_rows_dict, zero_hard_dict)
             context.accepted_thresholds = zero_thresholds
+            context.accepted_scales = {
+                str(name): float(scale)
+                for name, scale in zip(zero_raw.row_names, zero_resolved.scales)
+            }
             context.accepted_snapshot = problem.snapshot()
         finally:
             problem.restore(zero_snap_before)
@@ -4707,6 +4809,9 @@ def _run_alm(
             "ALM_TERMINATION_REASON": "process_budget_exhausted",
             "ALM_SOLVER_TERMINATION_REASON": "process_budget_exhausted",
             "ALM_RESTORED_BEST_FEASIBLE": False,
+            "ALM_CONSTRAINT_NAMES": list(zero_raw.row_names),
+            "ALM_CONSTRAINT_SCALES": [float(v) for v in zero_resolved.scales],
+            "ALM_CONSTRAINT_SCALE_SOURCES": list(zero_resolved.sources),
             "ALM_RAW_CONSTRAINT_VALUES": zero_raw_values,
             "ALM_NORMALIZED_CONSTRAINT_VALUES": zero_norm_values,
             "ALM_BEST_FEASIBLE_X": None,
@@ -4735,9 +4840,6 @@ def _run_alm(
                     float(v) for v in bf_payload_alm["x"]
                 ]
             for src_key, dst_key in (
-                ("constraint_names", "ALM_CONSTRAINT_NAMES"),
-                ("constraint_scales", "ALM_CONSTRAINT_SCALES"),
-                ("constraint_scale_sources", "ALM_CONSTRAINT_SCALE_SOURCES"),
                 ("multipliers", "ALM_MULTIPLIERS"),
                 ("penalty", "ALM_PENALTY"),
             ):

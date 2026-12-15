@@ -1597,3 +1597,22 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     res_problem, _ = _problem(x0=x_res, base_bounds=((0.0, 5.0), (-5.0, 5.0)))
     with pytest.raises(ValueError, match="history entry schema"):
         alm_adapter.validate_resume(res_problem, controls, bad_hist)
+
+    # Non-finite surrogate gap, string mismatch, and history/total_inner_iterations mismatch rejected.
+    if base_payload["history"]:
+        for field_name, bad_val, pattern in (
+            ("surrogate_minus_hard_normalized_gap", [float("inf")], "finite"),
+            ("surrogate_minus_hard_normalized_gap", ["oops"], "real number"),
+            ("surrogate_hard_sign_mismatch_by_constraint", ["yes"], "bools"),
+            ("surrogate_hard_sign_mismatch_by_constraint", [True, False], "bools"),
+        ):
+            tampered_hist = json.loads(json.dumps(base_payload))
+            tampered_hist["history"][0][field_name] = bad_val
+            with pytest.raises(ValueError, match=pattern):
+                alm_adapter.validate_resume(res_problem, controls, tampered_hist)
+
+        tampered_budget = json.loads(json.dumps(base_payload))
+        tampered_budget["resume_policy"]["total_inner_iterations"] = 0
+        if sum(int(e["inner_iterations"]) for e in tampered_budget["history"]) > 0:
+            with pytest.raises(ValueError, match="total_inner_iterations"):
+                alm_adapter.validate_resume(res_problem, controls, tampered_budget)

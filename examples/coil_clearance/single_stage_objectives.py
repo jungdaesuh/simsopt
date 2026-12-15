@@ -2282,52 +2282,77 @@ def _clone_surface(
     return copied
 
 
-def _collect_current_chain_ids(current) -> set[int]:
-    ids: set[int] = set()
-    source = current
-    while source is not None and id(source) not in ids:
-        ids.add(id(source))
-        source = getattr(source, "current_to_scale", None)
-    return ids
+def _collect_current_graph(current) -> tuple[list[object], set[int], set[int]]:
+    """Collect every Optimizable node, node ID, and DOFs object ID reachable from ``current``."""
+    nodes: list[object] = []
+    node_ids: set[int] = set()
+    dof_ids: set[int] = set()
+    stack: list[object] = [current]
+    while stack:
+        node = stack.pop()
+        if node is None or id(node) in node_ids:
+            continue
+        node_ids.add(id(node))
+        nodes.append(node)
+        dofs_obj = getattr(node, "dofs", None)
+        if dofs_obj is not None:
+            dof_ids.add(id(dofs_obj))
+        parents = getattr(node, "parents", None)
+        if parents:
+            for parent in parents:
+                if parent is not None and id(parent) not in node_ids:
+                    stack.append(parent)
+        scaled = getattr(node, "current_to_scale", None)
+        if scaled is not None and id(scaled) not in node_ids:
+            stack.append(scaled)
+    return nodes, node_ids, dof_ids
 
 
 def _fix_and_unfix_coils(biot_savart: BiotSavart, packet: handoff.ResumePacket, settings):
     biot_savart.fix_all()
     groups = packet.coil_groups
     tf_coils = biot_savart.coils[groups.tf[0] : groups.tf[0] + groups.tf[1]]
-    tf_current_ids: set[int] = set()
+    tf_node_ids: set[int] = set()
+    tf_dof_ids: set[int] = set()
     for coil in tf_coils:
-        tf_current_ids.update(_collect_current_chain_ids(coil.current))
+        _nodes, n_ids, d_ids = _collect_current_graph(coil.current)
+        tf_node_ids.update(n_ids)
+        tf_dof_ids.update(d_ids)
     banana = biot_savart.coils[groups.banana[0] : groups.banana[0] + groups.banana[1]]
     unfixed_currents: set[int] = set()
     for coil in banana:
         _unfix_curve_chain(coil.curve)
         if not settings.hold_banana_current:
-            _unfix_current_chain(coil.current, unfixed_currents, tf_current_ids)
+            _unfix_current_chain(
+                coil.current, unfixed_currents, tf_node_ids, tf_dof_ids
+            )
+    if any(len(coil.current.dof_names) > 0 for coil in tf_coils):
+        raise ValueError(
+            "unfixing banana coil currents unexpectedly freed a TF coil current"
+        )
     surface = _first_winding_surface(banana)
     return {"banana": banana, "winding_surface": surface}
 
 
 def _unfix_current_chain(
-    current, unfixed_ids: set[int], tf_current_ids: set[int]
+    current,
+    unfixed_ids: set[int],
+    tf_node_ids: set[int],
+    tf_dof_ids: set[int],
 ) -> None:
-    chain_ids = _collect_current_chain_ids(current)
-    if chain_ids & tf_current_ids:
+    nodes, node_ids, dof_ids = _collect_current_graph(current)
+    if (node_ids & tf_node_ids) or (dof_ids & tf_dof_ids):
         raise ValueError(
-            "banana coil current shares an underlying Current object with a TF coil"
+            "banana coil current shares an underlying Current or DOFs object with a TF coil"
         )
-    source = current
-    seen: set[int] = set()
-    while source is not None and id(source) not in seen:
-        seen.add(id(source))
+    for node in nodes:
         if (
-            id(source) not in unfixed_ids
-            and hasattr(source, "local_unfix_all")
-            and len(source.local_full_dof_names) > 0
+            id(node) not in unfixed_ids
+            and hasattr(node, "local_unfix_all")
+            and len(node.local_full_dof_names) > 0
         ):
-            source.local_unfix_all()
-            unfixed_ids.add(id(source))
-        source = getattr(source, "current_to_scale", None)
+            node.local_unfix_all()
+            unfixed_ids.add(id(node))
 
 
 def _unfix_curve_chain(curve) -> None:

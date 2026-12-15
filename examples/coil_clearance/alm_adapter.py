@@ -1941,14 +1941,19 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         raise ValueError("resume history must be a list of mappings")
     expected_history_keys = set(_HISTORY_FIELDS)
     validated_history: list[dict[str, JSON]] = []
+    prev_outer_it = 0
+    history_inner_sum = 0
     for idx, entry in enumerate(resume["history"]):
         if set(entry) != expected_history_keys:
             raise ValueError(
                 f"resume history[{idx}] keys differ from the history entry schema"
             )
         outer_it = _finite_alm_integer(f"resume history[{idx}].outer_iteration", entry["outer_iteration"])
-        if outer_it < 1:
-            raise ValueError(f"resume history[{idx}].outer_iteration must be >= 1")
+        if outer_it < 1 or outer_it < prev_outer_it:
+            raise ValueError(
+                f"resume history[{idx}].outer_iteration must be non-decreasing >= 1"
+            )
+        prev_outer_it = outer_it
         for flag_key in (
             "inner_success",
             "signal_mismatch_active",
@@ -1959,9 +1964,14 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         ):
             if not isinstance(entry[flag_key], bool):
                 raise ValueError(f"resume history[{idx}].{flag_key} must be a bool")
-        for count_key in ("inner_iterations", "inner_attempts"):
-            if _finite_alm_integer(f"resume history[{idx}].{count_key}", entry[count_key]) < 0:
-                raise ValueError(f"resume history[{idx}].{count_key} must be >= 0")
+        inner_iters = _finite_alm_integer(
+            f"resume history[{idx}].inner_iterations", entry["inner_iterations"]
+        )
+        if inner_iters < 0:
+            raise ValueError(f"resume history[{idx}].inner_iterations must be >= 0")
+        history_inner_sum += inner_iters
+        if _finite_alm_integer(f"resume history[{idx}].inner_attempts", entry["inner_attempts"]) < 0:
+            raise ValueError(f"resume history[{idx}].inner_attempts must be >= 0")
         if entry["active_violation_index"] is not None:
             avi = _finite_alm_integer(
                 f"resume history[{idx}].active_violation_index",
@@ -1990,6 +2000,22 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         for s_item in entry["constraint_scales"]:
             if _finite_alm_value(f"resume history[{idx}].constraint_scales", s_item) <= 0.0:
                 raise ValueError(f"resume history[{idx}].constraint_scales must be positive")
+        gap_arr = entry["surrogate_minus_hard_normalized_gap"]
+        if not isinstance(gap_arr, list) or len(gap_arr) != m:
+            raise ValueError(
+                f"resume history[{idx}].surrogate_minus_hard_normalized_gap must be a list of {m} finite floats"
+            )
+        for g_item in gap_arr:
+            _finite_alm_value(f"resume history[{idx}].surrogate_minus_hard_normalized_gap", g_item)
+        mismatch_arr = entry["surrogate_hard_sign_mismatch_by_constraint"]
+        if (
+            not isinstance(mismatch_arr, list)
+            or len(mismatch_arr) != m
+            or not all(isinstance(flag, bool) for flag in mismatch_arr)
+        ):
+            raise ValueError(
+                f"resume history[{idx}].surrogate_hard_sign_mismatch_by_constraint must be a list of {m} bools"
+            )
         if _finite_alm_value(
             f"resume history[{idx}].effective_feasibility_tolerance",
             entry["effective_feasibility_tolerance"],
@@ -2013,6 +2039,16 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
     loop = {key: _typed(f"resume_policy[{key!r}]", kind, policy[key]) for key, kind in _RESUME_POLICY_FIELDS}
     if not loop["resume_eligible"] or loop["termination_reason"] is not None:
         raise ValueError("resume names a terminal checkpoint; it cannot be resumed")
+    completed_outer = int(loop["completed_outer_iterations"])
+    total_inner = int(loop["total_inner_iterations"])
+    if completed_outer == 0 and prior_history:
+        raise ValueError("resume history must be empty when completed_outer_iterations is 0")
+    if prior_history and int(prior_history[-1]["outer_iteration"]) > completed_outer:
+        raise ValueError("resume history last outer_iteration exceeds completed_outer_iterations")
+    if total_inner < history_inner_sum:
+        raise ValueError("resume total_inner_iterations is less than the sum of history inner_iterations")
+    if prior_history and int(prior_history[0]["outer_iteration"]) == 1 and total_inner != history_inner_sum:
+        raise ValueError("resume total_inner_iterations disagrees with complete history inner_iterations")
     # The caller's state is opaque to this module, so neither the boundary nor
     # the incumbent carries it (accepted_state None).
     snapshot = ALMTransitionSnapshot(

@@ -31,7 +31,7 @@ import run_single_stage as rss  # noqa: E402
 import schema  # noqa: E402
 import single_stage_objectives as sso  # noqa: E402
 from simsopt.field import BiotSavart, Coil, Current  # noqa: E402
-from simsopt.field.coil import ScaledCurrent  # noqa: E402
+from simsopt.field.coil import CurrentSum, ScaledCurrent  # noqa: E402
 from simsopt.geo import SurfaceRZFourier, SurfaceXYZTensorFourier, Volume  # noqa: E402
 from simsopt.geo.boozersurface import CHORD_NEWTON_ABORT_REASONS, BoozerSurface  # noqa: E402
 from simsopt.geo.curvecwsfourier import CurveCWSFourierCPP  # noqa: E402
@@ -5036,39 +5036,64 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertIs(res["OPTIMIZER_SUCCESS"], False)
             self.assertGreater(res["SEARCH_STEP_NONFINITE_EVALUATION_REJECTS"], 0)
 
-    def test_r8_adversarial_fixes_zero_budget_summary_shared_tf_trace_and_tamper_guards(self):
-        """R8 blockers & majors: shared TF leaf, trace preservation, tamper accounting/ranking, zero-budget ALM keys."""
-        # 1. Blocker F3: banana ScaledCurrent sharing a TF coil's leaf Current is rejected.
+    def test_r8_r9_dependency_independent_guards_shared_tf_trace_and_penalty_tamper(self):
+        """R8/R9 dependency-independent guards: TF graph/DOF sharing, missing ALM trace preservation, penalty tamper."""
+        # 1. Blocker F3: ScaledCurrent, CurrentSum, and shared-DOFs Current sharing TF current are all rejected.
         shared_leaf = Current(-1000.0)
-        tf_coil = Coil(_curve(4.0, 0.0), shared_leaf)
-        banana_coil = Coil(_curve(2.8, 0.5, a=0.3, b=0.3), ScaledCurrent(shared_leaf, -0.1))
-        bs_shared = BiotSavart([tf_coil, banana_coil])
+        extra_leaf = Current(50.0)
+        alias_leaf = Current(-1000.0, dofs=shared_leaf.dofs)
         groups = handoff.CoilGroups(tf=(0, 1), banana=(1, 1))
-        with self.assertRaisesRegex(ValueError, "shares an underlying Current"):
-            sso._fix_and_unfix_coils(
-                bs_shared,
-                SimpleNamespace(coil_groups=groups),
-                SimpleNamespace(hold_banana_current=False),
-            )
+        for label, banana_cur in (
+            ("scaled", ScaledCurrent(shared_leaf, -0.1)),
+            ("sum", CurrentSum(shared_leaf, extra_leaf)),
+            ("shared_dofs", alias_leaf),
+        ):
+            with self.subTest(sharing=label):
+                tf_coil = Coil(_curve(4.0, 0.0), shared_leaf)
+                banana_coil = Coil(_curve(2.8, 0.5, a=0.3, b=0.3), banana_cur)
+                bs_shared = BiotSavart([tf_coil, banana_coil])
+                with self.assertRaisesRegex(ValueError, "shares an underlying Current"):
+                    sso._fix_and_unfix_coils(
+                        bs_shared,
+                        SimpleNamespace(coil_groups=groups),
+                        SimpleNamespace(hold_banana_current=False),
+                    )
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
-            # 2. Blocker F11: missing ALM dependency fails BEFORE touching an existing trace.
+            # 2. Blocker F11: missing ALM dependency (either measurement or entire package)
+            #    fails BEFORE touching an existing trace.
             trace_dir = root / "preserve_trace"
             trace_dir.mkdir()
             trace_file = trace_dir / "evaluation_trace.jsonl"
             original_trace = b'{"index": 0, "kept": true}\n' * 10
             trace_file.write_bytes(original_trace)
-            with mock.patch.object(alm_adapter, "_MEASUREMENT_AVAILABLE", False):
-                with self.assertRaisesRegex(RuntimeError, "simsopt_alm.measurement"):
-                    rss.main(
-                        self._build_argv(
-                            trace_dir,
-                            extra=["--constraint-method", "alm", "--length-weight", "0.0", "--maxiter", "1"],
-                        )
-                    )
-            self.assertEqual(trace_file.read_bytes(), original_trace)
+            for core_avail, meas_avail, pattern in (
+                (True, False, "simsopt_alm.measurement"),
+                (False, False, "optional simsopt-alm"),
+            ):
+                with self.subTest(core_avail=core_avail, meas_avail=meas_avail):
+                    with mock.patch.object(
+                        alm_adapter, "_ALM_CORE_AVAILABLE", core_avail
+                    ), mock.patch.object(
+                        alm_adapter, "_MEASUREMENT_AVAILABLE", meas_avail
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, pattern):
+                            rss.main(
+                                self._build_argv(
+                                    trace_dir,
+                                    extra=[
+                                        "--constraint-method",
+                                        "alm",
+                                        "--length-weight",
+                                        "0.0",
+                                        "--maxiter",
+                                        "1",
+                                    ],
+                                )
+                            )
+                    self.assertEqual(trace_file.read_bytes(), original_trace)
 
             # 3. Major F7 & F8: tampered remaining_inner_maxiter, best_feasible.objective_J,
             #    and best_feasible.accepted_iteration are rejected before touching outputs.
@@ -5088,9 +5113,21 @@ class SingleStageDriverTests(unittest.TestCase):
             base_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
 
             tamper_cases = [
-                ("bad_rem_inner", lambda c: c.__setitem__("remaining_inner_maxiter", 3), "remaining_inner_maxiter"),
-                ("bad_bf_iter", lambda c: c["best_feasible"].__setitem__("accepted_iteration", 300), "best_feasible.accepted_iteration"),
-                ("bad_bf_obj", lambda c: c["best_feasible"].__setitem__("objective_J", -777.0), "best_feasible.objective_J"),
+                (
+                    "bad_rem_inner",
+                    lambda c: c.__setitem__("remaining_inner_maxiter", 3),
+                    "remaining_inner_maxiter",
+                ),
+                (
+                    "bad_bf_iter",
+                    lambda c: c["best_feasible"].__setitem__("accepted_iteration", 300),
+                    "best_feasible.accepted_iteration",
+                ),
+                (
+                    "bad_bf_obj",
+                    lambda c: c["best_feasible"].__setitem__("objective_J", -777.0),
+                    "best_feasible.objective_J",
+                ),
             ]
             for label, mutator, regex in tamper_cases:
                 with self.subTest(case=label):
@@ -5106,8 +5143,12 @@ class SingleStageDriverTests(unittest.TestCase):
                             )
                         )
 
-            # 4. Blocker F1/F7 + Major F7: zero-budget ALM exit exports full ALM result keys
-            #    and recomputes feasibility from accepted_incumbent.x (never mixing alm.x).
+    def test_r8_r9_alm_resume_hard_policy_nested_incumbent_history_and_zero_budget(self):
+        """R8/R9 ALM resume guards: hard policy on accepted_incumbent, nested alm.best_feasible, coordinated budget tamper, zero-budget diagnostics."""
+        if not (alm_adapter._ALM_CORE_AVAILABLE and alm_adapter._MEASUREMENT_AVAILABLE):
+            self.skipTest("optional simsopt-alm with measurement not installed")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
             alm_extra = [
                 "--constraint-method",
                 "alm",
@@ -5133,24 +5174,41 @@ class SingleStageDriverTests(unittest.TestCase):
                     raise RuntimeError("stop_after_1")
                 return p
 
-            with mock.patch.object(alm_adapter, "write_alm_partial_state", side_effect=stop_after_1):
+            with mock.patch.object(
+                alm_adapter, "write_alm_partial_state", side_effect=stop_after_1
+            ):
                 with self.assertRaisesRegex(RuntimeError, "stop_after_1"):
                     rss.main(self._build_argv(part_dir, extra=alm_extra))
-            # Also perturb alm.x away from accepted_incumbent.x (reproducing R8 Blocker 1)
-            # and verify zero-budget exit still reports the exported accepted geometry's
-            # true curvature violation (never mixing alm.x rows with accepted snapshot).
             zero_ckpt_path = part_dir / "solver_state_checkpoint.json"
-            mixed_ckpt = json.loads(zero_ckpt_path.read_text(encoding="utf-8"))
+            base_alm_ckpt = json.loads(zero_ckpt_path.read_text(encoding="utf-8"))
+
+            # 1. Coordinated budget tamper (reset total_inner_iterations=0 + remaining=2) rejected.
+            coord_tamper = copy.deepcopy(base_alm_ckpt)
+            coord_tamper["alm"]["resume_policy"]["total_inner_iterations"] = 0
+            coord_tamper["remaining_inner_maxiter"] = 2
+            coord_path = root / "coord_tamper.json"
+            coord_path.write_text(json.dumps(coord_tamper), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "total_inner_iterations"):
+                rss.main(
+                    self._build_argv(
+                        root / "coord_out",
+                        extra=alm_extra + ["--resume-solver-checkpoint", str(coord_path)],
+                    )
+                )
+
+            # 2. Mixed alm.x vs accepted_incumbent.x on zero-budget exit recomputes live J,
+            #    scales, and feasibility from the exported accepted_incumbent.x geometry.
+            mixed_ckpt = copy.deepcopy(base_alm_ckpt)
             mixed_ckpt["alm"]["x"][8] = 0.23
-            mixed_ckpt_path = root / "mixed_zero_ckpt.json"
-            mixed_ckpt_path.write_text(json.dumps(mixed_ckpt), encoding="utf-8")
+            mixed_ckpt["accepted_incumbent"]["J"] = -999.0
+            mixed_path = root / "mixed_zero_ckpt.json"
+            mixed_path.write_text(json.dumps(mixed_ckpt), encoding="utf-8")
             zero_out = root / "alm_zero_out"
             self.assertEqual(
                 rss.main(
                     self._build_argv(
                         zero_out,
-                        extra=alm_extra
-                        + ["--resume-solver-checkpoint", str(mixed_ckpt_path)],
+                        extra=alm_extra + ["--resume-solver-checkpoint", str(mixed_path)],
                     )
                 ),
                 0,
@@ -5159,6 +5217,7 @@ class SingleStageDriverTests(unittest.TestCase):
             for key in (
                 "ALM_RAW_CONSTRAINT_VALUES",
                 "ALM_NORMALIZED_CONSTRAINT_VALUES",
+                "ALM_CONSTRAINT_SCALES",
                 "ALM_BEST_FEASIBLE_X",
                 "ALM_NIT",
                 "ALM_OUTER_ITERATIONS",
@@ -5166,9 +5225,79 @@ class SingleStageDriverTests(unittest.TestCase):
             ):
                 self.assertIn(key, zero_res)
             self.assertEqual(zero_res["ALM_NIT"], 2)
-            # Curvature exceeds 8.0/m on the exported geometry, so feasibility must be False.
+            self.assertNotAlmostEqual(float(zero_res["FINAL_OBJECTIVE_J"]), -999.0, places=3)
             self.assertFalse(zero_res["HARDWARE_CONSTRAINTS_OK"])
             self.assertFalse(zero_res["FINAL_FEASIBILITY_OK"])
+
+            # 3. Under --hardware-search-mode hard, tampering ONLY accepted_incumbent.x to a
+            #    high-curvature state (while alm.x stays feasible) is refused BEFORE trace writes,
+            #    and tampering nested alm.best_feasible.x to an infeasible state is also refused.
+            hard_extra = [
+                "--constraint-method",
+                "alm",
+                "--length-weight",
+                "0.0",
+                "--hardware-search-mode",
+                "hard",
+                "--curvature-threshold",
+                "20.0",
+                "--single-stage-qs-weight",
+                "1.0",
+                "--alm-max-outer",
+                "4",
+                "--alm-inner-chunk-maxiter",
+                "1",
+                "--maxiter",
+                "20",
+            ]
+            hard_part = root / "hard_part"
+            hard_calls = {"count": 0}
+
+            def stop_hard_2(out_dir, chk):
+                p = orig_write(out_dir, chk)
+                hard_calls["count"] += 1
+                if hard_calls["count"] == 2:
+                    raise RuntimeError("stop_after_1")
+                return p
+
+            with mock.patch.object(
+                alm_adapter, "write_alm_partial_state", side_effect=stop_hard_2
+            ):
+                with self.assertRaisesRegex(RuntimeError, "stop_after_1"):
+                    rss.main(self._build_argv(hard_part, extra=hard_extra))
+            hard_ckpt = json.loads(
+                (hard_part / "solver_state_checkpoint.json").read_text(encoding="utf-8")
+            )
+            hard_trace = hard_part / "evaluation_trace.jsonl"
+            trace_before = hard_trace.read_bytes()
+
+            bad_acc = copy.deepcopy(hard_ckpt)
+            bad_acc["accepted_incumbent"]["x"][8] = 0.1
+            bad_acc_path = root / "bad_acc.json"
+            bad_acc_path.write_text(json.dumps(bad_acc), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "accepted_incumbent.x violates"):
+                rss.main(
+                    self._build_argv(
+                        hard_part,
+                        extra=hard_extra + ["--resume-solver-checkpoint", str(bad_acc_path)],
+                    )
+                )
+            self.assertEqual(hard_trace.read_bytes(), trace_before)
+
+            if hard_ckpt["alm"].get("best_feasible") is not None:
+                bad_nested_bf = copy.deepcopy(hard_ckpt)
+                bad_nested_bf["alm"]["best_feasible"]["x"][8] = 0.1
+                bad_bf_path = root / "bad_nested_bf.json"
+                bad_bf_path.write_text(json.dumps(bad_nested_bf), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "alm.best_feasible.x violates"):
+                    rss.main(
+                        self._build_argv(
+                            hard_part,
+                            extra=hard_extra
+                            + ["--resume-solver-checkpoint", str(bad_bf_path)],
+                        )
+                    )
+                self.assertEqual(hard_trace.read_bytes(), trace_before)
 
 
 if __name__ == "__main__":
