@@ -3202,9 +3202,13 @@ def _validate_resume_checkpoint_payload(
                         "completed_outer_iterations"
                     )
                 history_cap_static = alm_adapter.history_max_entries()
+                max_possible_static = completed_outer_static * (
+                    int(args.alm_max_subproblem_continuations) + 1
+                )
                 untruncated_static = (
                     history_cap_static is None
                     or len(alm_history_raw) < int(history_cap_static)
+                    or max_possible_static <= int(history_cap_static)
                 )
                 if (
                     untruncated_static
@@ -3550,7 +3554,14 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                         )
                     new_inner_sum = sum(int(e["inner_iterations"]) for e in new_entries)
                     history_cap = alm_adapter.history_max_entries()
-                    untruncated = history_cap is None or len(pri_hist) < int(history_cap)
+                    max_possible_entries = primary_outer * (
+                        int(args.alm_max_subproblem_continuations) + 1
+                    )
+                    untruncated = (
+                        history_cap is None
+                        or len(pri_hist) < int(history_cap)
+                        or max_possible_entries <= int(history_cap)
+                    )
                     if untruncated:
                         if len(overlap_entries) != len(sib_hist):
                             raise ValueError(

@@ -1563,6 +1563,28 @@ class _Run:
                 raise ValueError(
                     f"resume scale of row {name!r} differs at the restored DOFs: stored {stored!r}, now {float(current)!r}"
                 )
+        snapshot = resume.snapshot
+        if snapshot.sufficient_decrease_measure is not None:
+            sd_mult = np.asarray(snapshot.sufficient_decrease_multipliers, dtype=np.float64).reshape(-1)
+            sd_pen = float(snapshot.sufficient_decrease_penalty)
+            hard_norm = np.asarray(raw.hard_values, dtype=np.float64).reshape(-1) / np.asarray(
+                resolved.scales, dtype=np.float64
+            ).reshape(-1)
+            expected_sdm = (
+                0.0
+                if hard_norm.size == 0
+                else float(np.max(np.abs(np.maximum(hard_norm, -sd_mult / sd_pen))))
+            )
+            if not math.isclose(
+                float(snapshot.sufficient_decrease_measure),
+                expected_sdm,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            ):
+                raise ValueError(
+                    f"resume sufficient_decrease_measure ({snapshot.sufficient_decrease_measure!r}) "
+                    f"disagrees with restored evaluation ({expected_sdm!r})"
+                )
 
     def execute(self, resume: _Resume | None) -> AlmOutcome:
         if resume is None:
@@ -1667,11 +1689,13 @@ def _validate_resume_loop_limits(
 ) -> None:
     """Mirror outer-loop resume cap/bound checks before touching caller state or disk."""
     snapshot = parsed_resume.snapshot
-    if not allow_terminal:
+    is_resumable = bool(snapshot.resume_eligible and snapshot.termination_reason is None)
+    enforce_resumable = (not allow_terminal) or is_resumable
+    if enforce_resumable:
         alm_checkpointing(inner_options, snapshot)
     if not np.array_equal(_projected_x0(parsed_resume.x, checked.base_bounds), parsed_resume.x):
         raise ValueError("resume x lies outside base_bounds")
-    if not allow_terminal and int(snapshot.completed_outer_iterations) >= int(
+    if enforce_resumable and int(snapshot.completed_outer_iterations) >= int(
         settings.max_outer_iterations
     ):
         raise ValueError(
@@ -1733,7 +1757,22 @@ def _validate_resume_loop_limits(
                     raise ValueError(
                         f"resume best-feasible x[{idx}] ({coord}) exceeds upper bound ({upper})"
                     )
-    if int(snapshot.completed_outer_iterations) == 0 and not allow_terminal:
+    if snapshot.sufficient_decrease_measure is not None:
+        _check_multipliers(
+            snapshot.sufficient_decrease_multipliers,
+            "resume ALM sufficient_decrease_multipliers",
+        )
+        _check_penalty(
+            snapshot.sufficient_decrease_penalty,
+            "resume ALM sufficient_decrease_penalty",
+        )
+        if float(snapshot.sufficient_decrease_penalty) > float(snapshot.penalty):
+            raise ValueError(
+                "resume ALM sufficient_decrease_penalty exceeds current ALM penalty"
+            )
+    if int(snapshot.completed_outer_iterations) == 0 and enforce_resumable:
+        if snapshot.best_feasible is not None:
+            raise ValueError("resume outer-0 best_feasible must be None")
         if float(snapshot.penalty) != float(settings.penalty_init):
             raise ValueError(
                 f"resume outer-0 penalty ({snapshot.penalty}) disagrees with "
@@ -1792,9 +1831,13 @@ def _validate_resume_loop_limits(
                 f"outer_iteration {outer_it}, exceeding max_subproblem_continuations + 1 "
                 f"({max_entries_per_outer})"
             )
-    if snapshot.completed_outer_iterations >= 1 and (
-        cap is None or len(parsed_resume.history) < int(cap)
-    ):
+    max_possible_entries = int(snapshot.completed_outer_iterations) * max_entries_per_outer
+    history_complete = (
+        cap is None
+        or len(parsed_resume.history) < int(cap)
+        or max_possible_entries <= int(cap)
+    )
+    if snapshot.completed_outer_iterations >= 1 and history_complete:
         if int(parsed_resume.history[0]["outer_iteration"]) != 1:
             raise ValueError(
                 "resume history starts past outer_iteration 1 without reaching history_max_entries"
@@ -2063,6 +2106,8 @@ def _parsed_resume(
         raise ValueError("resume constraint_names or constraint_blocks differ from the problem's")
     if vectors["constraint_scale_sources"] != checked.sources:
         raise ValueError("resume constraint_scale_sources differ from the table's")
+    if any(float(scale) <= 0.0 for scale in vectors["constraint_scales"]):
+        raise ValueError("resume constraint_scales must all be positive")
     x = np.array(vectors["x"], dtype=np.float64)
     if check_x_matches_x0 and not np.array_equal(x, checked.x0):
         raise ValueError("resume x differs from problem.x0; start the problem at the stored x")
@@ -2185,6 +2230,26 @@ def _parsed_resume(
                 f"resume history[{idx}].effective_feasibility_tolerance must be positive"
             )
         validated_history.append(_owned_copy(dict(entry)))
+    prior_history = tuple(validated_history)
+    best_feasible = _parsed_best_feasible(resume["best_feasible"], m, n)
+    stored_options = resume["inner_options"]
+    if not isinstance(stored_options, Mapping):
+        raise ValueError("resume inner_options must be a mapping")
+    if "maxiter" in stored_options and stored_options["maxiter"] is not None:
+        if _finite_alm_integer("resume inner_options['maxiter']", stored_options["maxiter"]) < 0:
+            raise ValueError("resume inner_options['maxiter'] must be >= 0")
+    if {k: v for k, v in stored_options.items() if k != "maxiter"} != {
+        k: v for k, v in inner_options.items() if k != "maxiter"
+    }:
+        raise ValueError("resume inner_options differ from this run's (maxiter aside)")
+    policy = resume["resume_policy"]
+    if not isinstance(policy, Mapping) or set(policy) != {key for key, _kind in _RESUME_POLICY_FIELDS}:
+        raise ValueError("resume resume_policy keys differ from the state file schema")
+    loop = {key: _typed(f"resume_policy[{key!r}]", kind, policy[key]) for key, kind in _RESUME_POLICY_FIELDS}
+    is_resumable = bool(loop["resume_eligible"] and loop["termination_reason"] is None)
+    if not allow_terminal and not is_resumable:
+        raise ValueError("resume names a terminal checkpoint; it cannot be resumed")
+    enforce_resumable = (not allow_terminal) or is_resumable
     for idx, entry in enumerate(validated_history):
         same_next_outer = (
             idx + 1 < len(validated_history)
@@ -2198,40 +2263,44 @@ def _parsed_resume(
                     f"got {entry['action']!r}"
                 )
         else:
-            if entry["action"] == "subproblem_continue":
+            is_last_entry = idx + 1 == len(validated_history)
+            allow_terminal_continue = (not enforce_resumable) and is_last_entry
+            if entry["action"] == "subproblem_continue" and not allow_terminal_continue:
                 raise ValueError(
                     f"resume history[{idx}].action cannot be 'subproblem_continue' on the "
                     f"final entry of outer_iteration {entry['outer_iteration']}"
                 )
-            is_last_entry = idx + 1 == len(validated_history)
-            if (not allow_terminal or not is_last_entry) and (
+            if (enforce_resumable or not is_last_entry) and (
                 entry["action"] not in _RESUMABLE_OUTER_ACTIONS
             ):
                 raise ValueError(
                     f"resume history[{idx}].action {entry['action']!r} is not a resumable "
                     f"non-terminal outer action"
                 )
-    prior_history = tuple(validated_history)
-    best_feasible = _parsed_best_feasible(resume["best_feasible"], m, n)
-    stored_options = resume["inner_options"]
-    if not isinstance(stored_options, Mapping):
-        raise ValueError("resume inner_options must be a mapping")
-    if {k: v for k, v in stored_options.items() if k != "maxiter"} != {
-        k: v for k, v in inner_options.items() if k != "maxiter"
-    }:
-        raise ValueError("resume inner_options differ from this run's (maxiter aside)")
-    policy = resume["resume_policy"]
-    if not isinstance(policy, Mapping) or set(policy) != {key for key, _kind in _RESUME_POLICY_FIELDS}:
-        raise ValueError("resume resume_policy keys differ from the state file schema")
-    loop = {key: _typed(f"resume_policy[{key!r}]", kind, policy[key]) for key, kind in _RESUME_POLICY_FIELDS}
-    if not allow_terminal and (not loop["resume_eligible"] or loop["termination_reason"] is not None):
-        raise ValueError("resume names a terminal checkpoint; it cannot be resumed")
+    sd_fields = (
+        loop["sufficient_decrease_measure"],
+        loop["sufficient_decrease_multipliers"],
+        loop["sufficient_decrease_penalty"],
+    )
+    if any(v is not None for v in sd_fields) and not all(v is not None for v in sd_fields):
+        raise ValueError(
+            "resume sufficient_decrease_measure, multipliers, and penalty must be all None or all set"
+        )
+    if loop["sufficient_decrease_measure"] is not None:
+        if float(loop["sufficient_decrease_measure"]) < 0.0:
+            raise ValueError("resume sufficient_decrease_measure must be >= 0")
+        if len(loop["sufficient_decrease_multipliers"]) != m:
+            raise ValueError(
+                f"resume sufficient_decrease_multipliers must have {m} entries"
+            )
+        if float(loop["sufficient_decrease_penalty"]) <= 0.0:
+            raise ValueError("resume sufficient_decrease_penalty must be positive")
     completed_outer = int(loop["completed_outer_iterations"])
     total_inner = int(loop["total_inner_iterations"])
     if completed_outer == 0:
         if prior_history:
             raise ValueError("resume history must be empty when completed_outer_iterations is 0")
-        if not allow_terminal and loop["completed_action"] != _INITIAL_ACTION:
+        if enforce_resumable and loop["completed_action"] != _INITIAL_ACTION:
             raise ValueError(
                 f"resume completed_action must be {_INITIAL_ACTION!r} when "
                 f"completed_outer_iterations is 0; got {loop['completed_action']!r}"
@@ -2255,7 +2324,7 @@ def _parsed_resume(
             raise ValueError(
                 "resume history last outer_iteration disagrees with completed_outer_iterations"
             )
-        if not allow_terminal:
+        if enforce_resumable:
             if loop["completed_action"] not in _RESUMABLE_OUTER_ACTIONS:
                 raise ValueError(
                     f"resume completed_action {loop['completed_action']!r} is terminal or invalid "
@@ -2274,6 +2343,10 @@ def _parsed_resume(
                 raise ValueError(
                     f"resume trust_radius ({trust_radius!r}) disagrees with "
                     f"history[-1].trust_radius ({prior_history[-1]['trust_radius']!r})"
+                )
+            if loop["sufficient_decrease_measure"] is None:
+                raise ValueError(
+                    "resume sufficient_decrease_measure must be set when completed_outer_iterations >= 1"
                 )
     if total_inner == 0 and not np.array_equal(x, projected_initial_x0):
         raise ValueError(

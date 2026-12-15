@@ -1731,15 +1731,103 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="disagrees with penalty_init"):
         alm_adapter.validate_resume(outer0_problem, controls, bad_outer0_pen)
 
-    # R13 Minor #1: genuine 513-step outer-1 history truncated to cap=512 must be accepted.
-    trunc_controls = _controls(
-        argv=("--alm-max-outer", "3", "--alm-inner-chunk-maxiter", "1", "--alm-max-subproblem-continuations", "600")
+    # R13 Minor #1 & R14 B1/Minor #3: real solver 512-step (complete) vs 513-step (truncated) outer-1 controls.
+    # Build a fast problem that keeps taking small 1-iter continuation steps on outer 1.
+    def _run_outer1_continuations(max_cont: int):
+        p_big, _ = _problem(x0=(20.0, 5.0), limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+        c_big = _controls(
+            argv=(
+                "--alm-max-outer",
+                "3",
+                "--alm-inner-chunk-maxiter",
+                "1",
+                "--alm-max-subproblem-continuations",
+                str(max_cont),
+                "--alm-feas-tol",
+                "1e-12",
+                "--alm-stationarity-tol",
+                "1e-12",
+                "--alm-trust-radius-init",
+                "0.001",
+                "--alm-trust-radius-grow",
+                "1.0001",
+                "--maxiter",
+                str(max_cont + 5),
+            )
+        )
+        captured: list[dict] = []
+
+        def stop_at_outer1(ckpt):
+            if int(ckpt.payload["resume_policy"]["completed_outer_iterations"]) == 1:
+                captured.append(alm_adapter._owned_copy(ckpt.payload))
+                raise _Boom("stop_outer1")
+
+        with pytest.raises(_Boom):
+            alm_adapter.run_alm(
+                p_big, c_big, callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=stop_at_outer1)
+            )
+        assert captured
+        return p_big, c_big, captured[0]
+
+    p512, c512, pay512 = _run_outer1_continuations(cap - 1)
+    assert len(pay512["history"]) == cap
+    p512_res, _ = _problem(x0=pay512["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    alm_adapter.validate_resume(p512_res, c512, pay512)
+    # With max_cont=511 (max_possible=512 <= cap=512), no entry could be evicted -> +1 must be rejected!
+    inflated512 = json.loads(json.dumps(pay512))
+    inflated512["resume_policy"]["total_inner_iterations"] = (
+        int(pay512["resume_policy"]["total_inner_iterations"]) + 1
     )
-    trunc_outer1 = json.loads(json.dumps(base_payload))
-    trunc_outer1["history"] = [
-        json.loads(json.dumps(cont_entry)) for _ in range(cap - 1)
-    ] + [json.loads(json.dumps(final_entry))]
-    trunc_outer1["resume_policy"]["total_inner_iterations"] = (
-        int(final_entry["inner_iterations"]) + 1
+    with pytest.raises(ValueError, match="untruncated history"):
+        alm_adapter.validate_resume(p512_res, c512, inflated512)
+
+    # With max_cont=512 (513 real steps truncated to cap=512), genuine resume must succeed!
+    p513, c513, pay513 = _run_outer1_continuations(cap)
+    assert len(pay513["history"]) == cap
+    assert int(pay513["resume_policy"]["total_inner_iterations"]) > sum(
+        int(e["inner_iterations"]) for e in pay513["history"]
     )
-    alm_adapter.validate_resume(res_problem, trunc_controls, trunc_outer1)
+    p513_res, _ = _problem(x0=pay513["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    alm_adapter.validate_resume(p513_res, c513, pay513)
+
+    # R14 Major #2: tampered sufficient_decrease_measure must fail against restored evaluation.
+    bad_sdm = json.loads(json.dumps(base_payload))
+    bad_sdm["resume_policy"]["sufficient_decrease_measure"] = (
+        float(bad_sdm["resume_policy"]["sufficient_decrease_measure"]) + 1.0
+    )
+    with pytest.raises(ValueError, match="sufficient_decrease_measure"):
+        alm_adapter.validate_resume(res_problem, controls, bad_sdm)
+
+    # R14 Major #3: outer-0 checkpoint with injected best_feasible must fail.
+    outer0_bf = json.loads(json.dumps(outer0_payload))
+    outer0_bf["best_feasible"] = json.loads(json.dumps(base_payload["best_feasible"]))
+    if outer0_bf["best_feasible"] is not None:
+        with pytest.raises(ValueError, match="outer-0 best_feasible must be None"):
+            alm_adapter.validate_resume(outer0_problem, controls, outer0_bf)
+
+    # R14 Minor #1: malformed inner_options['maxiter'] (bool or dict) must fail.
+    for bad_maxiter in (True, {"bad": 1}):
+        bad_opt = json.loads(json.dumps(base_payload))
+        bad_opt["inner_options"]["maxiter"] = bad_maxiter
+        with pytest.raises(ValueError, match="inner_options\\['maxiter'\\]"):
+            alm_adapter.validate_resume(res_problem, controls, bad_opt)
+
+    # R14 Major #1 & Minor #2: resumable sibling enforces action/penalty/radius/scale checks,
+    # while a genuine terminal sibling ending on subproblem_continue is accepted.
+    bad_sib_scale = json.loads(json.dumps(base_payload))
+    bad_sib_scale["constraint_scales"] = [-1.0]
+    with pytest.raises(ValueError, match="constraint_scales must all be positive"):
+        alm_adapter.validate_sibling_state(res_problem, controls, bad_sib_scale)
+
+    bad_sib_action = json.loads(json.dumps(base_payload))
+    bad_sib_action["resume_policy"]["completed_action"] = "process_budget_exhausted"
+    bad_sib_action["history"][-1]["action"] = "process_budget_exhausted"
+    with pytest.raises(ValueError, match="not a resumable non-terminal outer action"):
+        alm_adapter.validate_sibling_state(res_problem, controls, bad_sib_action)
+
+    term_cont_sib = json.loads(json.dumps(base_payload))
+    term_cont_sib["resume_policy"]["resume_eligible"] = False
+    term_cont_sib["resume_policy"]["termination_reason"] = "process_budget_exhausted"
+    term_cont_sib["resume_policy"]["completed_action"] = "subproblem_continue"
+    term_cont_sib["history"][-1]["action"] = "subproblem_continue"
+    alm_adapter.validate_sibling_state(res_problem, controls, term_cont_sib)

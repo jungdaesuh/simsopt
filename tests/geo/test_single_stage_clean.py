@@ -4297,6 +4297,35 @@ class SingleStageDriverTests(unittest.TestCase):
                 bad_hard_ckpt = copy.deepcopy(hard_ckpt)
                 bad_hard_ckpt["alm"]["x"][8] = 0.135
                 bad_hard_ckpt["accepted_incumbent"]["x"][8] = 0.135
+                hard_probe_prep = rss._prepare_run(
+                    rss.build_parser().parse_args(
+                        self._build_argv(hard_dir / "_probe_sdm", extra=hard_extra)
+                    )
+                )
+                hard_probe_prob = sso.build_single_stage_problem(
+                    hard_probe_prep.packet,
+                    hard_probe_prep.args.equilibrium_path,
+                    hard_probe_prep.settings,
+                )
+                hard_probe_raw = hard_probe_prob.evaluate_alm_raw(
+                    np.asarray(bad_hard_ckpt["alm"]["x"], dtype=np.float64)
+                )
+                hard_probe_res = constraint_table.resolve_rows(
+                    "single_stage",
+                    hard_probe_raw.row_names,
+                    {str(k): float(v) for k, v in hard_probe_raw.thresholds.items()},
+                )
+                sd_mult = np.asarray(
+                    bad_hard_ckpt["alm"]["resume_policy"]["sufficient_decrease_multipliers"],
+                    dtype=np.float64,
+                )
+                sd_pen = float(bad_hard_ckpt["alm"]["resume_policy"]["sufficient_decrease_penalty"])
+                hard_norm = np.asarray(hard_probe_raw.hard_values, dtype=np.float64) / np.asarray(
+                    hard_probe_res.scales, dtype=np.float64
+                )
+                bad_hard_ckpt["alm"]["resume_policy"]["sufficient_decrease_measure"] = float(
+                    np.max(np.abs(np.maximum(hard_norm, -sd_mult / sd_pen)))
+                )
                 hard_ckpt_path.write_text(
                     json.dumps(bad_hard_ckpt, indent=2), encoding="utf-8"
                 )
@@ -5385,7 +5414,7 @@ class SingleStageDriverTests(unittest.TestCase):
             # 2. Mixed alm.x vs accepted_incumbent.x on zero-budget exit recomputes live J,
             #    scales, and feasibility from the exported accepted_incumbent.x geometry.
             mixed_ckpt = copy.deepcopy(base_alm_ckpt)
-            mixed_ckpt["alm"]["x"][8] = 0.23
+            mixed_ckpt["accepted_incumbent"]["x"][8] = 0.23
             mixed_ckpt["accepted_incumbent"]["J"] = -999.0
             mixed_path = root / "mixed_zero_ckpt.json"
             mixed_path.write_text(json.dumps(mixed_ckpt), encoding="utf-8")
@@ -5413,7 +5442,7 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertEqual(zero_res["ALM_NIT"], 2)
             # Compare exported FINAL_OBJECTIVE_J and ALM_CONSTRAINT_SCALES numerically
             # against an independent evaluation of the same ALM problem at accepted_incumbent.x.
-            acc_x = np.asarray(base_alm_ckpt["accepted_incumbent"]["x"], dtype=np.float64)
+            acc_x = np.asarray(mixed_ckpt["accepted_incumbent"]["x"], dtype=np.float64)
             probe_prepared = rss._prepare_run(
                 rss.build_parser().parse_args(
                     self._build_argv(root / "probe_eval", extra=alm_extra)
@@ -5440,8 +5469,9 @@ class SingleStageDriverTests(unittest.TestCase):
                 rtol=1e-12,
                 atol=1e-12,
             )
-            self.assertFalse(zero_res["HARDWARE_CONSTRAINTS_OK"])
-            self.assertFalse(zero_res["FINAL_FEASIBILITY_OK"])
+            expected_hw_ok = bool(np.all(np.asarray(live_raw.hard_values, dtype=np.float64) <= 0.0))
+            self.assertEqual(zero_res["HARDWARE_CONSTRAINTS_OK"], expected_hw_ok)
+            self.assertEqual(zero_res["FINAL_FEASIBILITY_OK"], expected_hw_ok)
 
             # 2b. R11 Minor P72: verify scale recomputation on a CWS fixture whose constraint
             #     scales actually vary between alm.x and accepted_incumbent.x (--winding-surface-free-r0).
@@ -5970,6 +6000,44 @@ class SingleStageDriverTests(unittest.TestCase):
                         extra=base_extra + ["--resume-solver-checkpoint", str(resurrect_ckpt)],
                     )
                 )
+
+            # 6. R14 guards: resumable cross-generation sibling with tampered action, penalty,
+            #    trust_radius, or negative constraint scale must be refused before trace writes.
+            resumable_sib_tampers = [
+                (
+                    "sib_action",
+                    lambda s: (
+                        s["resume_policy"].__setitem__("completed_action", "process_budget_exhausted"),
+                        s["history"][-1].__setitem__("action", "process_budget_exhausted"),
+                    ),
+                ),
+                ("sib_penalty", lambda s: s.__setitem__("penalty", 2.0)),
+                ("sib_trust_radius", lambda s: s.__setitem__("trust_radius", 0.5)),
+                (
+                    "sib_neg_scale",
+                    lambda s: s["constraint_scales"].__setitem__(0, -1.0),
+                ),
+            ]
+            for label, mutate_sib in resumable_sib_tampers:
+                with self.subTest(resumable_sibling_tamper=label):
+                    rdir = root / f"res_sib_{label}"
+                    rdir.mkdir()
+                    bad_rsib = copy.deepcopy(sibling_alm)
+                    mutate_sib(bad_rsib)
+                    (rdir / "alm_state.partial.json").write_text(
+                        json.dumps(bad_rsib), encoding="utf-8"
+                    )
+                    rckpt = rdir / "solver_state_checkpoint.json"
+                    rckpt.write_text(json.dumps(primary_ckpt), encoding="utf-8")
+                    out_rsib = root / f"out_res_sib_{label}"
+                    with self.assertRaises(ValueError):
+                        rss.main(
+                            self._build_argv(
+                                out_rsib,
+                                extra=base_extra + ["--resume-solver-checkpoint", str(rckpt)],
+                            )
+                        )
+                    self.assertFalse((out_rsib / "evaluation_trace.jsonl").exists())
 
 
 if __name__ == "__main__":
