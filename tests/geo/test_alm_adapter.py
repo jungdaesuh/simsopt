@@ -11,10 +11,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import simsopt_alm
-from simsopt_alm import ALMSettings, alm_problem_physics
-from simsopt_alm.errors import UnusableEvaluation
-from simsopt_alm.policy import ALMInnerPlanView
+
+simsopt_alm = pytest.importorskip("simsopt_alm")
+pytest.importorskip("simsopt_alm.measurement")
+from simsopt_alm import ALMSettings, alm_problem_physics  # noqa: E402
+from simsopt_alm.errors import UnusableEvaluation  # noqa: E402
+from simsopt_alm.policy import ALMInnerPlanView  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples" / "coil_clearance"))
 
@@ -1550,3 +1552,48 @@ def test_missing_simsopt_alm_measurement_blocks_only_alm_entry_points(monkeypatc
         alm_adapter.augmented_terms(
             problem.evaluate(problem.x0), "single_stage", np.zeros(1), 1.0
         )
+
+
+def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_history():
+    """R8 F10/Minor: reject best_feasible.x outside tighter base_bounds and malformed history."""
+    problem, _ = _problem(x0=(2.0, 1.0), base_bounds=((0.0, 5.0), (-5.0, 5.0)))
+    controls = _controls(argv=("--alm-max-outer", "3", "--alm-inner-chunk-maxiter", "1"))
+    saved: list[dict] = []
+
+    def stop_first(ckpt):
+        if int(ckpt.payload["resume_policy"]["completed_outer_iterations"]) >= 1:
+            saved.append(alm_adapter._owned_copy(ckpt.payload))
+            raise _Boom("stop")
+
+    with pytest.raises(_Boom):
+        alm_adapter.run_alm(
+            problem,
+            controls,
+            callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=stop_first),
+        )
+    assert saved
+    base_payload = saved[0]
+    x_res = np.array(base_payload["x"], dtype=np.float64)
+
+    # Inject a best_feasible point outside tighter upper bound 0.45 while x is shifted inside.
+    bf_payload = json.loads(json.dumps(base_payload))
+    assert bf_payload["best_feasible"] is not None
+    bf_payload["x"] = [0.4, 0.0]
+    bf_payload["best_feasible"]["x"] = [0.5, 0.0]
+    tight_problem, tight_dofs = _problem(
+        x0=(0.4, 0.0), base_bounds=((0.0, 0.45), (-5.0, 5.0))
+    )
+    calls_before = tight_dofs.calls
+    with pytest.raises(ValueError, match="exceeds upper bound"):
+        alm_adapter.validate_resume(tight_problem, controls, bf_payload)
+    assert tight_dofs.calls == calls_before
+    with pytest.raises(ValueError, match="exceeds upper bound"):
+        alm_adapter.run_alm(tight_problem, controls, resume=bf_payload)
+    assert tight_dofs.calls == calls_before
+
+    # Malformed history entry must be rejected before evaluation.
+    bad_hist = json.loads(json.dumps(base_payload))
+    bad_hist["history"] = [{"fabricated": 1}]
+    res_problem, _ = _problem(x0=x_res, base_bounds=((0.0, 5.0), (-5.0, 5.0)))
+    with pytest.raises(ValueError, match="history entry schema"):
+        alm_adapter.validate_resume(res_problem, controls, bad_hist)

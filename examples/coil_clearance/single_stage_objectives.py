@@ -2282,20 +2282,40 @@ def _clone_surface(
     return copied
 
 
+def _collect_current_chain_ids(current) -> set[int]:
+    ids: set[int] = set()
+    source = current
+    while source is not None and id(source) not in ids:
+        ids.add(id(source))
+        source = getattr(source, "current_to_scale", None)
+    return ids
+
+
 def _fix_and_unfix_coils(biot_savart: BiotSavart, packet: handoff.ResumePacket, settings):
     biot_savart.fix_all()
     groups = packet.coil_groups
+    tf_coils = biot_savart.coils[groups.tf[0] : groups.tf[0] + groups.tf[1]]
+    tf_current_ids: set[int] = set()
+    for coil in tf_coils:
+        tf_current_ids.update(_collect_current_chain_ids(coil.current))
     banana = biot_savart.coils[groups.banana[0] : groups.banana[0] + groups.banana[1]]
     unfixed_currents: set[int] = set()
     for coil in banana:
         _unfix_curve_chain(coil.curve)
         if not settings.hold_banana_current:
-            _unfix_current_chain(coil.current, unfixed_currents)
+            _unfix_current_chain(coil.current, unfixed_currents, tf_current_ids)
     surface = _first_winding_surface(banana)
     return {"banana": banana, "winding_surface": surface}
 
 
-def _unfix_current_chain(current, unfixed_ids: set[int]) -> None:
+def _unfix_current_chain(
+    current, unfixed_ids: set[int], tf_current_ids: set[int]
+) -> None:
+    chain_ids = _collect_current_chain_ids(current)
+    if chain_ids & tf_current_ids:
+        raise ValueError(
+            "banana coil current shares an underlying Current object with a TF coil"
+        )
     source = current
     seen: set[int] = set()
     while source is not None and id(source) not in seen:

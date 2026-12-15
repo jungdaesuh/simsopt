@@ -129,6 +129,11 @@ def _require_alm_dependency(*, require_measurement: bool = True) -> None:
             "(install a compatible simsopt-alm revision)."
         )
 
+
+def require_alm_available() -> None:
+    """Verify that the optional ``simsopt-alm`` dependency and measurement module are installed."""
+    _require_alm_dependency(require_measurement=True)
+
 _POSITIVE_MIN: Final[float] = 1e-12
 _POSITIVE_MAX: Final[float] = 1e6
 _STATE_FILE_NAME: Final[str] = "alm_state.partial.json"
@@ -435,6 +440,7 @@ def _validated_controls(values: Mapping[str, object], stage: constraint_table.St
 
 
 def alm_controls_from_args(args: argparse.Namespace, *, stage: constraint_table.Stage) -> AlmControls:
+    """Validate and construct :class:`AlmControls` from parsed CLI arguments for ``stage``."""
     stage = _checked_stage(stage)
     values: dict[str, object] = dict(_FIXED_CONTROLS[stage])
     widths: dict[str, object] = {}
@@ -638,6 +644,8 @@ class _CampaignContinuationPolicy:
 
 @dataclasses.dataclass(frozen=True)
 class RawEvaluation:
+    """Driver-supplied objective and signed constraint evaluation in physical units at one DOF vector."""
+
     base_value: float
     base_grad: np.ndarray  # (n,)
     row_names: tuple[str, ...]
@@ -668,6 +676,8 @@ class RawEvaluation:
 
 @dataclasses.dataclass(frozen=True)
 class AugmentedTerms:
+    """Normalized PHR augmented-Lagrangian objective, gradient, scales, and per-row terms."""
+
     total: float
     grad: np.ndarray
     scales: np.ndarray
@@ -921,6 +931,8 @@ class AlmProblem:
 
 @dataclasses.dataclass(frozen=True)
 class AlmCheckpoint:
+    """Serialized ALM outer-boundary checkpoint payload ready for atomic persistence."""
+
     payload: Mapping[str, JSON]  # the alm_state.partial.json content
 
 
@@ -982,6 +994,7 @@ class AlmOutcome:
     history: tuple[Mapping[str, JSON], ...]
 
     def results_fields(self) -> dict[str, JSON]:
+        """Return the JSON-serializable ``ALM_*`` summary fields for driver ``results.json`` output."""
         return {
             "ALM_SCHEMA_VERSION": ALM_SCHEMA_VERSION,
             "ALM_SCALE_RULES_DIGEST": constraint_table.scale_rules_digest(self.stage),
@@ -1671,6 +1684,18 @@ def _validate_resume_loop_limits(
     if snapshot.best_feasible is not None:
         _check_multipliers(snapshot.best_feasible.multipliers, "resume best-feasible ALM multipliers")
         _check_penalty(snapshot.best_feasible.penalty, "resume best-feasible ALM penalty")
+        if checked.base_bounds is not None:
+            bf_x = np.asarray(snapshot.best_feasible.x, dtype=np.float64)
+            for idx, (lower, upper) in enumerate(checked.base_bounds):
+                coord = float(bf_x[idx])
+                if lower is not None and coord < float(lower):
+                    raise ValueError(
+                        f"resume best-feasible x[{idx}] ({coord}) is below lower bound ({lower})"
+                    )
+                if upper is not None and coord > float(upper):
+                    raise ValueError(
+                        f"resume best-feasible x[{idx}] ({coord}) exceeds upper bound ({upper})"
+                    )
 
 
 def validate_resume(
@@ -1914,7 +1939,66 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         isinstance(entry, Mapping) for entry in resume["history"]
     ):
         raise ValueError("resume history must be a list of mappings")
-    prior_history = tuple(_owned_copy(dict(entry)) for entry in resume["history"])
+    expected_history_keys = set(_HISTORY_FIELDS)
+    validated_history: list[dict[str, JSON]] = []
+    for idx, entry in enumerate(resume["history"]):
+        if set(entry) != expected_history_keys:
+            raise ValueError(
+                f"resume history[{idx}] keys differ from the history entry schema"
+            )
+        outer_it = _finite_alm_integer(f"resume history[{idx}].outer_iteration", entry["outer_iteration"])
+        if outer_it < 1:
+            raise ValueError(f"resume history[{idx}].outer_iteration must be >= 1")
+        for flag_key in (
+            "inner_success",
+            "signal_mismatch_active",
+            "multiplier_cap_binding",
+            "hard_positive_shift_zero",
+            "meaningful_progress",
+            "infeasible_stall",
+        ):
+            if not isinstance(entry[flag_key], bool):
+                raise ValueError(f"resume history[{idx}].{flag_key} must be a bool")
+        for count_key in ("inner_iterations", "inner_attempts"):
+            if _finite_alm_integer(f"resume history[{idx}].{count_key}", entry[count_key]) < 0:
+                raise ValueError(f"resume history[{idx}].{count_key} must be >= 0")
+        if entry["active_violation_index"] is not None:
+            avi = _finite_alm_integer(
+                f"resume history[{idx}].active_violation_index",
+                entry["active_violation_index"],
+            )
+            if avi < 0 or avi >= m:
+                raise ValueError(f"resume history[{idx}].active_violation_index out of range")
+        if not isinstance(entry["action"], str) or not entry["action"]:
+            raise ValueError(f"resume history[{idx}].action must be a non-empty string")
+        pen_val = _finite_alm_value(f"resume history[{idx}].penalty", entry["penalty"])
+        if pen_val <= 0.0:
+            raise ValueError(f"resume history[{idx}].penalty must be positive")
+        tr_val = _finite_alm_value_or_none(f"resume history[{idx}].trust_radius", entry["trust_radius"])
+        if tr_val is not None and tr_val <= 0.0:
+            raise ValueError(f"resume history[{idx}].trust_radius must be positive or None")
+        if (
+            not isinstance(entry["constraint_names"], list)
+            or tuple(entry["constraint_names"]) != checked.rows
+        ):
+            raise ValueError(f"resume history[{idx}].constraint_names differ from problem rows")
+        if (
+            not isinstance(entry["constraint_scales"], list)
+            or len(entry["constraint_scales"]) != m
+        ):
+            raise ValueError(f"resume history[{idx}].constraint_scales length mismatch")
+        for s_item in entry["constraint_scales"]:
+            if _finite_alm_value(f"resume history[{idx}].constraint_scales", s_item) <= 0.0:
+                raise ValueError(f"resume history[{idx}].constraint_scales must be positive")
+        if _finite_alm_value(
+            f"resume history[{idx}].effective_feasibility_tolerance",
+            entry["effective_feasibility_tolerance"],
+        ) <= 0.0:
+            raise ValueError(
+                f"resume history[{idx}].effective_feasibility_tolerance must be positive"
+            )
+        validated_history.append(_owned_copy(dict(entry)))
+    prior_history = tuple(validated_history)
     best_feasible = _parsed_best_feasible(resume["best_feasible"], m, n)
     stored_options = resume["inner_options"]
     if not isinstance(stored_options, Mapping):

@@ -1741,6 +1741,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         raise ValueError("invalid command line arguments") from None
     settings = _stage2_settings_from_args(args)
+    if settings.constraint_method == "alm":
+        alm_adapter.require_alm_available()
     output_root = settings.output_root
     try:
         output_root.mkdir(parents=True, exist_ok=True)

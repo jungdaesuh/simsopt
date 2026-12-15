@@ -2937,6 +2937,50 @@ class KeepoutWiringTests(SharedProblemsTestCase):
                     res_data = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
                     self.assertLess(float(res_data["BANANA_CURRENT_A"]), -600.0)
 
+    def test_stage2_seed_rejects_tf_current_disagreement_with_cli_or_metadata(self):
+        """R8 Major F2: --stage2-bs-path rejects TF current disagreeing with --tf-current-A or seed results."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed_dir = root / "seed"
+            spec = _write_spec(root, "tf_agree_spec.json")
+            self.assertEqual(
+                run_stage2.main(
+                    _base_argv(spec, seed_dir, "--filament-only", "--init-only")
+                ),
+                0,
+            )
+            seed_bs = seed_dir / "biot_savart_opt.json"
+            # Seed carries -1000 A TF current; requesting +1000 A via CLI must fail.
+            with self.assertRaisesRegex(ValueError, "--tf-current-A"):
+                run_stage2.main(
+                    _base_argv(
+                        spec,
+                        root / "bad_cli",
+                        "--stage2-bs-path",
+                        str(seed_bs),
+                        "--tf-current-A",
+                        "1000.0",
+                        "--filament-only",
+                        "--init-only",
+                    )
+                )
+            # Tampering sibling results.json TF_CURRENT_A while keeping CLI at -1000 A must fail.
+            res_path = seed_dir / "results.json"
+            data = json.loads(res_path.read_text(encoding="utf-8"))
+            data["TF_CURRENT_A"] = 1000.0
+            res_path.write_text(json.dumps(data), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "seed results TF_CURRENT_A"):
+                run_stage2.main(
+                    _base_argv(
+                        spec,
+                        root / "bad_meta",
+                        "--stage2-bs-path",
+                        str(seed_bs),
+                        "--filament-only",
+                        "--init-only",
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

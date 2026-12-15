@@ -1459,6 +1459,23 @@ class Stage2Problem:
             for val in tf_currents[1:]
         ):
             raise ValueError("loaded Stage-2 TF coils do not share one uniform current")
+        requested_tf = _real_value("settings.tf_current_A", settings.tf_current_A)
+        if not math.isclose(first_tf, requested_tf, rel_tol=1e-9, abs_tol=1e-9):
+            raise ValueError(
+                "loaded Stage-2 TF coil current disagrees with requested --tf-current-A"
+            )
+        seed_results_path = seed_path.with_name("results.json")
+        if seed_results_path.is_file():
+            with seed_results_path.open("r", encoding="utf-8") as handle:
+                seed_payload = json.load(handle)
+            if isinstance(seed_payload, Mapping) and "TF_CURRENT_A" in seed_payload:
+                declared_seed_tf = _real_value(
+                    "seed results TF_CURRENT_A", seed_payload["TF_CURRENT_A"]
+                )
+                if not math.isclose(first_tf, declared_seed_tf, rel_tol=1e-9, abs_tol=1e-9):
+                    raise ValueError(
+                        "loaded Stage-2 TF coil current disagrees with seed results TF_CURRENT_A"
+                    )
         self._winding_surface = master.surf
         loaded_pack = _loaded_pack_settings(
             banana_coils, master, settings.stage2_bs_path

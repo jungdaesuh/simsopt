@@ -5036,6 +5036,140 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertIs(res["OPTIMIZER_SUCCESS"], False)
             self.assertGreater(res["SEARCH_STEP_NONFINITE_EVALUATION_REJECTS"], 0)
 
+    def test_r8_adversarial_fixes_zero_budget_summary_shared_tf_trace_and_tamper_guards(self):
+        """R8 blockers & majors: shared TF leaf, trace preservation, tamper accounting/ranking, zero-budget ALM keys."""
+        # 1. Blocker F3: banana ScaledCurrent sharing a TF coil's leaf Current is rejected.
+        shared_leaf = Current(-1000.0)
+        tf_coil = Coil(_curve(4.0, 0.0), shared_leaf)
+        banana_coil = Coil(_curve(2.8, 0.5, a=0.3, b=0.3), ScaledCurrent(shared_leaf, -0.1))
+        bs_shared = BiotSavart([tf_coil, banana_coil])
+        groups = handoff.CoilGroups(tf=(0, 1), banana=(1, 1))
+        with self.assertRaisesRegex(ValueError, "shares an underlying Current"):
+            sso._fix_and_unfix_coils(
+                bs_shared,
+                SimpleNamespace(coil_groups=groups),
+                SimpleNamespace(hold_banana_current=False),
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            # 2. Blocker F11: missing ALM dependency fails BEFORE touching an existing trace.
+            trace_dir = root / "preserve_trace"
+            trace_dir.mkdir()
+            trace_file = trace_dir / "evaluation_trace.jsonl"
+            original_trace = b'{"index": 0, "kept": true}\n' * 10
+            trace_file.write_bytes(original_trace)
+            with mock.patch.object(alm_adapter, "_MEASUREMENT_AVAILABLE", False):
+                with self.assertRaisesRegex(RuntimeError, "simsopt_alm.measurement"):
+                    rss.main(
+                        self._build_argv(
+                            trace_dir,
+                            extra=["--constraint-method", "alm", "--length-weight", "0.0", "--maxiter", "1"],
+                        )
+                    )
+            self.assertEqual(trace_file.read_bytes(), original_trace)
+
+            # 3. Major F7 & F8: tampered remaining_inner_maxiter, best_feasible.objective_J,
+            #    and best_feasible.accepted_iteration are rejected before touching outputs.
+            pen_dir = root / "pen_seed"
+            pen_extra = [
+                "--constraint-method",
+                "penalty",
+                "--lcfs-constraint-mode",
+                "centered",
+                "--maxiter",
+                "1",
+                "--gtol",
+                "1e-15",
+            ]
+            self.assertEqual(rss.main(self._build_argv(pen_dir, extra=pen_extra)), 0)
+            ckpt_path = pen_dir / "solver_state_checkpoint.json"
+            base_ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+
+            tamper_cases = [
+                ("bad_rem_inner", lambda c: c.__setitem__("remaining_inner_maxiter", 3), "remaining_inner_maxiter"),
+                ("bad_bf_iter", lambda c: c["best_feasible"].__setitem__("accepted_iteration", 300), "best_feasible.accepted_iteration"),
+                ("bad_bf_obj", lambda c: c["best_feasible"].__setitem__("objective_J", -777.0), "best_feasible.objective_J"),
+            ]
+            for label, mutator, regex in tamper_cases:
+                with self.subTest(case=label):
+                    tampered = copy.deepcopy(base_ckpt)
+                    mutator(tampered)
+                    bad_path = root / f"{label}.json"
+                    bad_path.write_text(json.dumps(tampered), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, regex):
+                        rss.main(
+                            self._build_argv(
+                                root / f"out_{label}",
+                                extra=pen_extra + ["--resume-solver-checkpoint", str(bad_path)],
+                            )
+                        )
+
+            # 4. Blocker F1/F7 + Major F7: zero-budget ALM exit exports full ALM result keys
+            #    and recomputes feasibility from accepted_incumbent.x (never mixing alm.x).
+            alm_extra = [
+                "--constraint-method",
+                "alm",
+                "--length-weight",
+                "0.0",
+                "--hardware-search-mode",
+                "warn",
+                "--curvature-threshold",
+                "8.0",
+                "--alm-max-outer",
+                "4",
+                "--alm-inner-chunk-maxiter",
+                "2",
+                "--maxiter",
+                "2",
+            ]
+            part_dir = root / "alm_zero_part"
+            orig_write = alm_adapter.write_alm_partial_state
+
+            def stop_after_1(out_dir, chk):
+                p = orig_write(out_dir, chk)
+                if int(chk.payload["resume_policy"]["completed_outer_iterations"]) == 1:
+                    raise RuntimeError("stop_after_1")
+                return p
+
+            with mock.patch.object(alm_adapter, "write_alm_partial_state", side_effect=stop_after_1):
+                with self.assertRaisesRegex(RuntimeError, "stop_after_1"):
+                    rss.main(self._build_argv(part_dir, extra=alm_extra))
+            # Also perturb alm.x away from accepted_incumbent.x (reproducing R8 Blocker 1)
+            # and verify zero-budget exit still reports the exported accepted geometry's
+            # true curvature violation (never mixing alm.x rows with accepted snapshot).
+            zero_ckpt_path = part_dir / "solver_state_checkpoint.json"
+            mixed_ckpt = json.loads(zero_ckpt_path.read_text(encoding="utf-8"))
+            mixed_ckpt["alm"]["x"][8] = 0.23
+            mixed_ckpt_path = root / "mixed_zero_ckpt.json"
+            mixed_ckpt_path.write_text(json.dumps(mixed_ckpt), encoding="utf-8")
+            zero_out = root / "alm_zero_out"
+            self.assertEqual(
+                rss.main(
+                    self._build_argv(
+                        zero_out,
+                        extra=alm_extra
+                        + ["--resume-solver-checkpoint", str(mixed_ckpt_path)],
+                    )
+                ),
+                0,
+            )
+            zero_res = json.loads((zero_out / "results.json").read_text(encoding="utf-8"))
+            for key in (
+                "ALM_RAW_CONSTRAINT_VALUES",
+                "ALM_NORMALIZED_CONSTRAINT_VALUES",
+                "ALM_BEST_FEASIBLE_X",
+                "ALM_NIT",
+                "ALM_OUTER_ITERATIONS",
+                "ALM_HISTORY_LENGTH",
+            ):
+                self.assertIn(key, zero_res)
+            self.assertEqual(zero_res["ALM_NIT"], 2)
+            # Curvature exceeds 8.0/m on the exported geometry, so feasibility must be False.
+            self.assertFalse(zero_res["HARDWARE_CONSTRAINTS_OK"])
+            self.assertFalse(zero_res["FINAL_FEASIBILITY_OK"])
+
 
 if __name__ == "__main__":
     unittest.main()
