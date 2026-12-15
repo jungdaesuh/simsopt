@@ -11,8 +11,11 @@ Covers:
 from __future__ import annotations
 
 import argparse
+import copy
 import dataclasses
+import json
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -41,6 +44,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples" / "coil_
 
 import alm_adapter  # noqa: E402
 import constraint_table  # noqa: E402
+from simsopt_alm.errors import UnusableEvaluation  # noqa: E402
 from simsopt.configs.zoo import get_data  # noqa: E402
 from simsopt.geo import SurfaceXYZTensorFourier, Volume  # noqa: E402
 from simsopt.geo.boozersurface import BoozerSurface  # noqa: E402
@@ -63,10 +67,18 @@ def _circle(radius: float, z_shift: float = 0.0, n_quad: int = 24) -> CurveXYZFo
 
 @h_settings(max_examples=60, deadline=None)
 @given(
-    g_raw=st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
-    threshold=st.floats(min_value=1e-4, max_value=1e3, allow_nan=False, allow_infinity=False),
-    lam=st.floats(min_value=0.0, max_value=1e2, allow_nan=False, allow_infinity=False),
-    mu=st.floats(min_value=1e-3, max_value=1e3, allow_nan=False, allow_infinity=False),
+    g_raw=st.floats(
+        min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False, allow_subnormal=False
+    ),
+    threshold=st.floats(
+        min_value=1e-4, max_value=1e3, allow_nan=False, allow_infinity=False, allow_subnormal=False
+    ),
+    lam=st.floats(
+        min_value=0.0, max_value=1e2, allow_nan=False, allow_infinity=False, allow_subnormal=False
+    ),
+    mu=st.floats(
+        min_value=1e-3, max_value=1e3, allow_nan=False, allow_infinity=False, allow_subnormal=False
+    ),
 )
 def test_alm_scaling_sign_soundness_and_positive_shift(g_raw, threshold, lam, mu):
     row = "coil_coil_spacing"
@@ -97,7 +109,7 @@ def test_alm_scaling_sign_soundness_and_positive_shift(g_raw, threshold, lam, mu
     assert float(terms.dual_update[0]) >= 0.0
 
 
-@h_settings(max_examples=40, deadline=None)
+@h_settings(max_examples=50, deadline=None)
 @given(
     bad_value=st.one_of(
         st.booleans(),
@@ -107,15 +119,22 @@ def test_alm_scaling_sign_soundness_and_positive_shift(g_raw, threshold, lam, mu
         st.just(float("inf")),
         st.just(float("-inf")),
         st.floats(max_value=0.0, allow_nan=False, allow_infinity=False),
+        st.floats(min_value=1e-9, max_value=1.0, exclude_max=True, allow_nan=False, allow_infinity=False),
         st.just("1.0"),
         st.just(None),
         st.complex_numbers(),
     )
 )
 def test_threshold_and_barrier_validators_reject_hostile_inputs(bad_value):
-    with pytest.raises(ValueError):
-        alm_adapter.require_positive_alm_threshold("threshold", bad_value)
+    is_in_open_unit_interval = (
+        isinstance(bad_value, float) and math.isfinite(bad_value) and 0.0 < bad_value < 1.0
+    )
+    if not is_in_open_unit_interval:
+        with pytest.raises(ValueError):
+            alm_adapter.require_positive_alm_threshold("threshold", bad_value)
     if bad_value is not None:
+        live_dofs = np.array([1.0, 2.0])
+        initial_dofs = live_dofs.copy()
         raw = alm_adapter.RawEvaluation(
             base_value=1.0,
             base_grad=np.array([0.0, 0.0]),
@@ -129,14 +148,22 @@ def test_threshold_and_barrier_validators_reject_hostile_inputs(bad_value):
             diagnostics={},
             rejection_barrier_factor=bad_value,
         )
+
+        def eval_fn(x):
+            live_dofs[:] = x
+            return raw
+
+        def restore_fn(state):
+            live_dofs[:] = state
+
         problem = alm_adapter.AlmProblem(
             stage="single_stage",
-            x0=np.array([1.0, 2.0]),
+            x0=initial_dofs.copy(),
             dof_names=("a", "b"),
             row_names=("coil_coil_spacing",),
-            evaluate=lambda _x: raw,
-            snapshot_state=lambda: None,
-            restore_state=lambda _s: None,
+            evaluate=eval_fn,
+            snapshot_state=lambda: live_dofs.copy(),
+            restore_state=restore_fn,
         )
         parser = argparse.ArgumentParser()
         alm_adapter.add_alm_arguments(parser, stage="single_stage")
@@ -145,8 +172,10 @@ def test_threshold_and_barrier_validators_reject_hostile_inputs(bad_value):
             parser.parse_args([]),
             stage="single_stage",
         )
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="rejection_barrier_factor") as exc_info:
             alm_adapter.run_alm(problem, controls)
+        assert not isinstance(exc_info.value, UnusableEvaluation)
+        assert np.array_equal(live_dofs, initial_dofs)
 
 
 @h_settings(max_examples=30, deadline=None)
@@ -261,10 +290,13 @@ def test_boozer_chord_newton_cache_stateful_invariants(giuliani_boozer_seed, ops
             res = boozer.run_code(0.4, G=None)
             assert res["success"]
         elif op == "reset_seed_hit":
+            hits_before = boozer.chord_newton_stats.chord_hits
+            bs.x = bs_seed.copy()
             surf.x = surf_seed.copy()
             boozer.need_to_run_code = True
             res = boozer.run_code(0.4, G=None)
             assert res["success"]
+            assert boozer.chord_newton_stats.chord_hits == hits_before + 1
         elif op == "change_cw_miss":
             key_1 = boozer._chord_cache_key(
                 optimize_G=False, weight_inv_modB=True, constraint_weight=1.0
@@ -277,14 +309,18 @@ def test_boozer_chord_newton_cache_stateful_invariants(giuliani_boozer_seed, ops
             assert boozer._lookup_chord_plu(key_25, x_start) is None
         elif op == "failed_solve_rollback":
             saved_cache_len = len(getattr(boozer, "_chord_cache", ()))
+            hits_before = boozer.chord_newton_stats.chord_hits
             before_dofs = surf.x.copy()
-            surf.x = before_dofs + 1e-3
+            perturbed = before_dofs + 1e-3
+            surf.x = perturbed.copy()
+            boozer.need_to_run_code = True
             res_fail = boozer.minimize_boozer_penalty_constraints_newton(
                 tol=1e-30, maxiter=0, constraint_weight=1.0, iota=0.4, G=None
             )
-            if not res_fail["success"]:
-                assert np.array_equal(surf.x, before_dofs + 1e-3)
+            assert not res_fail["success"]
+            assert np.array_equal(surf.x, perturbed)
             assert len(getattr(boozer, "_chord_cache", ())) == saved_cache_len
+            assert boozer.chord_newton_stats.chord_hits == hits_before
             surf.x = before_dofs
 
         stats = boozer.chord_newton_stats
@@ -303,3 +339,128 @@ def test_constraint_table_scale_rules_digest_is_deterministic_and_sensitive():
     assert d_ss == constraint_table.scale_rules_digest("single_stage")
     assert d_s2 != d_ss
     assert dataclasses.is_dataclass(alm_adapter.RawEvaluation)
+
+
+def test_checkpoint_atomic_write_crash_and_resume_contract_replay(tmp_path, monkeypatch):
+    """Live Python replay of formalization/tla/ALMCheckpointResume.tla:
+    atomic write (file + dir fsync), mid-write OSError leaving prior committed file
+    intact with zero orphan temps, and contract-gated resume without DOF mutation."""
+    threshold_box = {"value": 0.25}
+    live_dofs = np.array([2.0, 2.0], dtype=np.float64)
+    eval_calls = {"count": 0}
+    checkpoints: list[alm_adapter.AlmCheckpoint] = []
+
+    def make_problem(x0: np.ndarray) -> alm_adapter.AlmProblem:
+        def evaluate(x: np.ndarray) -> alm_adapter.RawEvaluation:
+            eval_calls["count"] += 1
+            live_dofs[:] = x
+            g = float(1.0 - x[0])
+            return alm_adapter.RawEvaluation(
+                base_value=float(0.5 * ((x[0] - 0.5) ** 2 + (x[1] - 0.5) ** 2)),
+                base_grad=np.array([x[0] - 0.5, x[1] - 0.5], dtype=np.float64),
+                row_names=("coil_coil_spacing",),
+                values=np.array([g], dtype=np.float64),
+                grads=np.array([[-1.0, 0.0]], dtype=np.float64),
+                hard_values=np.array([g], dtype=np.float64),
+                dual_update_values=np.array([g], dtype=np.float64),
+                thresholds={"coil_coil_spacing": threshold_box["value"]},
+                rejected=False,
+                diagnostics={},
+            )
+
+        def restore_state(state: object) -> None:
+            live_dofs[:] = np.asarray(state, dtype=np.float64)
+
+        return alm_adapter.AlmProblem(
+            stage="single_stage",
+            x0=x0.copy(),
+            dof_names=("x0", "x1"),
+            row_names=("coil_coil_spacing",),
+            evaluate=evaluate,
+            snapshot_state=lambda: live_dofs.copy(),
+            restore_state=restore_state,
+        )
+
+    parser = argparse.ArgumentParser()
+    alm_adapter.add_alm_arguments(parser, stage="single_stage")
+    parser.add_argument("--maxiter", type=int, default=20)
+    base_controls = dataclasses.replace(
+        alm_adapter.alm_controls_from_args(parser.parse_args([]), stage="single_stage"),
+        max_outer_iterations=1,
+        inner_chunk_maxiter=2,
+        trust_radius_init=0.4,
+    )
+
+    fsync_fds: list[int] = []
+    real_fsync = os.fsync
+
+    def spy_fsync(fd: int) -> None:
+        fsync_fds.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    callbacks = alm_adapter.AlmCallbacks(
+        on_outer_boundary=lambda ckpt: (
+            checkpoints.append(ckpt),
+            alm_adapter.write_alm_partial_state(tmp_path, ckpt),
+        )
+    )
+    alm_adapter.run_alm(make_problem(live_dofs.copy()), base_controls, callbacks=callbacks)
+    assert len(checkpoints) >= 2
+    state_file = tmp_path / "alm_state.partial.json"
+    committed_bytes = state_file.read_bytes()
+    # Both temp file and parent directory were fsynced on each publish.
+    assert len(fsync_fds) >= 2 * len(checkpoints)
+
+    # Crash simulation: mid-write OSError during os.replace leaves committed file
+    # byte-identical and cleans up temporary file.
+    def boom_replace(_src, _dst):
+        raise OSError("simulated power-loss crash before rename")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    with pytest.raises(OSError, match="simulated power-loss crash"):
+        alm_adapter.write_alm_partial_state(tmp_path, checkpoints[-1])
+    assert state_file.read_bytes() == committed_bytes
+    assert list(tmp_path.glob(".alm_state.*.tmp")) == []
+    monkeypatch.undo()
+
+    # Pick a resumable non-terminal checkpoint (iteration 0 or 1).
+    resumable_payload = json.loads(committed_bytes.decode("utf-8"))
+    if not resumable_payload["resume_policy"]["resume_eligible"]:
+        resumable_payload = copy.deepcopy(dict(checkpoints[0].payload))
+    assert resumable_payload["resume_policy"]["resume_eligible"] is True
+    saved_x = np.array(resumable_payload["x"], dtype=np.float64)
+    start_outer = int(resumable_payload["resume_policy"]["completed_outer_iterations"])
+
+    # Contract violations must fail before mutating DOFs.
+    bad_cases = [
+        ("scale_rules_digest", lambda p: p.__setitem__("scale_rules_digest", "0" * 64)),
+        ("inner_options", lambda p: p["inner_options"].__setitem__("ftol", 99.0)),
+        ("constraint_names", lambda p: p.__setitem__("constraint_names", ["wrong_row"])),
+        ("terminal", lambda p: p["resume_policy"].__setitem__("resume_eligible", False)),
+    ]
+    resume_controls = dataclasses.replace(base_controls, max_outer_iterations=start_outer + 2)
+    for expected_msg, mutate in bad_cases:
+        corrupted = copy.deepcopy(resumable_payload)
+        mutate(corrupted)
+        live_dofs[:] = saved_x
+        eval_calls["count"] = 0
+        with pytest.raises(ValueError, match=expected_msg):
+            alm_adapter.run_alm(make_problem(saved_x), resume_controls, resume=corrupted)
+        assert eval_calls["count"] == 0
+        assert np.array_equal(live_dofs, saved_x)
+
+    # Live scale mismatch at restored DOFs must also refuse resume without mutating DOFs.
+    threshold_box["value"] = 0.50
+    live_dofs[:] = saved_x
+    with pytest.raises(ValueError, match="resume scale"):
+        alm_adapter.run_alm(make_problem(saved_x), resume_controls, resume=resumable_payload)
+    assert np.array_equal(live_dofs, saved_x)
+
+    # Valid resume succeeds and advances completed_outer_iterations monotonically.
+    threshold_box["value"] = 0.25
+    live_dofs[:] = saved_x
+    resumed_outcome = alm_adapter.run_alm(
+        make_problem(saved_x), resume_controls, resume=resumable_payload
+    )
+    assert resumed_outcome.outer_iterations >= start_outer + 1

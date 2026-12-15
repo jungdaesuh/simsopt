@@ -1012,6 +1012,7 @@ class _Evaluator:
         self._checked = checked
         self._recent: OrderedDict[bytes, _Point] = OrderedDict()
         self._live_key: bytes | None = None
+        self._reference_seeded: bool = False
         self._reference_usable: tuple[RawEvaluation, _CheckedRaw] | None = None
         self._reference_cache_key: tuple[int, bytes, bytes] | None = None
         self._reference_cache_eval: dict[str, object] | None = None
@@ -1039,6 +1040,7 @@ class _Evaluator:
     def set_reference(self, x: np.ndarray) -> None:
         """Anchor rejected-trial barriers on accepted ``x``; fail closed if evicted."""
         point = self.point(x)
+        self._reference_seeded = True
         self._reference_usable = None if point is None else (point.raw, point.checked)
         self._reference_cache_key = None
         self._reference_cache_eval = None
@@ -1084,7 +1086,8 @@ class _Evaluator:
         self._live_key = x_owned.tobytes()
         if record and x_owned.tobytes() not in self._start_keys:
             self.usable_evaluations_away_from_x0 += 1
-        if self._reference_usable is None:
+        if not self._reference_seeded and self._reference_usable is None:
+            self._reference_seeded = True
             self._reference_usable = (raw, checked)
             self._reference_cache_key = None
             self._reference_cache_eval = None
@@ -1712,9 +1715,22 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
     )
 
 
+def _fsync_directory(directory: Path) -> None:
+    """Flush directory entry metadata to durable storage on POSIX filesystems."""
+    flags = getattr(os, "O_RDONLY", None)
+    if flags is None or os.name == "nt":
+        return
+    flags |= getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(directory, flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def write_alm_partial_state(out_dir: Path, checkpoint: AlmCheckpoint) -> Path:
     """Write ``alm_state.partial.json`` in ``out_dir`` atomically (temporary
-    file in the same folder, then ``os.replace``)."""
+    file in the same folder, file fsync, ``os.replace``, and parent directory fsync)."""
     directory = Path(out_dir)
     if not directory.is_dir():
         raise ValueError(f"out_dir must name an existing directory; got {str(out_dir)!r}")
@@ -1734,4 +1750,5 @@ def write_alm_partial_state(out_dir: Path, checkpoint: AlmCheckpoint) -> Path:
     except BaseException:
         Path(handle.name).unlink(missing_ok=True)
         raise
+    _fsync_directory(directory)
     return target

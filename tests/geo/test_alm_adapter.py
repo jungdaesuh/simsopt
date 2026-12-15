@@ -4,6 +4,7 @@ import argparse
 import ast
 import dataclasses
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -1287,6 +1288,54 @@ def test_barrier_reanchors_after_acceptance_and_multiplier_update_and_overflow(m
     )
     assert outcome_overflow.unusable_evaluations > 0
     assert not round2_rejected, "overflowing barrier must raise UnusableEvaluation, not return inf"
+
+
+def test_evicted_reference_fails_closed_without_rearming_on_unaccepted_trial():
+    x0 = np.array([2.0, 2.0])
+    problem, _dofs = _problem(x0)
+    checked = alm_adapter._checked_problem(problem)
+    evaluator = alm_adapter._Evaluator(problem, checked)
+    # Seed initial accepted reference at x0.
+    evaluator.augmented(x0, np.zeros(1), 1.0)
+    # Simulate cache eviction of an accepted point -> set_reference must fail closed.
+    evaluator.set_reference(np.array([99.0, 99.0]))
+    assert evaluator._reference_usable is None
+    # A usable but unaccepted inner trial must NOT silently re-arm the barrier reference.
+    evaluator.augmented(np.array([1.8, 1.8]), np.zeros(1), 1.0)
+    assert evaluator._reference_usable is None
+
+    # A rejected trial with rejection_barrier_factor must therefore raise UnusableEvaluation.
+    base_eval = problem.evaluate
+    reject_problem = _replace(
+        problem,
+        evaluate=lambda x: dataclasses.replace(
+            base_eval(x), rejected=True, rejection_barrier_factor=2.0
+        ),
+    )
+    evaluator._problem = reject_problem
+    with pytest.raises(UnusableEvaluation):
+        evaluator.augmented(np.array([1.7, 1.7]), np.zeros(1), 1.0)
+
+    # Re-anchoring via set_reference on a cached accepted point restores barrier support.
+    evaluator._problem = problem
+    evaluator.set_reference(np.array([1.8, 1.8]))
+    assert evaluator._reference_usable is not None
+
+
+def test_write_alm_partial_state_fsyncs_parent_directory(tmp_path, monkeypatch):
+    fsync_calls = []
+    real_fsync = os.fsync
+
+    def spy_fsync(fd):
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", spy_fsync)
+    path = alm_adapter.write_alm_partial_state(tmp_path, alm_adapter.AlmCheckpoint(payload={"ok": 1}))
+    assert path.is_file()
+    # One fsync for the temporary file, one fsync for the parent directory on POSIX.
+    expected = 1 if os.name == "nt" else 2
+    assert len(fsync_calls) >= expected
 
 
 # --- Import rules --------------------------------------------------------------------

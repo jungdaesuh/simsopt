@@ -356,6 +356,13 @@ def _write_json_atomic(path: Path, payload: object) -> None:
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+    flags = getattr(os, "O_RDONLY", None)
+    if flags is not None and os.name != "nt":
+        dir_fd = os.open(path.parent, flags | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
 
 def _write_optimizable_atomic(optimizable: object, target: Path) -> None:
@@ -2096,8 +2103,8 @@ class _SearchStep:
     def value_and_grad(self, x: np.ndarray) -> tuple[float, np.ndarray]:
         """Penalty objective and gradient for one trial with rejection policy.
 
-        The shared trial evaluation applies the active step-norm gate, the
-        cheap curvature precheck when enabled, restores the accepted state
+        The shared trial evaluation applies the active step-norm gate when
+        configured, the cheap curvature precheck when enabled, restores the accepted state
         before the surface solve, applies the runaway-step guard before any
         term is scored, and applies the hard-hardware decision. Every rejection
         returns ``(accepted_J + increment, accepted_dJ)``; only a successful

@@ -1055,7 +1055,7 @@ def _normalized_gap_counts(
     return counts
 
 
-def _adapt_alm_smoothing_from_history(
+def adapt_alm_smoothing_from_history(
     distance_smoothing: float,
     curvature_smoothing: float,
     history_entry: Mapping[str, object],

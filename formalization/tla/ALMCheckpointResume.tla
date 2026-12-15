@@ -1,126 +1,241 @@
 ------------------------ MODULE ALMCheckpointResume ------------------------
-(* Bounded TLA+ model of atomic ALM checkpoint publication and scale-pinned resume.
+(* Bounded TLA+ model of the two-file ALM outer-boundary checkpoint protocol
+ * and contract-gated resume in ``examples/coil_clearance``.
  *
- * Models two symmetric writers (W1, W2) writing temporary files and publishing
- * via atomic os.replace (temp -> fsync -> replace), mid-write crashes leaving
- * orphan temp files, and a hostile resumer that may attempt to resume under
- * either matching or mismatched constraint scales / rule digest.
+ * Faithfully models the exact two-step boundary commit in ``run_single_stage.py``
+ * (``context.write_solver_checkpoint()`` -> ``alm_adapter.write_alm_partial_state()``),
+ * where each file uses temp -> fsync -> atomic ``os.replace`` -> dir fsync:
+ *   1. ``solver_state_checkpoint.json`` (SSOT for single-stage resume; embeds full ALM payload)
+ *   2. ``alm_state.partial.json`` (secondary ALM transition snapshot)
  *
- * Safety invariants:
- *   1. AtomicSnapshotConsistent: the published checkpoint and any resumed state
- *      always carry (gen, scales, best_gen) from one committed write, never a
- *      torn/half-written or mismatched tuple.
- *   2. ScaleMismatchRefused: resume NEVER enters "running" with scales differing
- *      from the published checkpoint's scales.
- *   3. BestFeasibleValid: best_feasible generation never exceeds the snapshot's
- *      committed generation.
+ * A crash may happen in any phase:
+ *   - while staging ``solver_state_checkpoint.json`` (orphan temp, disk unchanged),
+ *   - in the two-file window AFTER committing ``solver_state_checkpoint.json`` and
+ *     BEFORE committing ``alm_state.partial.json`` (leaving solverDisk ahead of almDisk),
+ *   - while staging ``alm_state.partial.json`` (orphan temp, almDisk unchanged).
+ *
+ * After a crash, single-stage resume reads ``solver_state_checkpoint.json`` (NOT
+ * ``alm_state.partial.json``) and verifies the 4-tuple contract (``scale_rules_digest``,
+ * bit-identical scales re-evaluated at restored DOFs, ``inner_options``, non-terminal)
+ * before mutating DOFs or advancing ``nextGen`` to ``solverDisk.gen + 1``.
+ *
+ * Anti-vacuity: mutating ``ResumeFromSolver`` to read ``almDisk`` instead of
+ * ``solverDisk`` breaks ``SolverNeverRewinds`` and ``NoDuplicateGenOverwrite`` after
+ * a crash in ``"solver_committed"``.
+ *
+ * Replayed against live Python in
+ * ``tests/formal/test_properties_hypothesis.py::test_checkpoint_atomic_write_crash_and_resume_contract_replay``.
  *)
 EXTENDS Integers, FiniteSets
 
 CONSTANTS
-    Writers,      \* e.g. {"w1", "w2"}
-    MaxGen,       \* e.g. 2
-    ScaleSet      \* e.g. {"sA", "sB"}
+    MaxGen,       \* e.g. 3
+    DigestSet,    \* e.g. {"d1", "d2"}
+    ScaleSet,     \* e.g. {"s1", "s2"}
+    OptionSet     \* e.g. {"o1", "o2"}
 
 VARIABLES
-    writerState,  \* [w \in Writers -> "idle" | "writing_tmp" | "crashed"]
-    tmpSnap,      \* [w \in Writers -> [gen |-> 0..MaxGen, scales |-> ScaleSet, best |-> 0..MaxGen] \cup {"none"}]
-    diskSnap,     \* "none" \cup [gen |-> 1..MaxGen, scales |-> ScaleSet, best |-> 0..MaxGen]
-    nextGen,      \* 1..(MaxGen + 1)
-    resumeStatus, \* "idle" | "refused" | "running"
-    resumedSnap,  \* "none" \cup [gen |-> 1..MaxGen, scales |-> ScaleSet, best |-> 0..MaxGen]
-    liveScales    \* ScaleSet (the resumer's live scale configuration)
+    runState,         \* "active" | "writing_solver_tmp" | "solver_committed" | "writing_alm_tmp" | "crashed"
+    nextGen,          \* 1..(MaxGen + 1)
+    solverTmp,        \* SnapDomain (uncommitted temp file for solver_state_checkpoint.json)
+    almTmp,           \* SnapDomain (uncommitted temp file for alm_state.partial.json)
+    solverDisk,       \* SnapDomain (durable solver_state_checkpoint.json)
+    almDisk,          \* SnapDomain (durable alm_state.partial.json)
+    committedHistory, \* SUBSET ValidSnapDomain (exact boundary tuples committed to disk)
+    maxSolverGen,     \* 0..MaxGen (monotonic high-water mark for solverDisk.gen)
+    maxAlmGen,        \* 0..MaxGen (monotonic high-water mark for almDisk.gen)
+    resumeStatus,     \* "idle" | "refused" | "running"
+    resumedSnap,      \* SnapDomain
+    dofsMutated,      \* BOOLEAN (TRUE only after resume passes all contract checks)
+    liveDigest,       \* DigestSet
+    liveScales,       \* ScaleSet
+    liveOptions       \* OptionSet
 
-vars == <<writerState, tmpSnap, diskSnap, nextGen, resumeStatus, resumedSnap, liveScales>>
+vars == <<
+    runState, nextGen, solverTmp, almTmp, solverDisk, almDisk,
+    committedHistory, maxSolverGen, maxAlmGen,
+    resumeStatus, resumedSnap, dofsMutated,
+    liveDigest, liveScales, liveOptions
+>>
 
-EmptySnap == [gen |-> 0, scales |-> "none", best |-> 0]
-SnapDomain == [gen: 1..MaxGen, scales: ScaleSet, best: 0..MaxGen] \cup {EmptySnap}
+EmptySnap == [gen |-> 0, digest |-> "none", scales |-> "none", options |-> "none", terminal |-> FALSE]
+ValidSnapDomain == [gen: 1..MaxGen, digest: DigestSet, scales: ScaleSet, options: OptionSet, terminal: BOOLEAN]
+SnapDomain == ValidSnapDomain \cup {EmptySnap}
 
 TypeOK ==
-    /\ writerState \in [Writers -> {"idle", "writing_tmp", "crashed"}]
-    /\ tmpSnap \in [Writers -> SnapDomain]
-    /\ diskSnap \in SnapDomain
+    /\ runState \in {"active", "writing_solver_tmp", "solver_committed", "writing_alm_tmp", "crashed"}
     /\ nextGen \in 1..(MaxGen + 1)
+    /\ solverTmp \in SnapDomain
+    /\ almTmp \in SnapDomain
+    /\ solverDisk \in SnapDomain
+    /\ almDisk \in SnapDomain
+    /\ committedHistory \subseteq ValidSnapDomain
+    /\ maxSolverGen \in 0..MaxGen
+    /\ maxAlmGen \in 0..MaxGen
     /\ resumeStatus \in {"idle", "refused", "running"}
     /\ resumedSnap \in SnapDomain
+    /\ dofsMutated \in BOOLEAN
+    /\ liveDigest \in DigestSet
     /\ liveScales \in ScaleSet
+    /\ liveOptions \in OptionSet
 
 Init ==
-    /\ writerState = [w \in Writers |-> "idle"]
-    /\ tmpSnap = [w \in Writers |-> EmptySnap]
-    /\ diskSnap = EmptySnap
+    /\ runState = "active"
     /\ nextGen = 1
+    /\ solverTmp = EmptySnap
+    /\ almTmp = EmptySnap
+    /\ solverDisk = EmptySnap
+    /\ almDisk = EmptySnap
+    /\ committedHistory = {}
+    /\ maxSolverGen = 0
+    /\ maxAlmGen = 0
     /\ resumeStatus = "idle"
     /\ resumedSnap = EmptySnap
+    /\ dofsMutated = FALSE
+    /\ liveDigest \in DigestSet
     /\ liveScales \in ScaleSet
+    /\ liveOptions \in OptionSet
 
-\* A writer stages a full, internally consistent snapshot in its own temp file.
-StartWrite(w, sc, bestG) ==
-    /\ writerState[w] = "idle"
+\* Step 1: At an outer boundary, stage solver_state_checkpoint.json into a temp file.
+StageSolverTmp(term) ==
+    /\ runState = "active"
     /\ nextGen <= MaxGen
-    /\ bestG \in 0..nextGen
-    /\ writerState' = [writerState EXCEPT ![w] = "writing_tmp"]
-    /\ tmpSnap' = [tmpSnap EXCEPT ![w] = [gen |-> nextGen, scales |-> sc, best |-> bestG]]
-    /\ nextGen' = nextGen + 1
-    /\ UNCHANGED <<diskSnap, resumeStatus, resumedSnap, liveScales>>
+    /\ solverTmp' = [
+           gen |-> nextGen,
+           digest |-> liveDigest,
+           scales |-> liveScales,
+           options |-> liveOptions,
+           terminal |-> term
+       ]
+    /\ runState' = "writing_solver_tmp"
+    /\ UNCHANGED <<
+           nextGen, almTmp, solverDisk, almDisk, committedHistory,
+           maxSolverGen, maxAlmGen, resumeStatus, resumedSnap, dofsMutated,
+           liveDigest, liveScales, liveOptions
+       >>
 
-\* Hostile fault: writer crashes mid-write before atomic os.replace.
-\* Disk snapshot stays completely untouched.
-CrashMidWrite(w) ==
-    /\ writerState[w] = "writing_tmp"
-    /\ writerState' = [writerState EXCEPT ![w] = "crashed"]
-    /\ UNCHANGED <<tmpSnap, diskSnap, nextGen, resumeStatus, resumedSnap, liveScales>>
+\* Step 2: Atomic publish of solver_state_checkpoint.json (fsync + os.replace + dir fsync).
+CommitSolverFile ==
+    /\ runState = "writing_solver_tmp"
+    /\ solverTmp.gen > 0
+    /\ solverDisk' = solverTmp
+    /\ committedHistory' = committedHistory \cup {solverTmp}
+    /\ maxSolverGen' = IF solverTmp.gen > maxSolverGen THEN solverTmp.gen ELSE maxSolverGen
+    /\ solverTmp' = EmptySnap
+    /\ runState' = "solver_committed"
+    /\ UNCHANGED <<
+           nextGen, almTmp, almDisk, maxAlmGen,
+           resumeStatus, resumedSnap, dofsMutated,
+           liveDigest, liveScales, liveOptions
+       >>
 
-\* Atomic publish via os.replace: replaces diskSnap in one indivisible step.
-PublishAtomic(w) ==
-    /\ writerState[w] = "writing_tmp"
-    /\ tmpSnap[w].gen > 0
-    /\ diskSnap' = tmpSnap[w]
-    /\ writerState' = [writerState EXCEPT ![w] = "idle"]
-    /\ tmpSnap' = [tmpSnap EXCEPT ![w] = EmptySnap]
-    /\ UNCHANGED <<nextGen, resumeStatus, resumedSnap, liveScales>>
+\* Step 3: Stage alm_state.partial.json into a temp file from the same boundary snapshot.
+StageAlmTmp ==
+    /\ runState = "solver_committed"
+    /\ almTmp' = solverDisk
+    /\ runState' = "writing_alm_tmp"
+    /\ UNCHANGED <<
+           nextGen, solverTmp, solverDisk, almDisk, committedHistory,
+           maxSolverGen, maxAlmGen, resumeStatus, resumedSnap, dofsMutated,
+           liveDigest, liveScales, liveOptions
+       >>
 
-\* Resumer reads diskSnap and checks scale-identity match before entering running.
-AttemptResume(reqScales) ==
-    /\ diskSnap.gen > 0
+\* Step 4: Atomic publish of alm_state.partial.json, then advance nextGen.
+CommitAlmFile ==
+    /\ runState = "writing_alm_tmp"
+    /\ almTmp.gen > 0
+    /\ almDisk' = almTmp
+    /\ maxAlmGen' = IF almTmp.gen > maxAlmGen THEN almTmp.gen ELSE maxAlmGen
+    /\ almTmp' = EmptySnap
+    /\ nextGen' = almTmp.gen + 1
+    /\ runState' = "active"
+    /\ UNCHANGED <<
+           solverTmp, solverDisk, committedHistory, maxSolverGen,
+           resumeStatus, resumedSnap, dofsMutated,
+           liveDigest, liveScales, liveOptions
+       >>
+
+\* Hostile fault: crash during temp staging OR inside the two-file window between
+\* CommitSolverFile and CommitAlmFile.
+Crash ==
+    /\ runState \in {"writing_solver_tmp", "solver_committed", "writing_alm_tmp"}
+    /\ runState' = "crashed"
+    /\ resumeStatus' = "idle"
+    /\ resumedSnap' = EmptySnap
+    /\ dofsMutated' = FALSE
+    /\ UNCHANGED <<
+           nextGen, solverTmp, almTmp, solverDisk, almDisk,
+           committedHistory, maxSolverGen, maxAlmGen,
+           liveDigest, liveScales, liveOptions
+       >>
+
+\* Resume after a crash from solver_state_checkpoint.json (the single-stage SSOT).
+\* Note: almDisk is NOT rewritten at resume time — it stays at its prior committed
+\* generation until the next outer boundary completes both writes.
+ResumeFromSolver(reqDigest, reqScales, reqOptions) ==
+    /\ runState = "crashed"
+    /\ liveDigest' = reqDigest
     /\ liveScales' = reqScales
-    /\ IF diskSnap.scales = reqScales
+    /\ liveOptions' = reqOptions
+    /\ IF /\ solverDisk.gen > 0
+          /\ ~solverDisk.terminal
+          /\ solverDisk.digest = reqDigest
+          /\ solverDisk.scales = reqScales
+          /\ solverDisk.options = reqOptions
        THEN /\ resumeStatus' = "running"
-            /\ resumedSnap' = diskSnap
+            /\ resumedSnap' = solverDisk
+            /\ dofsMutated' = TRUE
+            /\ nextGen' = solverDisk.gen + 1
+            /\ solverTmp' = EmptySnap
+            /\ almTmp' = EmptySnap
+            /\ runState' = "active"
        ELSE /\ resumeStatus' = "refused"
             /\ resumedSnap' = EmptySnap
-    /\ UNCHANGED <<writerState, tmpSnap, diskSnap, nextGen>>
-
-\* Hostile resume attempt when no checkpoint was published (e.g. writers crashed mid-write).
-AttemptResumeEmpty(reqScales) ==
-    /\ diskSnap.gen = 0
-    /\ liveScales' = reqScales
-    /\ resumeStatus' = "refused"
-    /\ resumedSnap' = EmptySnap
-    /\ UNCHANGED <<writerState, tmpSnap, diskSnap, nextGen>>
+            /\ dofsMutated' = FALSE
+            /\ UNCHANGED <<nextGen, solverTmp, almTmp, runState>>
+    /\ UNCHANGED <<solverDisk, almDisk, committedHistory, maxSolverGen, maxAlmGen>>
 
 Next ==
-    \/ \E w \in Writers, sc \in ScaleSet, b \in 0..MaxGen : StartWrite(w, sc, b)
-    \/ \E w \in Writers : CrashMidWrite(w)
-    \/ \E w \in Writers : PublishAtomic(w)
-    \/ \E sc \in ScaleSet : AttemptResume(sc)
-    \/ \E sc \in ScaleSet : AttemptResumeEmpty(sc)
+    \/ \E term \in BOOLEAN : StageSolverTmp(term)
+    \/ CommitSolverFile
+    \/ StageAlmTmp
+    \/ CommitAlmFile
+    \/ Crash
+    \/ \E d \in DigestSet, sc \in ScaleSet, opt \in OptionSet :
+           ResumeFromSolver(d, sc, opt)
 
 Spec == Init /\ [][Next]_vars
 
-\* --- Safety invariants ---
+\* --- Caller-contract safety invariants ---
 
-AtomicSnapshotConsistent ==
-    /\ (diskSnap.gen > 0 => diskSnap.best <= diskSnap.gen)
-    /\ (resumedSnap.gen > 0 => resumedSnap.best <= resumedSnap.gen)
+\* 1. Secondary alm_state.partial.json never overtakes primary solver_state_checkpoint.json.
+TwoFileOrder ==
+    almDisk.gen <= solverDisk.gen
 
-ScaleMismatchRefused ==
-    (resumeStatus = "running") =>
-        (resumedSnap.gen > 0 /\ resumedSnap.scales = liveScales)
+\* 2. Committed generations on disk never regress backward across any crash/resume sequence,
+\*    and once active after a resume, nextGen is strictly ahead of solverDisk.gen (no re-issue).
+DurableGenMonotonic ==
+    /\ solverDisk.gen = maxSolverGen
+    /\ almDisk.gen = maxAlmGen
+    /\ (runState = "active" => nextGen > solverDisk.gen)
 
-NoPartialTmpVisible ==
-    \A w \in Writers :
-        writerState[w] = "crashed" =>
-            (diskSnap.gen = 0 \/ diskSnap.gen /= tmpSnap[w].gen)
+\* 3. Every visible file on disk is either empty or an exact previously committed tuple,
+\*    and every committed generation has a unique snapshot (no conflicting overwrite).
+NoTornOrConflictingHistory ==
+    /\ (solverDisk = EmptySnap \/ solverDisk \in committedHistory)
+    /\ (almDisk = EmptySnap \/ almDisk \in committedHistory)
+    /\ \A s1, s2 \in committedHistory : s1.gen = s2.gen => s1 = s2
+
+\* 4. DOFs are never mutated unless resume verified all 4 contract checks and resumed
+\*    without regressing behind solverDisk.
+NoMutationOnContractViolation ==
+    dofsMutated =>
+        /\ resumeStatus = "running"
+        /\ resumedSnap \in committedHistory
+        /\ ~resumedSnap.terminal
+        /\ resumedSnap.digest = liveDigest
+        /\ resumedSnap.scales = liveScales
+        /\ resumedSnap.options = liveOptions
+        /\ solverDisk.gen >= resumedSnap.gen
 
 =============================================================================

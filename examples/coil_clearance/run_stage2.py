@@ -869,6 +869,13 @@ def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
     except BaseException:
         temp.unlink(missing_ok=True)
         raise
+    flags = getattr(os, "O_RDONLY", None)
+    if flags is not None and os.name != "nt":
+        dir_fd = os.open(path.parent, flags | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
 
 
 def _canonical_gson_payload(payload: Mapping[str, object]) -> dict[str, object]:
@@ -1016,7 +1023,7 @@ def _make_outer_boundary_callback(
             if outer_iteration in smoothing_state.processed_outer_iterations:
                 continue
             smoothing_state.processed_outer_iterations.add(outer_iteration)
-            update = stage2_objectives._adapt_alm_smoothing_from_history(
+            update = stage2_objectives.adapt_alm_smoothing_from_history(
                 smoothing_state.distance_smoothing,
                 smoothing_state.curvature_smoothing,
                 entry,

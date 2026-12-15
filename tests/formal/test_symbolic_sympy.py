@@ -118,6 +118,54 @@ def test_kkt_scale_invariance_and_effective_penalty_symbolic_proof():
     assert sp.simplify((lam_nn + mu_pos * g_norm) / s_pos - (lam_raw + mu_eff * g_raw)) == 0
     del s, lam_norm, mu
 
+    # Live cross-check against alm_adapter.augmented_terms at two distinct threshold scales.
+    row = "coil_coil_spacing"
+    s1, s2 = 0.05, 0.50
+    ratio = s2 / s1
+    f_val = 1.75
+    f_grad = np.array([0.8, -0.3])
+    g_raw_val = 0.03
+    g_raw_grad = np.array([-0.5, 1.1])
+    lam_1 = 0.4
+    mu_1 = 2.5
+    lam_2 = lam_1 * ratio
+    mu_2 = mu_1 * (ratio**2)
+    raw_1 = alm_adapter.RawEvaluation(
+        base_value=f_val,
+        base_grad=f_grad,
+        row_names=(row,),
+        values=np.array([g_raw_val]),
+        grads=g_raw_grad.reshape(1, 2),
+        hard_values=np.array([g_raw_val]),
+        dual_update_values=np.array([g_raw_val]),
+        thresholds={row: s1},
+        rejected=False,
+        diagnostics={},
+    )
+    raw_2 = alm_adapter.RawEvaluation(
+        base_value=f_val,
+        base_grad=f_grad,
+        row_names=(row,),
+        values=np.array([g_raw_val]),
+        grads=g_raw_grad.reshape(1, 2),
+        hard_values=np.array([g_raw_val]),
+        dual_update_values=np.array([g_raw_val]),
+        thresholds={row: s2},
+        rejected=False,
+        diagnostics={},
+    )
+    terms_1 = alm_adapter.augmented_terms(raw_1, "single_stage", np.array([lam_1]), mu_1)
+    terms_2 = alm_adapter.augmented_terms(raw_2, "single_stage", np.array([lam_2]), mu_2)
+    assert math.isclose(terms_1.total, terms_2.total, rel_tol=1e-13, abs_tol=1e-13)
+    np.testing.assert_allclose(terms_1.grad, terms_2.grad, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(terms_1.term_by_row, terms_2.term_by_row, rtol=1e-13, atol=1e-13)
+    assert math.isclose(
+        float(terms_1.dual_update[0]) / s1,
+        float(terms_2.dual_update[0]) / s2,
+        rel_tol=1e-13,
+        abs_tol=1e-13,
+    )
+
 
 def test_smooth_distance_kernel_and_lse_conservative_envelope_symbolic_and_live():
     """Verify s(d) = sqrt(d^2 + T^2) - T is smooth at d=0, satisfies d - T <= s(d) <= d, and live signed constraints stay conservative."""
