@@ -2027,7 +2027,50 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="exceed penalty_max"):
         alm_adapter.validate_resume(p_cap1_res, c_overcap, overcap_flipped)
 
-    # R18b Major #2: evicted-outer history starting at outer 2 with unreachable penalty (20 vs {1, 10}) fails.
+    # Exact-cap increase (penalty=1, scale=10, cap=10) does NOT set penalty_cap_reached and remains resumable.
+    c_exactcap = _controls(
+        argv=(
+            "--alm-max-outer",
+            "4",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--alm-penalty-init",
+            "1.0",
+            "--alm-penalty-scale",
+            "10.0",
+            "--alm-penalty-max",
+            "10.0",
+            "--alm-trust-radius-init",
+            "0.001",
+            "--alm-trust-radius-grow",
+            "1.0001",
+            "--maxiter",
+            "10",
+        )
+    )
+    p_exact, _ = _problem(x0=(0.1, 5.0), limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    exact_bounds: list[dict] = []
+    alm_adapter.run_alm(
+        p_exact,
+        c_exactcap,
+        callbacks=alm_adapter.AlmCallbacks(
+            on_outer_boundary=lambda ckpt: exact_bounds.append(alm_adapter._owned_copy(ckpt.payload))
+        ),
+    )
+    exact_o1 = next(
+        b for b in exact_bounds if int(b["resume_policy"]["completed_outer_iterations"]) == 1
+    )
+    assert np.isclose(float(exact_o1["penalty"]), 10.0, rtol=1e-12, atol=1e-12)
+    assert exact_o1["resume_policy"]["penalty_cap_reached"] is False
+    assert exact_o1["resume_policy"]["resume_eligible"] is True
+    p_exact_res, _ = _problem(
+        x0=exact_o1["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
+    )
+    alm_adapter.validate_resume(p_exact_res, c_exactcap, exact_o1)
+
+    # Evicted-outer history starting at outer 2: unreachable penalty (20 vs {1, 10}) fails;
+    # reachable penalty with a raising dual_update at history[0] + plain dual_update at history[-1]
+    # must pass the post-eviction tolerance branch while an unreachable tolerance fails it.
     evicted_o2 = json.loads(json.dumps(pay513))
     for entry in evicted_o2["history"]:
         entry["outer_iteration"] = 2
@@ -2038,6 +2081,63 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     evicted_o2["resume_policy"]["sufficient_decrease_penalty"] = 20.0
     with pytest.raises(ValueError, match="not reachable from penalty_init"):
         alm_adapter.validate_resume(p513_res, c513, evicted_o2)
+
+    c_ev_tol = _controls(
+        argv=(
+            "--alm-max-outer",
+            "5",
+            "--alm-max-subproblem-continuations",
+            "520",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--alm-penalty-init",
+            "1.0",
+            "--alm-penalty-scale",
+            "2.0",
+            "--alm-penalty-max",
+            "100.0",
+            "--maxiter",
+            "2000",
+        )
+    )
+    ev_tol_pay = json.loads(json.dumps(pay513))
+    assert len(ev_tol_pay["history"]) == int(alm_adapter.history_max_entries())
+    ev_tol_pay["history"][0]["outer_iteration"] = 2
+    ev_tol_pay["history"][0]["action"] = "dual_update"
+    ev_tol_pay["history"][0]["penalty"] = 2.0
+    for entry in ev_tol_pay["history"][1:-1]:
+        entry["outer_iteration"] = 3
+        entry["action"] = "subproblem_continue"
+        entry["penalty"] = 2.0
+    ev_tol_pay["history"][-1]["outer_iteration"] = 3
+    ev_tol_pay["history"][-1]["action"] = "dual_update"
+    ev_tol_pay["history"][-1]["penalty"] = 2.0
+    ev_tol_pay["penalty"] = 2.0
+    ev_tol_pay["multipliers"] = [0.0]
+    ev_tol_pay["resume_policy"]["completed_outer_iterations"] = 3
+    ev_tol_pay["resume_policy"]["completed_action"] = "dual_update"
+    ev_tol_pay["resume_policy"]["sufficient_decrease_penalty"] = 2.0
+    ev_tol_pay["resume_policy"]["sufficient_decrease_multipliers"] = [0.0]
+    p513_raw_ev = p513_res.evaluate(np.array(ev_tol_pay["x"], dtype=np.float64))
+    p513_h_ev = float(p513_raw_ev.hard_values[0]) / float(ev_tol_pay["constraint_scales"][0])
+    ev_tol_pay["resume_policy"]["sufficient_decrease_measure"] = float(abs(max(p513_h_ev, 0.0)))
+    ev_tol_pay["trust_radius"] = float(c_ev_tol.trust_radius_init)
+    ev_tol_pay["history"][-1]["trust_radius"] = float(c_ev_tol.trust_radius_init)
+    ev_settings = alm_adapter._alm_settings(c_ev_tol, p513_res.stage, False)
+    base_f2, base_s2 = alm_adapter.alm_penalty_schedule_tolerances(ev_settings, 2.0)
+    # history[0] raised penalty (reset to base_f2, base_s2), then history[-1] divided once by 2.0.
+    ev_tol_pay["resume_policy"]["update_feasibility_tol"] = max(
+        base_f2 / 2.0, float(ev_settings.feasibility_tol)
+    )
+    ev_tol_pay["resume_policy"]["update_stationarity_tol"] = max(
+        base_s2 / 2.0, float(ev_settings.stationarity_tol)
+    )
+    alm_adapter.validate_resume(p513_res, c_ev_tol, ev_tol_pay)
+
+    ev_tol_bad = json.loads(json.dumps(ev_tol_pay))
+    ev_tol_bad["resume_policy"]["update_feasibility_tol"] = float(base_f2) * 5.0
+    with pytest.raises(ValueError, match="not reachable from penalty"):
+        alm_adapter.validate_resume(p513_res, c_ev_tol, ev_tol_bad)
 
     # R18b Major #3 & R19 continuation-tightening path: altered update_stationarity_tol after a
     # penalty increase must fail, while a continuation-tightened stationarity tol after a stall

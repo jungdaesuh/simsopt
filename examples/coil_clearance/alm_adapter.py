@@ -1783,6 +1783,12 @@ def _validate_resume_loop_limits(
                     raise ValueError(
                         f"resume best-feasible x[{idx}] ({coord}) exceeds upper bound ({upper})"
                     )
+    if enforce_resumable and (
+        snapshot.penalty_cap_reached or snapshot.penalty_cap_requested is not None
+    ):
+        raise ValueError(
+            "resumable ALM checkpoint cannot carry penalty_cap_reached or penalty_cap_requested"
+        )
     if snapshot.sufficient_decrease_measure is not None:
         _check_multipliers(
             snapshot.sufficient_decrease_multipliers,
@@ -1793,10 +1799,6 @@ def _validate_resume_loop_limits(
             "resume ALM sufficient_decrease_penalty",
         )
         if enforce_resumable:
-            if snapshot.penalty_cap_reached or snapshot.penalty_cap_requested is not None:
-                raise ValueError(
-                    "resumable ALM checkpoint cannot carry penalty_cap_reached or penalty_cap_requested"
-                )
             sd_mult_arr = np.asarray(snapshot.sufficient_decrease_multipliers, dtype=np.float64).reshape(-1)
             cur_mult_arr = np.asarray(snapshot.multipliers, dtype=np.float64).reshape(-1)
             sd_pen = float(snapshot.sufficient_decrease_penalty)
@@ -2090,11 +2092,12 @@ def _validate_resume_loop_limits(
                         f"scheduled tolerances ({exp_f}, {exp_s})"
                     )
             else:
-                # Last penalty raise occurred before history[0]; count visible post-history[0] dual updates
-                # and verify cur_ftol is reachable via d in [vis_duals, completed_outer] while cur_stol
-                # lies within [settings.stationarity_tol, cand_s] (allowing evicted stall-continue tightening).
+                # Last penalty raise occurred at or before history[0]; exclude history[0] from
+                # vis_duals because a penalty-raising dual_update at index 0 resets tolerances
+                # rather than dividing them. Verify cur_ftol is reachable via d in
+                # [vis_duals, completed_outer] and cur_stol lies in [stationarity_tol, cand_s].
                 vis_duals = sum(
-                    1 for entry in parsed_resume.history if entry["action"] == "dual_update"
+                    1 for entry in parsed_resume.history[1:] if entry["action"] == "dual_update"
                 )
                 tol_reachable = False
                 cand_f, cand_s = float(base_ftol), float(base_stol)
