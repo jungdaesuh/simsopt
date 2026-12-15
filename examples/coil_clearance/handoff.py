@@ -817,27 +817,33 @@ def _fsync_directory(directory: Path) -> None:
         os.close(dir_fd)
 
 
-def _publish(temporary: Mapping[Path, Path], backup_dir: Path) -> None:
-    """Replace target files with rollback to pre-existing targets on any error.
+def _publish_and_verify(
+    temporary: Mapping[Path, Path],
+    backup_dir: Path,
+    directory: Path,
+    verify,
+):
+    """Replace target files, fsync parent dir, and verify with full rollback on any error.
 
-    Pre-existing targets are backed up into ``backup_dir`` before replacement so
-    a mid-publish failure restores previously valid artifacts instead of
-    deleting them. Newly created targets with no prior file are unlinked on
-    failure so no partial packet is left behind.
+    Pre-existing targets are backed up into ``backup_dir`` before any rename.
+    On ANY failure or ``KeyboardInterrupt`` during replacement, directory fsync,
+    or final verification, every target with a backup is restored unconditionally
+    (closing any window between ``os.replace`` and bookkeeping) and newly
+    created targets with no prior file are unlinked.
     """
     backups: dict[Path, Path] = {}
-    published: list[Path] = []
+    for index, target in enumerate(temporary):
+        if target.exists():
+            backup = backup_dir / f"backup_{index}_{target.name}"
+            shutil.copy2(target, backup)
+            backups[target] = backup
     try:
-        for index, target in enumerate(temporary):
-            if target.exists():
-                backup = backup_dir / f"backup_{index}_{target.name}"
-                shutil.copy2(target, backup)
-                backups[target] = backup
         for target, temp in temporary.items():
             os.replace(temp, target)
-            published.append(target)
+        _fsync_directory(directory)
+        return verify()
     except BaseException:
-        for target in reversed(published):
+        for target in reversed(list(temporary)):
             backup = backups.get(target)
             if backup is not None and backup.exists():
                 os.replace(backup, target)
@@ -972,7 +978,7 @@ def write_resume_packet(
         load_resume_packet(
             staged_bs, staged_surface, allow_off_spec=True, device=device
         )
-        _publish(
+        return _publish_and_verify(
             {
                 bs_target: staged_bs,
                 surface_target: staged_surface,
@@ -980,10 +986,10 @@ def write_resume_packet(
                 state_target: staged_state,
             },
             backup_dir,
-        )
-        _fsync_directory(directory)
-        return load_resume_packet(
-            bs_target, surface_target, allow_off_spec=True, device=device
+            directory,
+            lambda: load_resume_packet(
+                bs_target, surface_target, allow_off_spec=True, device=device
+            ),
         )
     finally:
         shutil.rmtree(staging_root, ignore_errors=True)

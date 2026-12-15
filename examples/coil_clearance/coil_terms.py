@@ -213,7 +213,7 @@ class ProjectedEllipseWidth(Optimizable):
             )
         )
         self._dJ_dprimal = jit(
-            lambda g, gd, r0: grad(self._J_jax, argnums=(0, 1))(g, gd, r0)
+            lambda g, gd, r0: grad(self._J_jax, argnums=(0, 1, 2))(g, gd, r0)
         )
 
     def live_R_winding(self) -> float:
@@ -229,12 +229,16 @@ class ProjectedEllipseWidth(Optimizable):
     def dJ(self):
         gamma = self.curve.gamma()
         gammadash = self.curve.gammadash()
-        dJ_dgamma, dJ_dgammadash = self._dJ_dprimal(
+        dJ_dgamma, dJ_dgammadash, dJ_dr0 = self._dJ_dprimal(
             gamma, gammadash, self.live_R_winding()
         )
-        return self.curve.dgamma_by_dcoeff_vjp(
+        total = self.curve.dgamma_by_dcoeff_vjp(
             np.asarray(dJ_dgamma)
         ) + self.curve.dgammadash_by_dcoeff_vjp(np.asarray(dJ_dgammadash))
+        frame_deriv = keepout.winding_r0_frame_derivative([self.curve], float(dJ_dr0))
+        if frame_deriv is not None:
+            total = total + frame_deriv
+        return total
 
     return_fn_map = {"J": J, "dJ": dJ}
 

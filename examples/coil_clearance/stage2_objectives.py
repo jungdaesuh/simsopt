@@ -1083,6 +1083,8 @@ def adapt_alm_smoothing_from_history(
 
 @dataclasses.dataclass
 class AlmSmoothingState:
+    """Mutable outer-boundary smoothing widths and adaptation history for Stage-2 ALM."""
+
     distance_smoothing: float
     curvature_smoothing: float
     distance_smoothing_min: float
@@ -1850,6 +1852,7 @@ class Stage2Problem:
         return self._row_names
 
     def alm_activity_tolerances(self) -> dict[str, float]:
+        """Return per-row physical activity tolerances derived from live smoothing widths."""
         return _stage2_activity_tolerances(
             self._row_names,
             distance_smoothing=float(self._smoothing["distance"]),
@@ -1858,6 +1861,7 @@ class Stage2Problem:
         )
 
     def set_alm_smoothing(self, distance: float, curvature: float) -> None:
+        """Update live Stage-2 ALM distance and curvature smoothing widths."""
         self._smoothing["distance"] = float(distance)
         self._smoothing["curvature"] = float(curvature)
 
@@ -2272,6 +2276,7 @@ class Stage2Problem:
         return evaluation
 
     def set_x(self, x: np.ndarray) -> None:
+        """Assign validated free DOF vector ``x`` to the Stage-2 problem."""
         self._set_dofs_impl(x)
 
     _set_x = set_x

@@ -208,9 +208,14 @@ class _ClearanceContract:
 
 def _master_cws_surf(curves: Sequence[Curve]) -> object | None:
     for curve in curves:
-        surf = getattr(curve, "surf", None)
-        if surf is not None and hasattr(surf, "get_rc"):
-            return surf
+        source = curve
+        seen: set[int] = set()
+        while source is not None and id(source) not in seen:
+            seen.add(id(source))
+            surf = getattr(source, "surf", None)
+            if surf is not None and hasattr(surf, "get_rc"):
+                return surf
+            source = getattr(source, "curve", None)
     return None
 
 

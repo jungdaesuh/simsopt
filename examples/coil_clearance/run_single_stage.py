@@ -2993,6 +2993,8 @@ def _validate_resume_checkpoint_payload(
     raw_x = incumbent["x"]
     if not isinstance(raw_x, list):
         raise ValueError("accepted_incumbent.x must be a list of floats")
+    if any(isinstance(item, (bool, np.bool_)) for item in raw_x):
+        raise ValueError("accepted_incumbent.x must hold real numbers, not booleans")
     raw_x_array = np.asarray(raw_x)
     if raw_x_array.dtype.kind not in "fiu":
         raise ValueError(
@@ -3263,7 +3265,13 @@ class _RunContext:
         )
 
     def write_checkpoint_folder(self, accepted_iteration: int) -> None:
-        """Write ``checkpoint_<iteration>/`` packet and seed sidecar."""
+        """Write ``checkpoint_<iteration>/`` live packet and input-seed provenance sidecar.
+
+        ``checkpoint_<iteration>/results.json`` carries the live accepted
+        checkpoint's winding geometry and field hash, whereas
+        ``checkpoint_seed_sidecar.json`` records the immutable input seed packet
+        provenance (``self.prepared.packet``) for lineage traceability.
+        """
         folder = self.output_root / f"checkpoint_{int(accepted_iteration)}"
         folder.mkdir(parents=True, exist_ok=True)
         self.write_checkpoint_packet(folder)
@@ -3584,6 +3592,8 @@ def _initial_context(
             alm_x = alm_payload.get("x")
             if not isinstance(alm_x, list):
                 raise ValueError("alm.x must be a list of floats")
+            if any(isinstance(item, (bool, np.bool_)) for item in alm_x):
+                raise ValueError("alm.x must hold real numbers, not booleans")
             alm_x_array = np.asarray(alm_x)
             if alm_x_array.dtype.kind not in "fiu":
                 raise ValueError(
@@ -3652,30 +3662,6 @@ def _initial_context(
                 raise ValueError(
                     "accepted_incumbent.x does not solve for the resumed problem"
                 )
-            validation_controls = (
-                dataclasses.replace(
-                    prepared.controls,
-                    maxiter=int(args.resume_solver_continuation_maxiter),
-                )
-                if args.resume_solver_continuation_maxiter is not None
-                else prepared.controls
-            )
-            validation_problem = alm_adapter.AlmProblem(
-                stage="single_stage",
-                x0=resume_x0_override.copy(),
-                dof_names=problem.dof_names,
-                row_names=row_names,
-                evaluate=problem.evaluate_alm_raw,
-                snapshot_state=problem.snapshot,
-                restore_state=problem.restore,
-                base_bounds=None,
-                dof_scale=None,
-            )
-            alm_adapter.validate_resume(
-                validation_problem,
-                validation_controls,
-                alm_payload,
-            )
             resumed_snapshot = problem.snapshot()
             thresholds_from_raw = {
                 str(key): float(value) for key, value in raw.thresholds.items()

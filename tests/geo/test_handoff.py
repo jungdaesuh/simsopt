@@ -654,6 +654,51 @@ class HandoffTests(unittest.TestCase):
                 )
         for name in names:
             self.assertEqual((target / name).read_bytes(), before_bytes[name], name)
+
+        # 3. KeyboardInterrupt right after first live os.replace restores all 4 files.
+        kb_calls = {"count": 0}
+
+        def interrupt_after_first_live_replace(source, destination):
+            result_val = original_replace(source, destination)
+            if Path(destination).parent == target:
+                kb_calls["count"] += 1
+                if kb_calls["count"] == 1:
+                    raise KeyboardInterrupt("simulated interrupt right after rename 1")
+            return result_val
+
+        with mock.patch.object(handoff.os, "replace", side_effect=interrupt_after_first_live_replace):
+            with self.assertRaises(KeyboardInterrupt):
+                handoff.write_resume_packet(
+                    target,
+                    biot_savart=field,
+                    boozer_surface=boozer,
+                    iota=float(result["iota"]),
+                    G=float(result["G"]) if result["G"] != 0.0 else simsoptpp.MU0,
+                    fields=updated_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+        for name in names:
+            self.assertEqual((target / name).read_bytes(), before_bytes[name], name)
+
+        # 4. Directory fsync failure after all 4 renames still rolls back to prior valid packet.
+        with mock.patch.object(
+            handoff, "_fsync_directory", side_effect=OSError("simulated dir fsync failure")
+        ):
+            with self.assertRaises(OSError):
+                handoff.write_resume_packet(
+                    target,
+                    biot_savart=field,
+                    boozer_surface=boozer,
+                    iota=float(result["iota"]),
+                    G=float(result["G"]) if result["G"] != 0.0 else simsoptpp.MU0,
+                    fields=updated_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+        for name in names:
+            self.assertEqual((target / name).read_bytes(), before_bytes[name], name)
+
         reloaded = handoff.load_resume_packet(
             target / "biot_savart_opt.json",
             target / "seed_boozer_surface.json",

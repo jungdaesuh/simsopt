@@ -1327,13 +1327,13 @@ def test_evicted_reference_fails_closed_without_rearming_on_unaccepted_trial():
 
 def test_mixed_bool_vectors_rejected():
     problem, _dofs = _problem()
-    for bad_x0 in ([True, 2.0], [np.bool_(True), 2.0]):
-        with pytest.raises(ValueError, match="boolean"):
+    for bad_x0 in ([True, 2.0], [np.bool_(True), 2.0], [np.array(True), 2.0]):
+        with pytest.raises(ValueError, match="bool"):
             alm_adapter.run_alm(_replace(problem, x0=bad_x0), _controls())
     raw = problem.evaluate(np.array([1.0, 2.0]))
-    for bad_vec in ([True, 2.0], [np.bool_(False), 1.0]):
+    for bad_vec in ([True, 2.0], [np.bool_(False), 1.0], [np.array(True), 2.0]):
         bad_raw = dataclasses.replace(raw, base_grad=bad_vec)
-        with pytest.raises(ValueError, match="boolean"):
+        with pytest.raises(ValueError, match="bool"):
             alm_adapter.augmented_terms(bad_raw, "single_stage", np.zeros(1), 1.0)
 
 

@@ -1499,6 +1499,23 @@ class RealFieldTests(unittest.TestCase):
         self.assertAlmostEqual(float(grad_smooth[0]), (sp - sm) / (2.0 * h), places=6)
         self.assertAlmostEqual(float(grad_smooth[0]), 0.0, places=6)
 
+        # RotatedCurve wrapper must preserve the moving poloidal frame derivative (M2).
+        rot = RotatedCurve(curve, math.pi / 2.0, flip=False)
+        _sv_r, grad_rot, _hv_r = coil_terms.smooth_max_poloidal_extent_signed_constraint(
+            rot, 3.0, 0.25, 0.05, surf, live_winding_frame=True
+        )
+        self.assertAlmostEqual(float(grad_rot[0]), 0.0, places=6)
+
+        # ProjectedEllipseWidth must also include the moving-frame derivative (adjacent M2).
+        pew = coil_terms.ProjectedEllipseWidth(curve, 3.0, 0.5)
+        grad_pew = float(pew.dJ(partials=True)(surf)[0])
+        surf.set_rc(0, 0, 3.0 + h)
+        pp = pew.J()
+        surf.set_rc(0, 0, 3.0 - h)
+        pm = pew.J()
+        surf.set_rc(0, 0, 3.0)
+        self.assertAlmostEqual(grad_pew, (pp - pm) / (2.0 * h), places=6)
+
     def test_hard_poloidal_and_self_intersect_independent_of_smooth_argmax(self):
         """Major 3: hard/dual reductions take max(hard) independently of smooth argmax."""
         problem, _settings_value = self._problem()
@@ -1563,9 +1580,27 @@ class RealFieldTests(unittest.TestCase):
         self.assertTrue(
             np.array_equal(problem.boozer_surface.surface.get_dofs(), surf_before)
         )
+        # Non-finite evaluation after solve must also restore both coils and surface (M4).
+        orig_rows = problem._row_values
+
+        def nan_rows(report, thresholds):
+            vals, grads, hard, dual = orig_rows(report, thresholds)
+            vals = vals.copy()
+            vals[0] = float("nan")
+            return vals, grads, hard, dual
+
+        with mock.patch.object(problem, "_row_values", side_effect=nan_rows):
+            raw_nan = problem.evaluate_alm_raw(displaced)
+        self.assertTrue(raw_nan.rejected)
+        self.assertEqual(raw_nan.diagnostics["rejected_reason"], "nonfinite_evaluation")
+        self.assertTrue(np.array_equal(problem.x, x0))
+        self.assertTrue(
+            np.array_equal(problem.boozer_surface.surface.get_dofs(), surf_before)
+        )
 
     def test_requested_resolution_controls_applied_to_surface(self):
-        """Major 7: settings (nphi, ntheta, mpol, ntor) construct the requested grid/modes."""
+        """Major 7: settings (nphi, ntheta, mpol, ntor) construct the requested grid/modes
+        while preserving half-period midpoint quadrature."""
         resized_settings = dataclasses.replace(
             self._centered_settings, nphi=16, ntheta=17, mpol=4, ntor=5
         )
@@ -1575,6 +1610,14 @@ class RealFieldTests(unittest.TestCase):
         self.assertEqual(len(surf.quadpoints_theta), 17)
         self.assertEqual(int(surf.mpol), 4)
         self.assertEqual(int(surf.ntor), 5)
+        # Midpoint-preserving resampling: 8 -> 16 on half-period stellsym keeps cos mean == 0.
+        nfp = 3
+        span = 1.0 / (2.0 * nfp)
+        old_mid = (np.arange(8, dtype=float) + 0.5) * (span / 8.0)
+        new_mid = sso._resampled_quadpoints(old_mid, 16, span)
+        self.assertAlmostEqual(
+            float(np.mean(np.cos(2.0 * math.pi * nfp * new_mid))), 0.0, places=14
+        )
 
 
 class BananaFamilyTests(unittest.TestCase):
@@ -1724,8 +1767,18 @@ class KeepoutWiringTests(unittest.TestCase):
     def test_values_only_hard_rows_match_gradient_path_without_row_gradients(self):
         with tempfile.TemporaryDirectory() as name:
             directory = Path(name)
-            packet, _volume = _real_packet(directory, banana_symmetry=True)
+            packet, volume = _real_packet(directory, banana_symmetry=True)
             args, _export = self._point_cloud_config(directory)
+            args = argparse.Namespace(
+                **{
+                    **vars(args),
+                    "nphi": 12,
+                    "ntheta": 12,
+                    "mpol": 3,
+                    "ntor": 3,
+                    "vol_target": volume,
+                }
+            )
             spec = _real_spec()
             config = keepout.keepout_config_from_args(
                 args, stage="single_stage", device=spec

@@ -120,8 +120,8 @@ def _build_packet_objects():
             ),
         ]
     )
-    phis = np.linspace(0.0, 1.0, 9, endpoint=False)
-    thetas = np.linspace(0.0, 1.0, 9, endpoint=False)
+    phis = np.linspace(0.0, 1.0, 10, endpoint=False)
+    thetas = np.linspace(0.0, 1.0, 10, endpoint=False)
     rz = SurfaceRZFourier(
         nfp=1,
         stellsym=True,
@@ -305,9 +305,9 @@ class SingleStageDriverTests(unittest.TestCase):
             "--resume-surface-path",
             str(cls.packet.surface_path),
             "--nphi",
-            "9",
+            "10",
             "--ntheta",
-            "9",
+            "10",
             "--mpol",
             "2",
             "--ntor",
@@ -3560,6 +3560,10 @@ class SingleStageDriverTests(unittest.TestCase):
                             "warn",
                             "--single-stage-qs-weight",
                             "1.0",
+                            "--length-weight",
+                            "10.0",
+                            "--length-target",
+                            "1.0",
                         ],
                     )
                 )
@@ -4149,16 +4153,27 @@ class SingleStageDriverTests(unittest.TestCase):
             )
             before_bytes = trace_path.read_bytes()
             ckpt = json.loads(checkpoint_path.read_text(encoding="utf-8"))
-            ckpt["alm"]["resume_policy"]["resume_eligible"] = False
-            checkpoint_path.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
-            with self.assertRaises(ValueError):
-                rss.main(
-                    self._build_argv(
-                        out_dir,
-                        extra=base_extra + ["--resume-solver-checkpoint", str(checkpoint_path)],
+            bad_mutations = [
+                lambda c: c["alm"]["resume_policy"].__setitem__("resume_eligible", False),
+                lambda c: c["alm"]["resume_policy"].__setitem__("completed_outer_iterations", 99),
+                lambda c: c["alm"].__setitem__("penalty", 1.0e30),
+                lambda c: c["alm"].__setitem__(
+                    "multipliers", [1.0e30] * len(c["alm"]["multipliers"])
+                ),
+                lambda c: c["accepted_incumbent"]["x"].__setitem__(0, True),
+            ]
+            for mutate in bad_mutations:
+                bad_ckpt = copy.deepcopy(ckpt)
+                mutate(bad_ckpt)
+                checkpoint_path.write_text(json.dumps(bad_ckpt, indent=2), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    rss.main(
+                        self._build_argv(
+                            out_dir,
+                            extra=base_extra + ["--resume-solver-checkpoint", str(checkpoint_path)],
+                        )
                     )
-                )
-            self.assertEqual(trace_path.read_bytes(), before_bytes)
+                self.assertEqual(trace_path.read_bytes(), before_bytes)
 
     def test_two_file_crash_window_recovery_and_second_relocated_restart(self):
         """Blocker 3 & Major 5: crash between solver_state_checkpoint and alm_state.partial,
@@ -4250,6 +4265,13 @@ class SingleStageDriverTests(unittest.TestCase):
                 reloc_trace_lines[0]["index"], int(primary_ckpt["trace_next_index"])
             )
             self.assertGreater(reloc_trace_lines[0]["index"], 0)
+            reloc_ckpt = json.loads(
+                (reloc_dir / "solver_state_checkpoint.json").read_text(encoding="utf-8")
+            )
+            reloc_gen = int(
+                reloc_ckpt["alm"]["resume_policy"]["completed_outer_iterations"]
+            )
+            self.assertEqual(reloc_gen, primary_gen + 1)
 
             # Second restart inside the SAME relocated folder must succeed cleanly!
             rc = rss.main(
@@ -4263,6 +4285,13 @@ class SingleStageDriverTests(unittest.TestCase):
                 )
             )
             self.assertEqual(rc, 0)
+            final_ckpt = json.loads(
+                (reloc_dir / "solver_state_checkpoint.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(
+                int(final_ckpt["alm"]["resume_policy"]["completed_outer_iterations"]),
+                4,
+            )
 
     def test_saved_packet_reflects_live_winding_surface_radius(self):
         """Major 6: outgoing packet metadata uses live winding surface rc(0,0)."""

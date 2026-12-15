@@ -141,9 +141,16 @@ def _checked_stage(stage: object) -> constraint_table.Stage:
 
 
 def _reject_bool_elements(name: str, value: object) -> None:
-    """Reject Python/NumPy booleans inside nested sequences before NumPy widens them."""
+    """Reject Python/NumPy booleans inside nested sequences or arrays before coercion."""
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"{name} must hold real numbers; got boolean element {value!r}")
+    if isinstance(value, np.ndarray):
+        if value.dtype == np.bool_:
+            raise ValueError(f"{name} must hold real numbers; got bool array")
+        if value.dtype == object:
+            for item in value.flat:
+                _reject_bool_elements(name, item)
+        return
     if isinstance(value, (list, tuple)):
         for item in value:
             _reject_bool_elements(name, item)
@@ -1517,16 +1524,53 @@ def _restore_after_failure(problem: AlmProblem, state_before: object, error: Bas
         raise restore_error from error
 
 
+def _validate_resume_loop_limits(
+    parsed_resume: _Resume,
+    checked: _CheckedProblem,
+    settings: ALMSettings,
+    inner_options: Mapping[str, object],
+) -> None:
+    """Mirror outer-loop resume cap/bound checks before touching caller state or disk."""
+    snapshot = parsed_resume.snapshot
+    alm_checkpointing(inner_options, snapshot)
+    if not np.array_equal(_projected_x0(parsed_resume.x, checked.base_bounds), parsed_resume.x):
+        raise ValueError("resume x lies outside base_bounds")
+    if int(snapshot.completed_outer_iterations) >= int(settings.max_outer_iterations):
+        raise ValueError(
+            "resume completed_outer_iterations must be less than max_outer_iterations"
+        )
+
+    def _check_multipliers(values: object, label: str) -> None:
+        arr = np.asarray(values, dtype=np.float64)
+        if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+            raise ValueError(f"{label} must be finite and >= 0")
+        if settings.multiplier_max is not None and np.any(arr > float(settings.multiplier_max)):
+            raise ValueError(f"{label} exceeds multiplier_max ({settings.multiplier_max})")
+
+    def _check_penalty(value: object, label: str) -> None:
+        val = float(value)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError(f"{label} must be finite and > 0")
+        if val > float(settings.penalty_max):
+            raise ValueError(f"{label} exceeds penalty_max ({settings.penalty_max})")
+
+    _check_multipliers(snapshot.multipliers, "resume ALM multipliers")
+    _check_penalty(snapshot.penalty, "resume ALM penalty")
+    if snapshot.best_feasible is not None:
+        _check_multipliers(snapshot.best_feasible.multipliers, "resume best-feasible ALM multipliers")
+        _check_penalty(snapshot.best_feasible.penalty, "resume best-feasible ALM penalty")
+
+
 def validate_resume(
     problem: AlmProblem,
     controls: AlmControls,
     resume: Mapping[str, JSON],
 ) -> None:
-    """Validate an ALM resume payload and live scales without mutating state or disk.
+    """Validate an ALM resume payload, loop caps, and live scales without mutating state or disk.
 
-    Performs every structural, digest, option, non-terminal, and bit-identical
-    scale check that :func:`run_alm` performs on ``resume``, then restores
-    ``problem`` to its entry snapshot before returning.
+    Performs every structural, digest, option, non-terminal, outer-loop cap,
+    bound, and bit-identical scale check that :func:`run_alm` performs on
+    ``resume``, then restores ``problem`` to its entry snapshot before returning.
     """
     checked = _checked_problem(problem)
     if not isinstance(controls, AlmControls):
@@ -1536,6 +1580,7 @@ def validate_resume(
         raise ValueError("dof_scale needs --alm-max-step-displacement-mm > 0 (the geometric trust box)")
     run = _Run(problem, checked, controls, AlmCallbacks())
     parsed_resume = _parsed_resume(resume, checked, run.inner_options)
+    _validate_resume_loop_limits(parsed_resume, checked, run.settings, run.inner_options)
     state_before = problem.snapshot_state()
     try:
         run.check_resume_scales(parsed_resume)

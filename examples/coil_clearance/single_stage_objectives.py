@@ -1339,13 +1339,15 @@ class SingleStageProblem:
         if reject_solved is not None and not callable(reject_solved):
             raise ValueError("reject_solved must be None or callable")
         _bool_value("with_hard_rows", with_hard_rows)
+        entry = self.snapshot()
         evaluation = self._evaluate(
             self._checked_x(x),
             with_rows=False,
             reject_solved=reject_solved,
             with_hard_rows=with_hard_rows,
         )
-        if evaluation is None or not math.isfinite(evaluation.value):
+        if evaluation is None or not math.isfinite(evaluation.value) or not np.all(np.isfinite(evaluation.grad)):
+            self.restore(entry)
             value = float("nan")
             gradient = np.full(len(self.dof_names), float("nan"))
             self._record_last_evaluation(
@@ -1375,6 +1377,7 @@ class SingleStageProblem:
         """
         if reject_solved is not None and not callable(reject_solved):
             raise ValueError("reject_solved must be None or callable")
+        entry = self.snapshot()
         checked = self._checked_x(x)
         evaluation = self._evaluate(
             checked, with_rows=True, reject_solved=reject_solved
@@ -1385,6 +1388,7 @@ class SingleStageProblem:
             dict(evaluation.thresholds) if evaluation is not None else dict(self._last_thresholds)
         )
         if evaluation is None or not math.isfinite(evaluation.value):
+            self.restore(entry)
             rejection_reason = self._last_rejection_reason
             raw = alm_adapter.RawEvaluation(
                 base_value=float("nan"),
@@ -1416,11 +1420,13 @@ class SingleStageProblem:
             for array in (
                 evaluation.grad,
                 evaluation.base_grad,
+                values,
                 grads,
                 hard,
                 dual,
             )
-        ):
+        ) or not math.isfinite(evaluation.base_value):
+            self.restore(entry)
             raw = alm_adapter.RawEvaluation(
                 base_value=float("nan"),
                 base_grad=np.full(n, float("nan")),
@@ -2191,13 +2197,14 @@ def _resampled_quadpoints(existing: np.ndarray, count: int, default_span: float)
     if points.size == count:
         return points.copy()
     if points.size >= 2:
-        step = float(points[1] - points[0])
-        span = float(points[-1] - points[0]) + step
-        start = float(points[0])
+        old_step = float(points[1] - points[0])
+        span = float(points[-1] - points[0]) + old_step
+        frac = float(points[0]) / old_step if old_step != 0.0 else 0.0
     else:
-        start = 0.0
         span = float(default_span)
-    return np.linspace(start, start + span, int(count), endpoint=False)
+        frac = 0.0
+    new_step = span / float(count)
+    return (np.arange(int(count), dtype=float) + frac) * new_step
 
 
 def _clone_surface(
