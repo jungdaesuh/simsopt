@@ -1896,6 +1896,22 @@ def _validate_resume_loop_limits(
         first_outer = int(parsed_resume.history[0]["outer_iteration"])
         first_outer_count = counts_by_outer[first_outer]
         hist_inner_total = sum(int(entry["inner_iterations"]) for entry in parsed_resume.history)
+        max_attempts = int(settings.max_inner_attempts)
+        for idx, entry in enumerate(parsed_resume.history):
+            entry_attempts = int(entry["inner_attempts"])
+            entry_iters = int(entry["inner_iterations"])
+            if entry_attempts > max_attempts:
+                raise ValueError(
+                    f"resume history[{idx}].inner_attempts ({entry_attempts}) exceeds "
+                    f"max_inner_attempts ({max_attempts})"
+                )
+            if inner_chunk_maxiter is not None and int(inner_chunk_maxiter) > 0:
+                entry_bound = entry_attempts * int(inner_chunk_maxiter)
+                if entry_iters > entry_bound:
+                    raise ValueError(
+                        f"resume history[{idx}].inner_iterations ({entry_iters}) exceeds "
+                        f"inner_attempts * inner_chunk_maxiter ({entry_bound})"
+                    )
         max_evicted = (
             0
             if (cap is None or len(parsed_resume.history) < int(cap))
@@ -1911,23 +1927,76 @@ def _validate_resume_loop_limits(
                     "resume total_inner_iterations disagrees with untruncated history inner_iterations"
                 )
         elif inner_chunk_maxiter is not None and int(inner_chunk_maxiter) > 0:
-            max_attempts = int(settings.max_inner_attempts)
             max_per_entry = int(inner_chunk_maxiter) * max_attempts
-            for idx, entry in enumerate(parsed_resume.history):
-                if int(entry["inner_attempts"]) > max_attempts:
-                    raise ValueError(
-                        f"resume history[{idx}].inner_attempts exceeds max_inner_attempts ({max_attempts})"
-                    )
-                if int(entry["inner_iterations"]) > max_per_entry:
-                    raise ValueError(
-                        f"resume history[{idx}].inner_iterations exceeds per-step chunk bound ({max_per_entry})"
-                    )
             max_possible_total = hist_inner_total + max_evicted * max_per_entry
             if int(snapshot.total_inner_iterations) > max_possible_total:
                 raise ValueError(
                     f"resume total_inner_iterations ({snapshot.total_inner_iterations}) exceeds "
                     f"maximum possible work bound ({max_possible_total})"
                 )
+        # Validate exact penalty progression across history and predecessor consistency.
+        prev_pen: float | None = float(settings.penalty_init) if max_evicted == 0 else None
+        for idx, entry in enumerate(parsed_resume.history):
+            entry_pen = float(entry["penalty"])
+            if prev_pen is not None:
+                act = str(entry["action"])
+                raised = min(float(settings.penalty_max), prev_pen * float(settings.penalty_scale))
+                if act in ("subproblem_continue", "sufficient_decrease_hold"):
+                    if not math.isclose(entry_pen, prev_pen, rel_tol=1e-12, abs_tol=1e-12):
+                        raise ValueError(
+                            f"resume history[{idx}].penalty ({entry_pen}) disagrees with "
+                            f"predecessor penalty ({prev_pen}) on {act!r}"
+                        )
+                elif act in _PENALTY_ONLY_ACTIONS:
+                    if not math.isclose(entry_pen, raised, rel_tol=1e-12, abs_tol=1e-12):
+                        raise ValueError(
+                            f"resume history[{idx}].penalty ({entry_pen}) disagrees with "
+                            f"penalty increase ({raised}) from {prev_pen} on {act!r}"
+                        )
+                elif act == "dual_update":
+                    if not (
+                        math.isclose(entry_pen, prev_pen, rel_tol=1e-12, abs_tol=1e-12)
+                        or math.isclose(entry_pen, raised, rel_tol=1e-12, abs_tol=1e-12)
+                    ):
+                        raise ValueError(
+                            f"resume history[{idx}].penalty ({entry_pen}) disagrees with "
+                            f"dual_update transition from {prev_pen}"
+                        )
+            prev_pen = entry_pen
+        if enforce_resumable:
+            if len(parsed_resume.history) >= 2:
+                expected_sd_pen: float | None = float(parsed_resume.history[-2]["penalty"])
+            elif max_evicted == 0:
+                expected_sd_pen = float(settings.penalty_init)
+            else:
+                expected_sd_pen = None
+            if (
+                expected_sd_pen is not None
+                and snapshot.sufficient_decrease_penalty is not None
+                and not math.isclose(
+                    float(snapshot.sufficient_decrease_penalty),
+                    expected_sd_pen,
+                    rel_tol=1e-12,
+                    abs_tol=1e-12,
+                )
+            ):
+                raise ValueError(
+                    f"resume sufficient_decrease_penalty ({snapshot.sufficient_decrease_penalty}) "
+                    f"disagrees with predecessor history penalty ({expected_sd_pen})"
+                )
+            if max_evicted == 0 and not any(
+                entry["action"] == "dual_update" for entry in parsed_resume.history
+            ):
+                if not np.all(np.asarray(snapshot.multipliers, dtype=np.float64) == 0.0):
+                    raise ValueError(
+                        "resume multipliers must be 0.0 when complete history has no dual_update"
+                    )
+                if snapshot.sufficient_decrease_multipliers is not None and not np.all(
+                    np.asarray(snapshot.sufficient_decrease_multipliers, dtype=np.float64) == 0.0
+                ):
+                    raise ValueError(
+                        "resume sufficient_decrease_multipliers must be 0.0 when complete history has no dual_update"
+                    )
 
 
 def validate_resume(

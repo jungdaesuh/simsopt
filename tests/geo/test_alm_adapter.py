@@ -1822,14 +1822,9 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="maximum possible work bound"):
         alm_adapter.validate_resume(p513_res, c513_1att, inflated513)
 
-    # R15 B1: multi-outer 512-entry history (511 outer-1 + 1 outer-2, max_cont=510) is proven complete;
-    # inflating total_inner_iterations by +1 must fail!
-    p511, c511, pay511 = _run_outer1_continuations(cap - 2)
-    assert len(pay511["history"]) == cap - 1
-    p_multi_step, _ = _problem(x0=pay511["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
-    pay_multi_list: list[dict] = []
-    # Run 1 outer-2 step that crosses into infeasible (penalty_increase -> 1 entry for outer 2 -> 512 total).
-    p_cross, _ = _problem(x0=(10.52, 5.0), limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    # R15 B1 & R16 B1/m1: genuine multi-outer 512-entry history (511 outer-1 + 1 outer-2, max_cont=510)
+    # is proven complete; inflating total_inner_iterations by +1 or exceeding inner_attempts * chunk must fail!
+    p_cross, _ = _problem(x0=(16.968, 5.0), limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
     c_cross = _controls(
         argv=(
             "--alm-max-outer",
@@ -1850,6 +1845,7 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
             str(cap * 3),
         )
     )
+    pay_multi_list: list[dict] = []
 
     def stop_at_resumable_outer2(ckpt):
         rp = ckpt.payload["resume_policy"]
@@ -1865,43 +1861,34 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
         )
     assert pay_multi_list
     pay_multi = pay_multi_list[0]
-    if len(pay_multi["history"]) == cap:
-        p_multi_res, _ = _problem(
-            x0=pay_multi["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
-        )
-        alm_adapter.validate_resume(p_multi_res, c_cross, pay_multi)
-        inflated_multi = json.loads(json.dumps(pay_multi))
-        inflated_multi["resume_policy"]["total_inner_iterations"] = (
-            int(pay_multi["resume_policy"]["total_inner_iterations"]) + 1
-        )
-        with pytest.raises(ValueError, match="untruncated history"):
-            alm_adapter.validate_resume(p_multi_res, c_cross, inflated_multi)
-    # Also directly verify a 511 outer-1 + 1 outer-2 (total=512, max_cont=510 -> max_evicted=0) checkpoint.
-    del p511, c511, p_multi_step
-    synth_multi = json.loads(json.dumps(pay511))
-    outer2_entry = json.loads(json.dumps(pay511["history"][-1]))
-    outer2_entry["outer_iteration"] = 2
-    outer2_entry["inner_iterations"] = 1
-    outer2_entry["action"] = "sufficient_decrease_hold"
-    outer2_entry["penalty"] = float(pay511["penalty"])
-    synth_multi["history"] = list(pay511["history"]) + [outer2_entry]
-    synth_multi["resume_policy"]["completed_outer_iterations"] = 2
-    synth_multi["resume_policy"]["completed_action"] = "sufficient_decrease_hold"
-    synth_multi["resume_policy"]["sufficient_decrease_penalty"] = float(pay511["penalty"])
-    synth_multi["resume_policy"]["total_inner_iterations"] = (
-        int(pay511["resume_policy"]["total_inner_iterations"]) + 1
+    assert len(pay_multi["history"]) == cap
+    assert int(pay_multi["history"][0]["outer_iteration"]) == 1
+    assert int(pay_multi["history"][-1]["outer_iteration"]) == 2
+    p_multi_res, _ = _problem(
+        x0=pay_multi["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
     )
-    p511_res, _ = _problem(x0=pay511["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
-    alm_adapter.validate_resume(p511_res, c_cross, synth_multi)
-    inflated_synth = json.loads(json.dumps(synth_multi))
-    inflated_synth["resume_policy"]["total_inner_iterations"] = (
-        int(synth_multi["resume_policy"]["total_inner_iterations"]) + 1
+    alm_adapter.validate_resume(p_multi_res, c_cross, pay_multi)
+    inflated_multi = json.loads(json.dumps(pay_multi))
+    inflated_multi["resume_policy"]["total_inner_iterations"] = (
+        int(pay_multi["resume_policy"]["total_inner_iterations"]) + 1
     )
     with pytest.raises(ValueError, match="untruncated history"):
-        alm_adapter.validate_resume(p511_res, c_cross, inflated_synth)
+        alm_adapter.validate_resume(p_multi_res, c_cross, inflated_multi)
 
-    # R14 Major #2 & R15 B2: tampered sufficient_decrease_measure AND tampered sufficient_decrease_multipliers
-    # on a penalty-only transition must fail.
+    # R16 B1: per-step inner_attempts * inner_chunk_maxiter bound applies unconditionally (untruncated too!).
+    over_step_iters = json.loads(json.dumps(base_payload))
+    over_step_iters["history"][0]["inner_attempts"] = 1
+    over_step_iters["history"][0]["inner_iterations"] = 4
+    over_step_iters["resume_policy"]["total_inner_iterations"] = sum(
+        int(e["inner_iterations"]) for e in over_step_iters["history"]
+    )
+    with pytest.raises(ValueError, match="inner_attempts \\* inner_chunk_maxiter"):
+        alm_adapter.validate_resume(res_problem, controls, over_step_iters)
+
+    # R14 Major #2, R15 B2, R16 B2/m1: genuine penalty-only outer-2 checkpoint rejects:
+    # (a) tampered sufficient_decrease_measure, (b) tampered sufficient_decrease_multipliers,
+    # (c) both multiplier copies changed from 0 to 10 with matching measure, and
+    # (d) predecessor penalty inconsistency (sd_pen 10->20, penalty 100->200).
     bad_sdm = json.loads(json.dumps(base_payload))
     bad_sdm["resume_policy"]["sufficient_decrease_measure"] = (
         float(bad_sdm["resume_policy"]["sufficient_decrease_measure"]) + 1.0
@@ -1909,18 +1896,67 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="sufficient_decrease_measure"):
         alm_adapter.validate_resume(res_problem, controls, bad_sdm)
 
-    if base_payload["resume_policy"]["completed_action"] != "dual_update":
-        bad_sd_mult = json.loads(json.dumps(base_payload))
-        bad_sd_mult["resume_policy"]["sufficient_decrease_multipliers"] = [10.0]
-        with pytest.raises(ValueError, match="sufficient_decrease_multipliers must equal multipliers"):
-            alm_adapter.validate_resume(res_problem, controls, bad_sd_mult)
+    p_pen, _ = _problem(x0=(0.1, 5.0), limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    c_pen = _controls(
+        argv=(
+            "--alm-max-outer",
+            "4",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--alm-trust-radius-init",
+            "0.001",
+            "--alm-trust-radius-grow",
+            "1.0001",
+            "--maxiter",
+            "10",
+        )
+    )
+    pen_saved: list[dict] = []
+
+    def stop_pen_outer2(ckpt):
+        rp = ckpt.payload["resume_policy"]
+        if int(rp["completed_outer_iterations"]) == 2 and rp["resume_eligible"]:
+            pen_saved.append(alm_adapter._owned_copy(ckpt.payload))
+            raise _Boom("stop_pen_outer2")
+
+    with pytest.raises(_Boom):
+        alm_adapter.run_alm(
+            p_pen, c_pen, callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=stop_pen_outer2)
+        )
+    assert pen_saved
+    pen_pay = pen_saved[0]
+    assert pen_pay["resume_policy"]["completed_action"] == "penalty_increase"
+    assert all(e["action"] == "penalty_increase" for e in pen_pay["history"])
+    p_pen_res, _ = _problem(x0=pen_pay["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    alm_adapter.validate_resume(p_pen_res, c_pen, pen_pay)
+
+    bad_sd_mult = json.loads(json.dumps(pen_pay))
+    bad_sd_mult["resume_policy"]["sufficient_decrease_multipliers"] = [10.0]
+    with pytest.raises(ValueError, match="sufficient_decrease_multipliers must equal multipliers"):
+        alm_adapter.validate_resume(p_pen_res, c_pen, bad_sd_mult)
+
+    both_mult_tamper = json.loads(json.dumps(pen_pay))
+    both_mult_tamper["multipliers"] = [10.0]
+    both_mult_tamper["resume_policy"]["sufficient_decrease_multipliers"] = [10.0]
+    both_mult_tamper["resume_policy"]["sufficient_decrease_measure"] = 1.0
+    with pytest.raises(ValueError, match="must be 0.0 when complete history has no dual_update"):
+        alm_adapter.validate_resume(p_pen_res, c_pen, both_mult_tamper)
+
+    bad_pen_pair = json.loads(json.dumps(pen_pay))
+    bad_pen_pair["penalty"] = float(pen_pay["penalty"]) * 2.0
+    bad_pen_pair["history"][-1]["penalty"] = float(pen_pay["penalty"]) * 2.0
+    bad_pen_pair["resume_policy"]["sufficient_decrease_penalty"] = (
+        float(pen_pay["resume_policy"]["sufficient_decrease_penalty"]) * 2.0
+    )
+    with pytest.raises(ValueError, match="disagrees with penalty increase"):
+        alm_adapter.validate_resume(p_pen_res, c_pen, bad_pen_pair)
 
     # R14 Major #3: outer-0 checkpoint with injected best_feasible must fail.
     outer0_bf = json.loads(json.dumps(outer0_payload))
     outer0_bf["best_feasible"] = json.loads(json.dumps(base_payload["best_feasible"]))
-    if outer0_bf["best_feasible"] is not None:
-        with pytest.raises(ValueError, match="outer-0 best_feasible must be None"):
-            alm_adapter.validate_resume(outer0_problem, controls, outer0_bf)
+    assert outer0_bf["best_feasible"] is not None
+    with pytest.raises(ValueError, match="outer-0 best_feasible must be None"):
+        alm_adapter.validate_resume(outer0_problem, controls, outer0_bf)
 
     # R14 Minor #1: malformed inner_options['maxiter'] (bool or dict) must fail.
     for bad_maxiter in (True, {"bad": 1}):
@@ -1946,19 +1982,21 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="not a resumable non-terminal outer action"):
         alm_adapter.validate_sibling_state(res_problem, controls, bad_sib_action)
 
-    # R15 M1 & m2: genuine solver-produced terminal checkpoints (including restored best_feasible
-    # with sufficient_decrease_penalty > restored penalty and terminal subproblem_continue) pass validate_sibling_state.
-    p_term, _ = _problem(x0=(2.0, 1.0), base_bounds=((0.0, 5.0), (-5.0, 5.0)))
+    # R15 M1 & R16 m1: genuine solver-produced restored terminal checkpoint where
+    # sufficient_decrease_penalty > restored incumbent penalty passes validate_sibling_state!
+    p_term, _ = _problem(x0=(1.01, 5.0), limit=1.0, base_bounds=((0.0, 5.0), (-10.0, 10.0)))
     c_term = _controls(
         argv=(
             "--alm-max-outer",
             "4",
             "--alm-inner-chunk-maxiter",
             "1",
+            "--alm-max-subproblem-continuations",
+            "0",
             "--alm-trust-radius-init",
             "0.05",
             "--maxiter",
-            "3",
+            "2",
         )
     )
     term_boundaries: list[dict] = []
@@ -1972,4 +2010,9 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     assert term_boundaries
     terminal_payload = term_boundaries[-1]
     assert terminal_payload["resume_policy"]["resume_eligible"] is False
-    alm_adapter.validate_sibling_state(res_problem, c_term, terminal_payload)
+    assert (
+        float(terminal_payload["resume_policy"]["sufficient_decrease_penalty"])
+        > float(terminal_payload["penalty"])
+    )
+    p_term_res, _ = _problem(x0=terminal_payload["x"], limit=1.0, base_bounds=((0.0, 5.0), (-10.0, 10.0)))
+    alm_adapter.validate_sibling_state(p_term_res, c_term, terminal_payload)

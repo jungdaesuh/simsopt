@@ -3171,14 +3171,36 @@ def _validate_resume_checkpoint_payload(
         alm_history_raw = alm_payload.get("history")
         if isinstance(alm_history_raw, list):
             hist_inner_sum = 0
+            chunk_static = int(args.alm_inner_chunk_maxiter)
+            max_attempts_static = int(args.alm_max_inner_attempts)
             for hist_idx, hist_entry in enumerate(alm_history_raw):
                 if isinstance(hist_entry, Mapping) and "inner_iterations" in hist_entry:
-                    hist_inner_sum += _int_value(
+                    entry_iters_static = _int_value(
                         f"alm.history[{hist_idx}].inner_iterations",
                         hist_entry["inner_iterations"],
                         0,
                         None,
                     )
+                    hist_inner_sum += entry_iters_static
+                    if "inner_attempts" in hist_entry:
+                        entry_attempts_static = _int_value(
+                            f"alm.history[{hist_idx}].inner_attempts",
+                            hist_entry["inner_attempts"],
+                            0,
+                            None,
+                        )
+                        if entry_attempts_static > max_attempts_static:
+                            raise ValueError(
+                                f"checkpoint alm.history[{hist_idx}].inner_attempts "
+                                f"({entry_attempts_static}) exceeds --alm-max-inner-attempts "
+                                f"({max_attempts_static})"
+                            )
+                        if chunk_static > 0 and entry_iters_static > entry_attempts_static * chunk_static:
+                            raise ValueError(
+                                f"checkpoint alm.history[{hist_idx}].inner_iterations "
+                                f"({entry_iters_static}) exceeds inner_attempts * "
+                                f"inner_chunk_maxiter ({entry_attempts_static * chunk_static})"
+                            )
             if spent_inner_static < hist_inner_sum:
                 raise ValueError(
                     "checkpoint alm.resume_policy.total_inner_iterations is less than "
@@ -3589,17 +3611,57 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                                 "checkpoint ALM untruncated history omits entries from "
                                 "sibling alm_state.partial.json"
                             )
+                    max_per_outer_sib = int(args.alm_max_subproblem_continuations) + 1
                     if untruncated or overlap_entries:
+                        max_evicted_after_sibling = 0
+                    elif new_entries:
+                        first_new_outer = int(new_entries[0]["outer_iteration"])
+                        first_new_count = sum(
+                            1
+                            for e in new_entries
+                            if int(e["outer_iteration"]) == first_new_outer
+                        )
+                        max_evicted_after_sibling = max(
+                            0,
+                            (first_new_outer - sibling_outer) * max_per_outer_sib
+                            - first_new_count,
+                        )
+                    else:
+                        max_evicted_after_sibling = 0
+                    if max_evicted_after_sibling == 0:
                         if primary_inner != sibling_inner + new_inner_sum:
                             raise ValueError(
                                 "checkpoint total_inner_iterations disagrees with sibling "
                                 "alm_state.partial.json plus subsequent history entries"
                             )
-                    elif primary_inner < sibling_inner + new_inner_sum:
-                        raise ValueError(
-                            "checkpoint total_inner_iterations is less than sibling "
-                            "alm_state.partial.json plus subsequent history entries"
-                        )
+                        if not any(e.get("action") == "dual_update" for e in new_entries):
+                            if not _strict_json_equal(
+                                primary_alm.get("multipliers"), sibling_alm.get("multipliers")
+                            ):
+                                raise ValueError(
+                                    "checkpoint ALM multipliers changed from sibling "
+                                    "alm_state.partial.json without a dual_update"
+                                )
+                    else:
+                        if primary_inner < sibling_inner + new_inner_sum:
+                            raise ValueError(
+                                "checkpoint total_inner_iterations is less than sibling "
+                                "alm_state.partial.json plus subsequent history entries"
+                            )
+                        chunk_sib = int(args.alm_inner_chunk_maxiter)
+                        if chunk_sib > 0:
+                            max_sib_total = (
+                                sibling_inner
+                                + new_inner_sum
+                                + max_evicted_after_sibling
+                                * chunk_sib
+                                * int(args.alm_max_inner_attempts)
+                            )
+                            if primary_inner > max_sib_total:
+                                raise ValueError(
+                                    "checkpoint total_inner_iterations exceeds sibling "
+                                    "incremental maximum possible work bound"
+                                )
     return _PreparedRun(
         args=args,
         device=device,
