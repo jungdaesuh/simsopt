@@ -1938,9 +1938,42 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     both_mult_tamper = json.loads(json.dumps(pen_pay))
     both_mult_tamper["multipliers"] = [10.0]
     both_mult_tamper["resume_policy"]["sufficient_decrease_multipliers"] = [10.0]
-    both_mult_tamper["resume_policy"]["sufficient_decrease_measure"] = 1.0
-    with pytest.raises(ValueError, match="must be 0.0 when complete history has no dual_update"):
+    # Compute the exact measure for sd_mult=[10.0] at pen_pay["x"] so the measure check would pass
+    # and the zero-multiplier-without-dual-update guard is what catches it.
+    pen_raw = p_pen_res.evaluate(np.array(pen_pay["x"], dtype=np.float64))
+    pen_hard_norm = float(pen_raw.hard_values[0]) / float(pen_pay["constraint_scales"][0])
+    pen_sd_pen = float(pen_pay["resume_policy"]["sufficient_decrease_penalty"])
+    both_mult_tamper["resume_policy"]["sufficient_decrease_measure"] = float(
+        abs(max(pen_hard_norm, -10.0 / pen_sd_pen))
+    )
+    with pytest.raises(ValueError, match="no earlier history entry performed a dual_update"):
         alm_adapter.validate_resume(p_pen_res, c_pen, both_mult_tamper)
+
+    # R17 B1: first dual_update with tampered predecessor multiplier (+10 on both copies) must fail.
+    assert base_payload["resume_policy"]["completed_action"] == "dual_update"
+    assert int(base_payload["resume_policy"]["completed_outer_iterations"]) == 1
+    first_dual_tamper = json.loads(json.dumps(base_payload))
+    first_dual_tamper["resume_policy"]["sufficient_decrease_multipliers"] = [10.0]
+    first_dual_tamper["multipliers"] = [float(base_payload["multipliers"][0]) + 10.0]
+    with pytest.raises(ValueError, match="no earlier history entry performed a dual_update"):
+        alm_adapter.validate_resume(res_problem, controls, first_dual_tamper)
+
+    # R17 B2: truncated outer-1 checkpoint (513 steps -> 512 entries) still anchors penalty_init and 0 multipliers!
+    trunc_doubled = json.loads(json.dumps(pay513))
+    trunc_doubled["penalty"] = float(pay513["penalty"]) * 2.0
+    for entry in trunc_doubled["history"]:
+        entry["penalty"] = float(entry["penalty"]) * 2.0
+    trunc_doubled["resume_policy"]["sufficient_decrease_penalty"] = (
+        float(pay513["resume_policy"]["sufficient_decrease_penalty"]) * 2.0
+    )
+    with pytest.raises(ValueError, match="disagrees with predecessor penalty"):
+        alm_adapter.validate_resume(p513_res, c513, trunc_doubled)
+
+    trunc_mult = json.loads(json.dumps(pay513))
+    trunc_mult["multipliers"] = [10.0]
+    trunc_mult["resume_policy"]["sufficient_decrease_multipliers"] = [10.0]
+    with pytest.raises(ValueError, match="no earlier history entry performed a dual_update"):
+        alm_adapter.validate_resume(p513_res, c513, trunc_mult)
 
     bad_pen_pair = json.loads(json.dumps(pen_pay))
     bad_pen_pair["penalty"] = float(pen_pay["penalty"]) * 2.0

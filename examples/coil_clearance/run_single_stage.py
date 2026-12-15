@@ -3634,14 +3634,6 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                                 "checkpoint total_inner_iterations disagrees with sibling "
                                 "alm_state.partial.json plus subsequent history entries"
                             )
-                        if not any(e.get("action") == "dual_update" for e in new_entries):
-                            if not _strict_json_equal(
-                                primary_alm.get("multipliers"), sibling_alm.get("multipliers")
-                            ):
-                                raise ValueError(
-                                    "checkpoint ALM multipliers changed from sibling "
-                                    "alm_state.partial.json without a dual_update"
-                                )
                     else:
                         if primary_inner < sibling_inner + new_inner_sum:
                             raise ValueError(
@@ -3662,6 +3654,64 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                                     "checkpoint total_inner_iterations exceeds sibling "
                                     "incremental maximum possible work bound"
                                 )
+                    # Evicted same-outer subproblem_continue entries in (sibling_outer + 1)
+                    # cannot change penalty or multipliers, so whenever new_entries starts at
+                    # sibling_outer + 1 we can anchor both penalty and multipliers to sibling.
+                    if new_entries and int(new_entries[0]["outer_iteration"]) == sibling_outer + 1:
+                        prev_sib_pen = float(sibling_penalty)
+                        pen_scale_sib = float(controls.penalty_scale)
+                        pen_max_sib = float(controls.penalty_max)
+                        for n_idx, n_entry in enumerate(new_entries):
+                            n_pen = _real_value(
+                                f"alm.history(new[{n_idx}]).penalty",
+                                n_entry.get("penalty"),
+                            )
+                            n_act = str(n_entry.get("action"))
+                            n_raised = min(pen_max_sib, prev_sib_pen * pen_scale_sib)
+                            if n_act in ("subproblem_continue", "sufficient_decrease_hold"):
+                                if not math.isclose(n_pen, prev_sib_pen, rel_tol=1e-12, abs_tol=1e-12):
+                                    raise ValueError(
+                                        f"checkpoint ALM new history[{n_idx}].penalty ({n_pen}) "
+                                        f"disagrees with sibling predecessor penalty ({prev_sib_pen})"
+                                    )
+                            elif n_act == "dual_update":
+                                if not (
+                                    math.isclose(n_pen, prev_sib_pen, rel_tol=1e-12, abs_tol=1e-12)
+                                    or math.isclose(n_pen, n_raised, rel_tol=1e-12, abs_tol=1e-12)
+                                ):
+                                    raise ValueError(
+                                        f"checkpoint ALM new history[{n_idx}].penalty ({n_pen}) "
+                                        f"disagrees with sibling dual_update transition from {prev_sib_pen}"
+                                    )
+                            else:
+                                if not math.isclose(n_pen, n_raised, rel_tol=1e-12, abs_tol=1e-12):
+                                    raise ValueError(
+                                        f"checkpoint ALM new history[{n_idx}].penalty ({n_pen}) "
+                                        f"disagrees with sibling penalty increase ({n_raised})"
+                                    )
+                            prev_sib_pen = n_pen
+                        earlier_new_has_dual = any(
+                            e.get("action") == "dual_update" for e in new_entries[:-1]
+                        )
+                        if not earlier_new_has_dual:
+                            pri_sd_mult = primary_rp.get("sufficient_decrease_multipliers")
+                            if not _strict_json_equal(
+                                pri_sd_mult, sibling_alm.get("multipliers")
+                            ):
+                                raise ValueError(
+                                    "checkpoint ALM sufficient_decrease_multipliers disagrees "
+                                    "with sibling alm_state.partial.json multipliers when no "
+                                    "earlier intervening dual_update occurred"
+                                )
+                            if new_entries[-1].get("action") != "dual_update":
+                                if not _strict_json_equal(
+                                    primary_alm.get("multipliers"),
+                                    sibling_alm.get("multipliers"),
+                                ):
+                                    raise ValueError(
+                                        "checkpoint ALM multipliers changed from sibling "
+                                        "alm_state.partial.json without a dual_update"
+                                    )
     return _PreparedRun(
         args=args,
         device=device,

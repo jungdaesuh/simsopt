@@ -1935,7 +1935,10 @@ def _validate_resume_loop_limits(
                     f"maximum possible work bound ({max_possible_total})"
                 )
         # Validate exact penalty progression across history and predecessor consistency.
-        prev_pen: float | None = float(settings.penalty_init) if max_evicted == 0 else None
+        # Evicted same-outer-1 subproblem_continue entries cannot change penalty or multipliers,
+        # so whenever first_outer == 1 the pre-history penalty is penalty_init and multipliers are 0.
+        starts_at_outer1 = first_outer == 1
+        prev_pen: float | None = float(settings.penalty_init) if starts_at_outer1 else None
         for idx, entry in enumerate(parsed_resume.history):
             entry_pen = float(entry["penalty"])
             if prev_pen is not None:
@@ -1966,7 +1969,7 @@ def _validate_resume_loop_limits(
         if enforce_resumable:
             if len(parsed_resume.history) >= 2:
                 expected_sd_pen: float | None = float(parsed_resume.history[-2]["penalty"])
-            elif max_evicted == 0:
+            elif starts_at_outer1:
                 expected_sd_pen = float(settings.penalty_init)
             else:
                 expected_sd_pen = None
@@ -1984,19 +1987,23 @@ def _validate_resume_loop_limits(
                     f"resume sufficient_decrease_penalty ({snapshot.sufficient_decrease_penalty}) "
                     f"disagrees with predecessor history penalty ({expected_sd_pen})"
                 )
-            if max_evicted == 0 and not any(
-                entry["action"] == "dual_update" for entry in parsed_resume.history
-            ):
-                if not np.all(np.asarray(snapshot.multipliers, dtype=np.float64) == 0.0):
-                    raise ValueError(
-                        "resume multipliers must be 0.0 when complete history has no dual_update"
-                    )
-                if snapshot.sufficient_decrease_multipliers is not None and not np.all(
-                    np.asarray(snapshot.sufficient_decrease_multipliers, dtype=np.float64) == 0.0
-                ):
-                    raise ValueError(
-                        "resume sufficient_decrease_multipliers must be 0.0 when complete history has no dual_update"
-                    )
+            if starts_at_outer1:
+                prior_has_dual = any(
+                    entry["action"] == "dual_update" for entry in parsed_resume.history[:-1]
+                )
+                if not prior_has_dual and snapshot.sufficient_decrease_multipliers is not None:
+                    if not np.all(
+                        np.asarray(snapshot.sufficient_decrease_multipliers, dtype=np.float64) == 0.0
+                    ):
+                        raise ValueError(
+                            "resume sufficient_decrease_multipliers must be 0.0 when no earlier "
+                            "history entry performed a dual_update"
+                        )
+                if not prior_has_dual and parsed_resume.history[-1]["action"] != "dual_update":
+                    if not np.all(np.asarray(snapshot.multipliers, dtype=np.float64) == 0.0):
+                        raise ValueError(
+                            "resume multipliers must be 0.0 when history from outer 1 has no dual_update"
+                        )
 
 
 def validate_resume(
