@@ -3171,6 +3171,20 @@ def _validate_resume_checkpoint_payload(
                     raise ValueError(
                         "checkpoint alm.history must be empty when completed_outer_iterations is 0"
                     )
+                if completed_outer_static >= 1 and not alm_history_raw:
+                    raise ValueError(
+                        "checkpoint alm.history must not be empty when completed_outer_iterations >= 1"
+                    )
+                if (
+                    completed_outer_static >= 1
+                    and alm_history_raw
+                    and isinstance(alm_history_raw[-1], Mapping)
+                    and alm_history_raw[-1].get("outer_iteration") != completed_outer_static
+                ):
+                    raise ValueError(
+                        "checkpoint alm.history last outer_iteration disagrees with "
+                        "completed_outer_iterations"
+                    )
                 if (
                     alm_history_raw
                     and isinstance(alm_history_raw[0], Mapping)
@@ -3971,13 +3985,32 @@ def _initial_context(
                         raise ValueError(
                             "alm.best_feasible.x does not evaluate cleanly for the resumed problem"
                         )
-                    _alm_bf_rows, alm_bf_hard = _row_dicts_from_raw(alm_bf_raw)
-                    _c, _oc, _hw_ok, alm_bf_all_ok = _all_active_hard_rows_feasible(
-                        alm_bf_hard, row_names
+                    alm_bf_thresholds = {
+                        str(k): float(v) for k, v in alm_bf_raw.thresholds.items()
+                    }
+                    alm_bf_resolved = constraint_table.resolve_rows(
+                        "single_stage", alm_bf_raw.row_names, alm_bf_thresholds
                     )
-                    if not alm_bf_all_ok:
+                    alm_bf_hard_arr = np.asarray(alm_bf_raw.hard_values, dtype=np.float64)
+                    alm_bf_scales_arr = np.asarray(alm_bf_resolved.scales, dtype=np.float64)
+                    if not (
+                        np.all(np.isfinite(alm_bf_hard_arr))
+                        and np.all(np.isfinite(alm_bf_scales_arr))
+                        and np.all(alm_bf_scales_arr > 0.0)
+                    ):
                         raise ValueError(
-                            "alm.best_feasible.x violates an active hard constraint "
+                            "alm.best_feasible.x produced non-finite constraints or scales"
+                        )
+                    alm_bf_hard_max_norm = float(
+                        np.max(
+                            np.maximum(alm_bf_hard_arr / alm_bf_scales_arr, 0.0),
+                            initial=0.0,
+                        )
+                    )
+                    if alm_bf_hard_max_norm > float(prepared.controls.feasibility_tol):
+                        raise ValueError(
+                            "alm.best_feasible.x violates feasibility_tol "
+                            f"({alm_bf_hard_max_norm:.3e} > {float(prepared.controls.feasibility_tol):.3e}) "
                             "for the resumed problem"
                         )
                 finally:
@@ -4149,6 +4182,16 @@ def _initial_context(
             )
             alm_inner_process_budget = process_budget
         else:
+            if int(resume_checkpoint["runtime_maxiter"]) > requested_maxiter:
+                raise ValueError(
+                    "checkpoint runtime_maxiter exceeds --maxiter without "
+                    "--resume-solver-continuation-maxiter"
+                )
+            if int(resume_checkpoint["runtime_inner_maxiter"]) > requested_maxiter:
+                raise ValueError(
+                    "checkpoint runtime_inner_maxiter exceeds --maxiter without "
+                    "--resume-solver-continuation-maxiter"
+                )
             process_budget = int(resume_checkpoint["remaining_maxiter"])
             alm_inner_process_budget = int(resume_checkpoint["remaining_inner_maxiter"])
         runtime_maxiter = accepted_iterations + process_budget

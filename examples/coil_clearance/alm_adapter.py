@@ -2043,8 +2043,16 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
     total_inner = int(loop["total_inner_iterations"])
     if completed_outer == 0 and prior_history:
         raise ValueError("resume history must be empty when completed_outer_iterations is 0")
-    if prior_history and int(prior_history[-1]["outer_iteration"]) > completed_outer:
-        raise ValueError("resume history last outer_iteration exceeds completed_outer_iterations")
+    if completed_outer >= 1 and not prior_history:
+        raise ValueError("resume history must not be empty when completed_outer_iterations >= 1")
+    if prior_history and int(prior_history[-1]["outer_iteration"]) != completed_outer:
+        raise ValueError(
+            "resume history last outer_iteration disagrees with completed_outer_iterations"
+        )
+    if total_inner == 0 and not np.array_equal(x, projected_initial_x0):
+        raise ValueError(
+            "resume total_inner_iterations cannot be 0 when x moved from projected_initial_x0"
+        )
     if total_inner < history_inner_sum:
         raise ValueError("resume total_inner_iterations is less than the sum of history inner_iterations")
     if prior_history and int(prior_history[0]["outer_iteration"]) == 1 and total_inner != history_inner_sum:

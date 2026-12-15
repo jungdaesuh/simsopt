@@ -5182,19 +5182,60 @@ class SingleStageDriverTests(unittest.TestCase):
             zero_ckpt_path = part_dir / "solver_state_checkpoint.json"
             base_alm_ckpt = json.loads(zero_ckpt_path.read_text(encoding="utf-8"))
 
-            # 1. Coordinated budget tamper (reset total_inner_iterations=0 + remaining=2) rejected.
-            coord_tamper = copy.deepcopy(base_alm_ckpt)
-            coord_tamper["alm"]["resume_policy"]["total_inner_iterations"] = 0
-            coord_tamper["remaining_inner_maxiter"] = 2
-            coord_path = root / "coord_tamper.json"
-            coord_path.write_text(json.dumps(coord_tamper), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "total_inner_iterations"):
-                rss.main(
-                    self._build_argv(
-                        root / "coord_out",
-                        extra=alm_extra + ["--resume-solver-checkpoint", str(coord_path)],
-                    )
-                )
+            # 1. Coordinated budget tamper variants rejected before opening trace:
+            #    (a) total_inner_iterations=0 + remaining=2 (history mismatch)
+            #    (b) runtime_inner_maxiter=4 + remaining=2 without continuation
+            #    (c) cleared history + total_inner_iterations=0 + remaining=2
+            #    (d) zeroed history inner_iterations + total_inner_iterations=0 + remaining=2
+            budget_tamper_cases = [
+                (
+                    "hist_mismatch",
+                    lambda c: (
+                        c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c.__setitem__("remaining_inner_maxiter", 2),
+                    ),
+                    "total_inner_iterations",
+                ),
+                (
+                    "inflated_runtime",
+                    lambda c: (
+                        c.__setitem__("runtime_inner_maxiter", 4),
+                        c.__setitem__("remaining_inner_maxiter", 2),
+                    ),
+                    "runtime_inner_maxiter exceeds --maxiter",
+                ),
+                (
+                    "cleared_history",
+                    lambda c: (
+                        c["alm"].__setitem__("history", []),
+                        c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c.__setitem__("remaining_inner_maxiter", 2),
+                    ),
+                    "must not be empty",
+                ),
+                (
+                    "zeroed_history_iters",
+                    lambda c: (
+                        [e.__setitem__("inner_iterations", 0) for e in c["alm"]["history"]],
+                        c["alm"]["resume_policy"].__setitem__("total_inner_iterations", 0),
+                        c.__setitem__("remaining_inner_maxiter", 2),
+                    ),
+                    "cannot be 0",
+                ),
+            ]
+            for label, mutator, regex in budget_tamper_cases:
+                with self.subTest(budget_tamper=label):
+                    tampered = copy.deepcopy(base_alm_ckpt)
+                    mutator(tampered)
+                    t_path = root / f"coord_{label}.json"
+                    t_path.write_text(json.dumps(tampered), encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, regex):
+                        rss.main(
+                            self._build_argv(
+                                root / f"coord_out_{label}",
+                                extra=alm_extra + ["--resume-solver-checkpoint", str(t_path)],
+                            )
+                        )
 
             # 2. Mixed alm.x vs accepted_incumbent.x on zero-budget exit recomputes live J,
             #    scales, and feasibility from the exported accepted_incumbent.x geometry.
@@ -5225,7 +5266,35 @@ class SingleStageDriverTests(unittest.TestCase):
             ):
                 self.assertIn(key, zero_res)
             self.assertEqual(zero_res["ALM_NIT"], 2)
-            self.assertNotAlmostEqual(float(zero_res["FINAL_OBJECTIVE_J"]), -999.0, places=3)
+            # Compare exported FINAL_OBJECTIVE_J and ALM_CONSTRAINT_SCALES numerically
+            # against an independent evaluation of the same ALM problem at accepted_incumbent.x.
+            acc_x = np.asarray(base_alm_ckpt["accepted_incumbent"]["x"], dtype=np.float64)
+            probe_prepared = rss._prepare_run(
+                rss.build_parser().parse_args(
+                    self._build_argv(root / "probe_eval", extra=alm_extra)
+                )
+            )
+            probe_problem = sso.build_single_stage_problem(
+                probe_prepared.packet,
+                probe_prepared.args.equilibrium_path,
+                probe_prepared.settings,
+            )
+            live_raw = probe_problem.evaluate_alm_raw(acc_x)
+            live_eval = probe_problem.last_evaluation()
+            live_resolved = constraint_table.resolve_rows(
+                "single_stage",
+                live_raw.row_names,
+                {str(k): float(v) for k, v in live_raw.thresholds.items()},
+            )
+            self.assertAlmostEqual(
+                float(zero_res["FINAL_OBJECTIVE_J"]), float(live_eval.value), places=10
+            )
+            np.testing.assert_allclose(
+                np.asarray(zero_res["ALM_CONSTRAINT_SCALES"], dtype=np.float64),
+                np.asarray(live_resolved.scales, dtype=np.float64),
+                rtol=1e-12,
+                atol=1e-12,
+            )
             self.assertFalse(zero_res["HARDWARE_CONSTRAINTS_OK"])
             self.assertFalse(zero_res["FINAL_FEASIBILITY_OK"])
 
@@ -5284,20 +5353,79 @@ class SingleStageDriverTests(unittest.TestCase):
                 )
             self.assertEqual(hard_trace.read_bytes(), trace_before)
 
-            if hard_ckpt["alm"].get("best_feasible") is not None:
-                bad_nested_bf = copy.deepcopy(hard_ckpt)
-                bad_nested_bf["alm"]["best_feasible"]["x"][8] = 0.1
-                bad_bf_path = root / "bad_nested_bf.json"
-                bad_bf_path.write_text(json.dumps(bad_nested_bf), encoding="utf-8")
-                with self.assertRaisesRegex(ValueError, "alm.best_feasible.x violates"):
-                    rss.main(
-                        self._build_argv(
-                            hard_part,
-                            extra=hard_extra
-                            + ["--resume-solver-checkpoint", str(bad_bf_path)],
-                        )
+            self.assertIsNotNone(hard_ckpt["alm"].get("best_feasible"))
+            bad_nested_bf = copy.deepcopy(hard_ckpt)
+            bad_nested_bf["alm"]["best_feasible"]["x"][8] = 0.1
+            bad_bf_path = root / "bad_nested_bf.json"
+            bad_bf_path.write_text(json.dumps(bad_nested_bf), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "alm.best_feasible.x violates"):
+                rss.main(
+                    self._build_argv(
+                        hard_part,
+                        extra=hard_extra
+                        + ["--resume-solver-checkpoint", str(bad_bf_path)],
                     )
-                self.assertEqual(hard_trace.read_bytes(), trace_before)
+                )
+            self.assertEqual(hard_trace.read_bytes(), trace_before)
+
+            # 4. R10 Blocker F8: legitimate resumable checkpoint whose nested alm.best_feasible.x
+            #    has a tiny normalized violation within feasibility_tol (e.g., 5e-7 <= 1e-6) must
+            #    resume cleanly in both warn and hard modes.
+            for mode in ("warn", "hard"):
+                with self.subTest(tol_resume_mode=mode):
+                    tol_extra = [
+                        "--constraint-method",
+                        "alm",
+                        "--length-weight",
+                        "0.0",
+                        "--hardware-search-mode",
+                        mode,
+                        "--curvature-threshold",
+                        "9.999995",
+                        "--alm-max-outer-iters",
+                        "4",
+                        "--alm-inner-chunk-maxiter",
+                        "1",
+                        "--maxiter",
+                        "20",
+                    ]
+                    tol_part = root / f"tol_part_{mode}"
+                    tol_calls = {"count": 0}
+
+                    def stop_tol_2(out_dir, chk):
+                        p = orig_write(out_dir, chk)
+                        tol_calls["count"] += 1
+                        if (
+                            chk.payload["resume_policy"]["resume_eligible"]
+                            and chk.payload.get("best_feasible") is not None
+                        ):
+                            raise RuntimeError("stop_tol")
+                        return p
+
+                    with mock.patch.object(
+                        alm_adapter, "write_alm_partial_state", side_effect=stop_tol_2
+                    ):
+                        with self.assertRaisesRegex(RuntimeError, "stop_tol"):
+                            rss.main(self._build_argv(tol_part, extra=tol_extra))
+                    tol_ckpt = json.loads(
+                        (tol_part / "solver_state_checkpoint.json").read_text(encoding="utf-8")
+                    )
+                    self.assertTrue(tol_ckpt["alm"]["resume_policy"]["resume_eligible"])
+                    self.assertIsNotNone(tol_ckpt["alm"].get("best_feasible"))
+                    tol_resumed = root / f"tol_resumed_{mode}"
+                    self.assertEqual(
+                        rss.main(
+                            self._build_argv(
+                                tol_resumed,
+                                extra=tol_extra
+                                + [
+                                    "--resume-solver-checkpoint",
+                                    str(tol_part / "solver_state_checkpoint.json"),
+                                ],
+                            )
+                        ),
+                        0,
+                    )
 
 
 if __name__ == "__main__":

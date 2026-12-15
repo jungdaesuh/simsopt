@@ -1598,21 +1598,33 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="history entry schema"):
         alm_adapter.validate_resume(res_problem, controls, bad_hist)
 
-    # Non-finite surrogate gap, string mismatch, and history/total_inner_iterations mismatch rejected.
-    if base_payload["history"]:
-        for field_name, bad_val, pattern in (
-            ("surrogate_minus_hard_normalized_gap", [float("inf")], "finite"),
-            ("surrogate_minus_hard_normalized_gap", ["oops"], "real number"),
-            ("surrogate_hard_sign_mismatch_by_constraint", ["yes"], "bools"),
-            ("surrogate_hard_sign_mismatch_by_constraint", [True, False], "bools"),
-        ):
-            tampered_hist = json.loads(json.dumps(base_payload))
-            tampered_hist["history"][0][field_name] = bad_val
-            with pytest.raises(ValueError, match=pattern):
-                alm_adapter.validate_resume(res_problem, controls, tampered_hist)
+    # Non-finite surrogate gap, string mismatch, empty history on outer>=1, and budget mismatch rejected.
+    assert base_payload["history"]
+    for field_name, bad_val, pattern in (
+        ("surrogate_minus_hard_normalized_gap", [float("inf")], "finite"),
+        ("surrogate_minus_hard_normalized_gap", ["oops"], "real number"),
+        ("surrogate_hard_sign_mismatch_by_constraint", ["yes"], "bools"),
+        ("surrogate_hard_sign_mismatch_by_constraint", [True, False], "bools"),
+    ):
+        tampered_hist = json.loads(json.dumps(base_payload))
+        tampered_hist["history"][0][field_name] = bad_val
+        with pytest.raises(ValueError, match=pattern):
+            alm_adapter.validate_resume(res_problem, controls, tampered_hist)
 
-        tampered_budget = json.loads(json.dumps(base_payload))
-        tampered_budget["resume_policy"]["total_inner_iterations"] = 0
-        if sum(int(e["inner_iterations"]) for e in tampered_budget["history"]) > 0:
-            with pytest.raises(ValueError, match="total_inner_iterations"):
-                alm_adapter.validate_resume(res_problem, controls, tampered_budget)
+    cleared_hist = json.loads(json.dumps(base_payload))
+    cleared_hist["history"] = []
+    with pytest.raises(ValueError, match="must not be empty"):
+        alm_adapter.validate_resume(res_problem, controls, cleared_hist)
+
+    assert sum(int(e["inner_iterations"]) for e in base_payload["history"]) > 0
+    tampered_budget = json.loads(json.dumps(base_payload))
+    tampered_budget["resume_policy"]["total_inner_iterations"] = 0
+    with pytest.raises(ValueError, match="total_inner_iterations"):
+        alm_adapter.validate_resume(res_problem, controls, tampered_budget)
+
+    zeroed_both = json.loads(json.dumps(base_payload))
+    zeroed_both["resume_policy"]["total_inner_iterations"] = 0
+    for entry in zeroed_both["history"]:
+        entry["inner_iterations"] = 0
+    with pytest.raises(ValueError, match="cannot be 0"):
+        alm_adapter.validate_resume(res_problem, controls, zeroed_both)
