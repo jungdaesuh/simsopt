@@ -2139,6 +2139,130 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="not reachable from penalty"):
         alm_adapter.validate_resume(p513_res, c_ev_tol, ev_tol_bad)
 
+    # Impossible 3rd division in 3 outers with 1 mandatory raise must be rejected.
+    ev_tol_overdiv = json.loads(json.dumps(ev_tol_pay))
+    ev_tol_overdiv["resume_policy"]["update_feasibility_tol"] = max(
+        base_f2 / 8.0, float(ev_settings.feasibility_tol)
+    )
+    ev_tol_overdiv["resume_policy"]["update_stationarity_tol"] = max(
+        base_s2 / 8.0, float(ev_settings.stationarity_tol)
+    )
+    with pytest.raises(ValueError, match="not reachable from penalty"):
+        alm_adapter.validate_resume(p513_res, c_ev_tol, ev_tol_overdiv)
+
+    # When history[0] at outer 2 required 2 raises (penalty=4.0), history[0] is necessarily the last
+    # raise, so a tightened stationarity tolerance with no post-index-0 stall must be rejected.
+    ev_known_raise = json.loads(json.dumps(ev_tol_pay))
+    for entry in ev_known_raise["history"]:
+        entry["penalty"] = 4.0
+        entry["meaningful_progress"] = True
+    ev_known_raise["penalty"] = 4.0
+    ev_known_raise["resume_policy"]["sufficient_decrease_penalty"] = 4.0
+    base_f4, base_s4 = alm_adapter.alm_penalty_schedule_tolerances(ev_settings, 4.0)
+    ev_known_raise["resume_policy"]["update_feasibility_tol"] = max(
+        base_f4 / 2.0, float(ev_settings.feasibility_tol)
+    )
+    ev_known_raise["resume_policy"]["update_stationarity_tol"] = max(
+        base_s4 / 20.0, float(ev_settings.stationarity_tol)
+    )
+    with pytest.raises(ValueError, match="update tolerances"):
+        alm_adapter.validate_resume(p513_res, c_ev_tol, ev_known_raise)
+
+    # Exact float penalty equality rejects 1-ULP mutations and near-cap dual_update checkpoints,
+    # and strict floor rejects tolerances below stationarity_tol even when stationarity_tol == 1e-12.
+    one_ulp_pen = json.loads(json.dumps(exact_o1))
+    one_ulp_pen["penalty"] = float(np.nextafter(float(exact_o1["penalty"]), 0.0))
+    one_ulp_pen["history"][-1]["penalty"] = one_ulp_pen["penalty"]
+    with pytest.raises(ValueError, match="disagrees with"):
+        alm_adapter.validate_resume(p_exact_res, c_exactcap, one_ulp_pen)
+
+    near_cap = float(np.nextafter(1.0, np.inf))
+    c_nearcap = _controls(
+        argv=(
+            "--alm-max-outer",
+            "4",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--alm-penalty-init",
+            "1.0",
+            "--alm-penalty-scale",
+            "10.0",
+            "--alm-penalty-max",
+            repr(near_cap),
+            "--alm-trust-radius-init",
+            "0.001",
+            "--alm-trust-radius-grow",
+            "1.0001",
+            "--maxiter",
+            "10",
+        )
+    )
+    p_nc, _ = _problem(x0=(0.1, 5.0), limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    nc_bounds: list[dict] = []
+    alm_adapter.run_alm(
+        p_nc,
+        c_nearcap,
+        callbacks=alm_adapter.AlmCallbacks(
+            on_outer_boundary=lambda ckpt: nc_bounds.append(alm_adapter._owned_copy(ckpt.payload))
+        ),
+    )
+    nc_term = nc_bounds[-1]
+    assert nc_term["resume_policy"]["resume_eligible"] is False
+    nc_flipped = json.loads(json.dumps(nc_term))
+    nc_flipped["resume_policy"]["resume_eligible"] = True
+    nc_flipped["resume_policy"]["termination_reason"] = None
+    nc_flipped["resume_policy"]["penalty_cap_reached"] = False
+    nc_flipped["resume_policy"]["penalty_cap_requested"] = None
+    nc_flipped["resume_policy"]["completed_action"] = "dual_update"
+    nc_flipped["history"][-1]["action"] = "dual_update"
+    p_nc_res, _ = _problem(
+        x0=nc_term["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
+    )
+    with pytest.raises(ValueError, match="disagrees with"):
+        alm_adapter.validate_resume(p_nc_res, c_nearcap, nc_flipped)
+
+    c_small_floor = _controls(
+        argv=(
+            "--alm-max-outer",
+            "4",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--alm-penalty-init",
+            "1e11",
+            "--alm-penalty-scale",
+            "10.0",
+            "--alm-penalty-max",
+            "1e12",
+            "--alm-stationarity-tol",
+            "1e-12",
+            "--alm-trust-radius-init",
+            "0.001",
+            "--alm-trust-radius-grow",
+            "1.0001",
+            "--maxiter",
+            "10",
+        )
+    )
+    p_sf, _ = _problem(x0=(0.1, 5.0), limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    sf_bounds: list[dict] = []
+    alm_adapter.run_alm(
+        p_sf,
+        c_small_floor,
+        callbacks=alm_adapter.AlmCallbacks(
+            on_outer_boundary=lambda ckpt: sf_bounds.append(alm_adapter._owned_copy(ckpt.payload))
+        ),
+    )
+    sf_o1 = next(
+        b for b in sf_bounds if int(b["resume_policy"]["completed_outer_iterations"]) == 1
+    )
+    assert sf_o1["resume_policy"]["resume_eligible"] is True
+    p_sf_res, _ = _problem(x0=sf_o1["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    alm_adapter.validate_resume(p_sf_res, c_small_floor, sf_o1)
+    sf_below_floor = json.loads(json.dumps(sf_o1))
+    sf_below_floor["resume_policy"]["update_stationarity_tol"] = 1e-18
+    with pytest.raises(ValueError, match="below stationarity_tol"):
+        alm_adapter.validate_resume(p_sf_res, c_small_floor, sf_below_floor)
+
     # R18b Major #3 & R19 continuation-tightening path: altered update_stationarity_tol after a
     # penalty increase must fail, while a continuation-tightened stationarity tol after a stall
     # subproblem_continue stays valid when within [stationarity_tol, scheduled_tol].

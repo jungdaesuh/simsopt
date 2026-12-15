@@ -3670,16 +3670,14 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                             n_req = prev_sib_pen * pen_scale_sib
                             n_can_raise = math.isfinite(n_req) and n_req <= pen_max_sib
                             if n_act in ("subproblem_continue", "sufficient_decrease_hold"):
-                                if not math.isclose(n_pen, prev_sib_pen, rel_tol=1e-12, abs_tol=1e-12):
+                                if n_pen != prev_sib_pen:
                                     raise ValueError(
                                         f"checkpoint ALM new history[{n_idx}].penalty ({n_pen}) "
                                         f"disagrees with sibling predecessor penalty ({prev_sib_pen})"
                                     )
                             elif n_act == "dual_update":
-                                same_np = math.isclose(n_pen, prev_sib_pen, rel_tol=1e-12, abs_tol=1e-12)
-                                raised_np = n_can_raise and math.isclose(
-                                    n_pen, n_req, rel_tol=1e-12, abs_tol=1e-12
-                                )
+                                same_np = n_pen == prev_sib_pen
+                                raised_np = n_can_raise and n_pen == n_req
                                 if not (same_np or raised_np):
                                     raise ValueError(
                                         f"checkpoint ALM new history[{n_idx}].penalty ({n_pen}) "
@@ -3691,7 +3689,7 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                                         f"checkpoint ALM new history[{n_idx}] {n_act!r} from {prev_sib_pen} "
                                         f"exceeds penalty_max ({pen_max_sib}) and cannot be resumable"
                                     )
-                                if not math.isclose(n_pen, n_req, rel_tol=1e-12, abs_tol=1e-12):
+                                if n_pen != n_req:
                                     raise ValueError(
                                         f"checkpoint ALM new history[{n_idx}].penalty ({n_pen}) "
                                         f"disagrees with sibling penalty increase ({n_req})"
