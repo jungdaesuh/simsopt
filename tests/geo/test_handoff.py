@@ -2,6 +2,7 @@
 
 import copy
 import dataclasses
+import errno
 import hashlib
 import json
 import math
@@ -730,6 +731,98 @@ class HandoffTests(unittest.TestCase):
             device=_spec(),
         )
         self.assertEqual(reloaded.results_sha256, first.results_sha256)
+
+        # 6. EIO during rollback inspection (Path.is_file / Path.exists) after a
+        # second-target publish failure still restores target 1 cleanly and keeps
+        # the original packet reloadable with matching hashes.
+        changed_field, changed_boozer, changed_result = _base_objects()
+        changed_field.coils[0].current.set_dofs(
+            changed_field.coils[0].current.get_dofs() + 1.0
+        )
+        publish_eio_calls = {"count": 0}
+        rollback_started = {"active": False}
+        original_is_file = Path.is_file
+        original_exists = Path.exists
+
+        def fail_second_publish_for_eio(source, destination):
+            if Path(destination).parent == target:
+                publish_eio_calls["count"] += 1
+                if publish_eio_calls["count"] == 2:
+                    rollback_started["active"] = True
+                    raise OSError("simulated second-target publish failure")
+            return original_replace(source, destination)
+
+        def fail_exists_in_rollback(path_self):
+            if rollback_started["active"] and ".resume_packet_staging." in str(path_self):
+                raise OSError(errno.EIO, "simulated EIO on backup inspection")
+            return original_exists(path_self)
+
+        def fail_is_file_in_rollback(path_self):
+            if rollback_started["active"] and path_self.parent == target:
+                raise OSError(errno.EIO, "simulated EIO on target inspection")
+            return original_is_file(path_self)
+
+        with (
+            mock.patch.object(handoff.os, "replace", side_effect=fail_second_publish_for_eio),
+            mock.patch.object(Path, "exists", autospec=True, side_effect=fail_exists_in_rollback),
+            mock.patch.object(Path, "is_file", autospec=True, side_effect=fail_is_file_in_rollback),
+        ):
+            with self.assertRaises(OSError):
+                handoff.write_resume_packet(
+                    target,
+                    biot_savart=changed_field,
+                    boozer_surface=changed_boozer,
+                    iota=float(changed_result["iota"]),
+                    G=float(changed_result["G"]) if changed_result["G"] != 0.0 else simsoptpp.MU0,
+                    fields=updated_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+        for name in names:
+            self.assertEqual((target / name).read_bytes(), before_bytes[name], name)
+        reloaded_after_eio = handoff.load_resume_packet(
+            target / "biot_savart_opt.json",
+            target / "seed_boozer_surface.json",
+            allow_off_spec=True,
+            device=_spec(),
+        )
+        self.assertEqual(reloaded_after_eio.bs_sha256, first.bs_sha256)
+        self.assertEqual(reloaded_after_eio.results_sha256, first.results_sha256)
+
+        # 7. When a backup restore itself fails with EIO, staging/backup directory is
+        # preserved on disk so recovery data is never destroyed by cleanup.
+        first_target = target / "biot_savart_opt.json"
+        restore_fail_calls = {"publish": 0}
+
+        def fail_publish_and_restore(source, destination):
+            dst = Path(destination)
+            if dst.parent == target:
+                if ".resume_packet_staging." in str(source) and "backup_" in Path(source).name:
+                    if dst == first_target:
+                        raise OSError(errno.EIO, "simulated EIO during target-1 restore")
+                else:
+                    restore_fail_calls["publish"] += 1
+                    if restore_fail_calls["publish"] == 2:
+                        raise OSError("simulated second-target publish failure")
+            return original_replace(source, destination)
+
+        with mock.patch.object(handoff.os, "replace", side_effect=fail_publish_and_restore):
+            with self.assertRaises(OSError):
+                handoff.write_resume_packet(
+                    target,
+                    biot_savart=changed_field,
+                    boozer_surface=changed_boozer,
+                    iota=float(changed_result["iota"]),
+                    G=float(changed_result["G"]) if changed_result["G"] != 0.0 else simsoptpp.MU0,
+                    fields=updated_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+        preserved_stages = list(target.glob(".resume_packet_staging.*"))
+        self.assertEqual(len(preserved_stages), 1)
+        backup_files = list((preserved_stages[0] / "backups").glob("backup_*biot_savart_opt.json"))
+        self.assertEqual(len(backup_files), 1)
+        self.assertEqual(backup_files[0].read_bytes(), before_bytes["biot_savart_opt.json"])
 
     def test_solve_packet_surface(self):
         with tempfile.TemporaryDirectory() as name:

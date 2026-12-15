@@ -1992,13 +1992,6 @@ class _SearchStep:
                         evaluation=evaluation,
                     )
                 solve_ok = _surface_solve_ok(report)
-                if solve_ok:
-                    solve_ok = bool(
-                        math.isfinite(float(J))
-                        and np.all(
-                            np.isfinite(np.asarray(dJ, dtype=np.float64))
-                        )
-                    )
                 _record_surface_attempt(self.counters, success=solve_ok)
                 if not solve_ok:
                     return self._record_rejection(
@@ -2009,18 +2002,32 @@ class _SearchStep:
                         report=report,
                         evaluation=evaluation,
                     )
-                thresholds = {
-                    str(name): float(value)
-                    for name, value in evaluation.thresholds.items()
-                }
                 if evaluation.hard_row_values is None:
                     raise RuntimeError(
                         "penalty evaluation did not return hard row values"
                     )
+                thresholds = {
+                    str(name): float(value)
+                    for name, value in evaluation.thresholds.items()
+                }
                 hard_map = {
                     str(name): float(value)
                     for name, value in evaluation.hard_row_values.items()
                 }
+                if (
+                    not math.isfinite(float(J))
+                    or not np.all(np.isfinite(np.asarray(dJ, dtype=np.float64)))
+                    or any(not math.isfinite(value) for value in thresholds.values())
+                    or any(not math.isfinite(value) for value in hard_map.values())
+                ):
+                    return self._record_rejection(
+                        trial_x=trial_x,
+                        reason="nonfinite_evaluation",
+                        post_solve=True,
+                        counter_name="nonfinite_evaluation_rejects",
+                        report=report,
+                        evaluation=evaluation,
+                    )
                 row_values = None
 
             if self._is_alm:
@@ -3659,6 +3666,34 @@ def _initial_context(
                 validation_controls,
                 alm_payload,
             )
+            preflight_snap = problem.snapshot()
+            try:
+                preflight_raw = problem.evaluate_alm_raw(resume_x0_override)
+                if preflight_raw.rejected:
+                    raise ValueError(
+                        "alm.x does not evaluate cleanly for the resumed problem"
+                    )
+                _preflight_rows, preflight_hard = _row_dicts_from_raw(preflight_raw)
+                preflight_thresholds = {
+                    str(name): float(val)
+                    for name, val in preflight_raw.thresholds.items()
+                }
+                preflight_hw_ok = _alm_search_hardware_ok(
+                    preflight_hard, preflight_thresholds, row_names
+                )
+                preflight_action = _decide_hardware_search_action(
+                    str(args.hardware_search_mode),
+                    hardware_ok=preflight_hw_ok,
+                    accepted_iterations=int(counters["accepted_iterations"]),
+                    gate_scale=_POSITIVE_SCALE_SINGLE_SURFACE,
+                    previous_objective=resumed_J,
+                )
+                if preflight_action.reject:
+                    raise ValueError(
+                        "alm.x violates the active hardware-search policy for the resumed run"
+                    )
+            finally:
+                problem.restore(preflight_snap)
             resumed_snapshot = problem.snapshot()
             resumed_rows = None
             accepted_thresholds = {}
@@ -3706,6 +3741,21 @@ def _initial_context(
             raise ValueError("the built problem has no initial evaluation")
         if fresh_evaluation.hard_row_values is None:
             raise RuntimeError("the initial evaluation did not record hard row values")
+        if (
+            not math.isfinite(float(fresh_evaluation.value))
+            or not np.all(
+                np.isfinite(np.asarray(fresh_evaluation.grad, dtype=np.float64))
+            )
+            or any(
+                not math.isfinite(float(value))
+                for value in fresh_evaluation.hard_row_values.values()
+            )
+            or any(
+                not math.isfinite(float(value))
+                for value in fresh_evaluation.thresholds.values()
+            )
+        ):
+            raise ValueError("the initial evaluation is not finite")
         resumed_rows = (
             None,
             {
@@ -4111,6 +4161,23 @@ def _run_penalty(context: _RunContext) -> int:
         ):
             optimizer_success = False
             termination_message = "surface_solve_failed: every trial failed the surface solve"
+        elif (
+            int(context.counters["nonfinite_evaluation_rejects"]) > 0
+            and int(context.counters["accepted_iterations"]) == 0
+            and (
+                int(context.counters["nonfinite_evaluation_rejects"])
+                >= int(context.counters["surface_solve_successes"])
+                or (
+                    not optimizer_success
+                    and int(context.counters["nonfinite_evaluation_rejects"])
+                    >= max(int(context.counters["surface_solve_successes"]) - 1, 1)
+                )
+            )
+        ):
+            optimizer_success = False
+            termination_message = (
+                "nonfinite_evaluation: every solved trial produced non-finite values"
+            )
         if int(context.counters["accepted_iterations"]) == 0:
             context.accepted_x = search.accepted_x.copy()
             context.accepted_snapshot = search.accepted_snapshot

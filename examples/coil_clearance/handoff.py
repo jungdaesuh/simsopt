@@ -847,25 +847,25 @@ def _publish_and_verify(
     except BaseException:
         for target in reversed(list(temporary)):
             backup = backups.get(target)
-            if backup is not None and backup.exists():
+            if backup is not None:
                 try:
-                    if target.is_file() and target.read_bytes() == backup.read_bytes():
-                        continue
-                except OSError:
-                    pass
-                try:
+                    try:
+                        if target.is_file() and target.read_bytes() == backup.read_bytes():
+                            continue
+                    except OSError:
+                        pass
                     os.replace(backup, target)
-                except OSError:
+                except BaseException:
                     unrecovered.append(target)
             else:
                 try:
                     target.unlink(missing_ok=True)
-                except OSError:
+                except BaseException:
                     unrecovered.append(target)
         for temp in temporary.values():
             try:
                 temp.unlink(missing_ok=True)
-            except OSError:
+            except BaseException:
                 pass
         raise
 

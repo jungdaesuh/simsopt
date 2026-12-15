@@ -3519,50 +3519,25 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertFalse((init_output / "final_packet").exists())
 
     def test_chain_smoke_five_penalty_steps(self):
-        def bounded_line_search_minimize(
-            fun,
-            x0,
-            *,
-            jac,
-            method,
-            bounds=None,
-            callback=None,
-            options=None,
-        ):
-            # Cap line-search trials so this real-scipy smoke stays well under
-            # the shared-machine time budget while exercising the full chain.
-            bounded_options = dict(options)
-            bounded_options["maxls"] = 16
-            return scipy_minimize(
-                fun,
-                x0,
-                jac=jac,
-                method=method,
-                bounds=bounds,
-                callback=callback,
-                options=bounded_options,
-            )
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run_output = root / "five_steps"
             start = time.perf_counter()
-            with mock.patch.object(
-                rss, "minimize", side_effect=bounded_line_search_minimize
-            ):
-                rc = rss.main(
-                    self._build_argv(
-                        run_output,
-                        extra=[
-                            "--maxiter",
-                            "5",
-                            "--hardware-search-mode",
-                            "warn",
-                            "--single-stage-qs-weight",
-                            "1.0",
-                        ],
-                    )
+            rc = rss.main(
+                self._build_argv(
+                    run_output,
+                    extra=[
+                        "--maxiter",
+                        "5",
+                        "--hardware-search-mode",
+                        "warn",
+                        "--single-stage-qs-weight",
+                        "1.0",
+                        "--penalty-max-step-displacement-mm",
+                        "20.0",
+                    ],
                 )
+            )
             run_seconds = time.perf_counter() - start
             self.assertLess(run_seconds, 30.0)
             self.assertEqual(rc, 0)
@@ -3574,9 +3549,8 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertTrue(
                 (run_output / "final_packet" / "biot_savart_opt.json").is_file()
             )
-            self.assertGreaterEqual(results["SEARCH_STEP_SURFACE_SOLVE_ATTEMPTS"], 1)
-            self.assertGreaterEqual(results["SEARCH_STEP_IT"], 1)
-            self.assertLessEqual(results["SEARCH_STEP_IT"], 5)
+            self.assertGreaterEqual(results["SEARCH_STEP_SURFACE_SOLVE_ATTEMPTS"], 5)
+            self.assertEqual(results["SEARCH_STEP_IT"], 5)
 
     def test_chain_smoke_point_cloud_backend_two_steps(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3624,6 +3598,7 @@ class SingleStageDriverTests(unittest.TestCase):
             self.assertIn(
                 "HARDWARE_KEEPOUT_PROXY_MIN_CLEARANCE_BY_GROUP_M", results
             )
+            self.assertEqual(results["SEARCH_STEP_IT"], 2)
 
     def test_chain_smoke_sdf_backend_two_steps(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -4202,6 +4177,174 @@ class SingleStageDriverTests(unittest.TestCase):
                             )
                         )
                     self.assertEqual(trace_path.read_bytes(), before_bytes)
+
+            # 7th refusal case: under --hardware-search-mode hard, shifting both
+            # alm.x and accepted_incumbent.x identically (zero distance) to a
+            # high-curvature state must refuse during preflight BEFORE opening trace.
+            hard_dir = Path(directory) / "alm_refuse_hard_policy"
+            hard_extra = [
+                "--constraint-method",
+                "alm",
+                "--length-weight",
+                "0",
+                "--hardware-search-mode",
+                "hard",
+                "--alm-max-outer-iters",
+                "4",
+                "--alm-inner-chunk-maxiter",
+                "1",
+                "--maxiter",
+                "20",
+                "--curvature-threshold",
+                "15.0",
+                "--single-stage-qs-weight",
+                "1.0",
+            ]
+            hard_calls = {"count": 0}
+
+            def stop_hard_boundary(out_path, checkpoint):
+                path = original_write(out_path, checkpoint)
+                hard_calls["count"] += 1
+                if hard_calls["count"] == 2:
+                    raise OSError("stop hard run at resumable boundary 1")
+                return path
+
+            with mock.patch.object(
+                alm_adapter, "write_alm_partial_state", side_effect=stop_hard_boundary
+            ):
+                with self.assertRaises(OSError):
+                    rss.main(self._build_argv(hard_dir, extra=hard_extra))
+            hard_trace_path = hard_dir / "evaluation_trace.jsonl"
+            hard_ckpt_path = hard_dir / "solver_state_checkpoint.json"
+            hard_ckpt = json.loads(hard_ckpt_path.read_text(encoding="utf-8"))
+            self.assertIs(hard_ckpt["alm"]["resume_policy"]["resume_eligible"], True)
+            self.assertIsNone(hard_ckpt["alm"]["resume_policy"]["termination_reason"])
+            hard_lines = hard_trace_path.read_text(encoding="utf-8").splitlines()
+            hard_sentinel = json.loads(hard_lines[-1])
+            hard_sentinel["index"] = len(hard_lines)
+            hard_sentinel["sentinel"] = "must_survive_hard_policy_refusal"
+            hard_trace_path.write_text(
+                "\n".join(hard_lines + [json.dumps(hard_sentinel)]) + "\n",
+                encoding="utf-8",
+            )
+            hard_before_bytes = hard_trace_path.read_bytes()
+            with self.subTest(case="hardware_search_policy"):
+                bad_hard_ckpt = copy.deepcopy(hard_ckpt)
+                bad_hard_ckpt["alm"]["x"][8] = 0.135
+                bad_hard_ckpt["accepted_incumbent"]["x"][8] = 0.135
+                hard_ckpt_path.write_text(
+                    json.dumps(bad_hard_ckpt, indent=2), encoding="utf-8"
+                )
+                with self.assertRaisesRegex(ValueError, "hardware-search policy"):
+                    rss.main(
+                        self._build_argv(
+                            hard_dir,
+                            extra=hard_extra
+                            + ["--resume-solver-checkpoint", str(hard_ckpt_path)],
+                        )
+                    )
+                self.assertEqual(hard_trace_path.read_bytes(), hard_before_bytes)
+
+    def test_fresh_run_rejects_nonfinite_initial_evaluation_without_writing_checkpoint(self):
+        """M4 blocker: fresh run with non-finite initial hard row refuses and writes no checkpoint."""
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "nonfinite_init"
+            original_hard_rows = sso.SingleStageProblem._hard_row_values
+
+            def nan_hard_rows(problem_self, thresholds):
+                rows = np.array(
+                    original_hard_rows(problem_self, thresholds),
+                    dtype=np.float64,
+                    copy=True,
+                )
+                rows[0] = float("nan")
+                return rows
+
+            with mock.patch.object(
+                sso.SingleStageProblem, "_hard_row_values", autospec=True, side_effect=nan_hard_rows
+            ):
+                with self.assertRaisesRegex(ValueError, "initial evaluation is not finite"):
+                    rss.main(
+                        self._build_argv(
+                            out_dir,
+                            extra=["--maxiter", "0", "--hardware-search-mode", "warn"],
+                        )
+                    )
+            self.assertFalse((out_dir / "solver_state_checkpoint.json").exists())
+            self.assertFalse((out_dir / "results.json").exists())
+
+    def test_penalty_nonfinite_trial_hard_rows_reports_nonfinite_diagnostics(self):
+        """M4 major: penalty trials with solved surface + non-finite hard rows record nonfinite_evaluation."""
+        with tempfile.TemporaryDirectory() as directory:
+            out_dir = Path(directory) / "nonfinite_penalty_trials"
+            original_hard_rows = sso.SingleStageProblem._hard_row_values
+            call_count = {"n": 0}
+
+            def nan_after_initial(problem_self, thresholds):
+                call_count["n"] += 1
+                rows = np.array(
+                    original_hard_rows(problem_self, thresholds),
+                    dtype=np.float64,
+                    copy=True,
+                )
+                if call_count["n"] > 1:
+                    rows[0] = float("nan")
+                return rows
+
+            with mock.patch.object(
+                sso.SingleStageProblem,
+                "_hard_row_values",
+                autospec=True,
+                side_effect=nan_after_initial,
+            ):
+                rc = rss.main(
+                    self._build_argv(
+                        out_dir,
+                        extra=[
+                            "--maxiter",
+                            "2",
+                            "--hardware-search-mode",
+                            "warn",
+                            "--single-stage-qs-weight",
+                            "1.0",
+                        ],
+                    )
+                )
+            self.assertEqual(rc, 0)
+            results = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertIs(results["OPTIMIZER_SUCCESS"], False)
+            self.assertEqual(results["SEARCH_STEP_IT"], 0)
+            self.assertGreater(results["SEARCH_STEP_SURFACE_SOLVE_SUCCESSES"], 0)
+            self.assertGreater(results["SEARCH_STEP_NONFINITE_EVALUATION_REJECTS"], 0)
+            self.assertIn("nonfinite_evaluation", results["TERMINATION_MESSAGE"])
+            self.assertNotIn("surface_solve_failed", results["TERMINATION_MESSAGE"])
+            trace_rows = [
+                json.loads(line)
+                for line in (out_dir / "evaluation_trace.jsonl")
+                .read_text(encoding="utf-8")
+                .splitlines()
+                if line.strip()
+            ]
+            self.assertTrue(trace_rows)
+            trace_solve_ok = sum(
+                1 for row in trace_rows if row.get("surface_solve_success") is True
+            )
+            trace_nonfinite = sum(
+                1
+                for row in trace_rows
+                if row.get("rejection_reason") == "nonfinite_evaluation"
+            )
+            trace_solve_rejects = sum(
+                1 for row in trace_rows if row.get("rejection_reason") == "surface_solve"
+            )
+            self.assertEqual(results["SEARCH_STEP_SURFACE_SOLVE_SUCCESSES"], trace_solve_ok)
+            self.assertEqual(
+                results["SEARCH_STEP_NONFINITE_EVALUATION_REJECTS"], trace_nonfinite
+            )
+            self.assertEqual(
+                results["SEARCH_STEP_SURFACE_SOLVE_REJECTS"], trace_solve_rejects
+            )
+            self.assertEqual(trace_nonfinite, trace_solve_ok)
 
     def test_two_file_crash_window_recovery_and_second_relocated_restart(self):
         """Blocker 3 & Major 5: crash between solver_state_checkpoint and alm_state.partial,
