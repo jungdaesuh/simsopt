@@ -2014,18 +2014,18 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     )
     overcap_term = cap_bounds[-1]
     assert overcap_term["resume_policy"]["resume_eligible"] is False
-    overcap_resurrect = json.loads(json.dumps(overcap_term))
-    overcap_resurrect["resume_policy"]["resume_eligible"] = True
-    overcap_resurrect["resume_policy"]["termination_reason"] = None
-    overcap_resurrect["resume_policy"]["penalty_cap_reached"] = False
-    overcap_resurrect["resume_policy"]["penalty_cap_requested"] = None
-    overcap_resurrect["resume_policy"]["completed_action"] = "penalty_increase"
-    overcap_resurrect["history"][-1]["action"] = "penalty_increase"
+    overcap_flipped = json.loads(json.dumps(overcap_term))
+    overcap_flipped["resume_policy"]["resume_eligible"] = True
+    overcap_flipped["resume_policy"]["termination_reason"] = None
+    overcap_flipped["resume_policy"]["penalty_cap_reached"] = False
+    overcap_flipped["resume_policy"]["penalty_cap_requested"] = None
+    overcap_flipped["resume_policy"]["completed_action"] = "penalty_increase"
+    overcap_flipped["history"][-1]["action"] = "penalty_increase"
     p_cap1_res, _ = _problem(
         x0=overcap_term["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
     )
     with pytest.raises(ValueError, match="exceed penalty_max"):
-        alm_adapter.validate_resume(p_cap1_res, c_overcap, overcap_resurrect)
+        alm_adapter.validate_resume(p_cap1_res, c_overcap, overcap_flipped)
 
     # R18b Major #2: evicted-outer history starting at outer 2 with unreachable penalty (20 vs {1, 10}) fails.
     evicted_o2 = json.loads(json.dumps(pay513))
@@ -2039,13 +2039,78 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     with pytest.raises(ValueError, match="not reachable from penalty_init"):
         alm_adapter.validate_resume(p513_res, c513, evicted_o2)
 
-    # R18b Major #3: altered update_stationarity_tol after a penalty increase must fail.
+    # R18b Major #3 & R19 continuation-tightening path: altered update_stationarity_tol after a
+    # penalty increase must fail, while a continuation-tightened stationarity tol after a stall
+    # subproblem_continue stays valid when within [stationarity_tol, scheduled_tol].
     bad_tol_pay = json.loads(json.dumps(pen_pay))
     bad_tol_pay["resume_policy"]["update_stationarity_tol"] = (
         float(pen_pay["resume_policy"]["update_stationarity_tol"]) * 10.0
     )
     with pytest.raises(ValueError, match="update tolerances"):
         alm_adapter.validate_resume(p_pen_res, c_pen, bad_tol_pay)
+
+    # Stall subproblem_continue BEFORE a penalty-raising dual_update still resets tolerances.
+    base_last = json.loads(json.dumps(base_payload["history"][-1]))
+    assert float(base_payload["penalty"]) > float(controls.penalty_init)
+    stall_reset_pay = json.loads(json.dumps(base_payload))
+    stall_before_raise = json.loads(json.dumps(base_last))
+    stall_before_raise["action"] = "subproblem_continue"
+    stall_before_raise["meaningful_progress"] = False
+    stall_before_raise["inner_iterations"] = 0
+    stall_before_raise["inner_attempts"] = 1
+    stall_before_raise["penalty"] = float(base_payload["resume_policy"]["sufficient_decrease_penalty"])
+    stall_reset_pay["history"] = [stall_before_raise, base_last]
+    stall_reset_pay["resume_policy"]["total_inner_iterations"] = int(
+        base_last["inner_iterations"]
+    )
+    stall_reset_pay["resume_policy"]["update_stationarity_tol"] = (
+        float(base_payload["resume_policy"]["update_stationarity_tol"]) * 0.5
+    )
+    with pytest.raises(ValueError, match="update tolerances"):
+        alm_adapter.validate_resume(res_problem, controls, stall_reset_pay)
+
+    # Stall subproblem_continue with NO subsequent penalty raise keeps continuation-tightened tol
+    # inside [stationarity_tol, scheduled_tol] while rejecting values above scheduled_tol.
+    c_noraise = _controls(argv=("--alm-max-outer", "3", "--maxiter", "5"))
+    p_noraise, _ = _problem(x0=(0.1, 0.2), base_bounds=((0.0, 5.0), (-5.0, 5.0)))
+    noraise_saved: list[dict] = []
+    alm_adapter.run_alm(
+        p_noraise,
+        c_noraise,
+        callbacks=alm_adapter.AlmCallbacks(
+            on_outer_boundary=lambda ckpt: noraise_saved.append(
+                alm_adapter._owned_copy(ckpt.payload)
+            )
+        ),
+    )
+    noraise_o1 = next(
+        p for p in noraise_saved if int(p["resume_policy"]["completed_outer_iterations"]) == 1
+    )
+    assert noraise_o1["resume_policy"]["completed_action"] == "dual_update"
+    assert float(noraise_o1["penalty"]) == float(c_noraise.penalty_init)
+    assert float(noraise_o1["resume_policy"]["update_stationarity_tol"]) > (
+        float(c_noraise.stationarity_tol) * 4.0
+    )
+    p_noraise_res, _ = _problem(x0=noraise_o1["x"], base_bounds=((0.0, 5.0), (-5.0, 5.0)))
+    stall_tight_pay = json.loads(json.dumps(noraise_o1))
+    nr_last = json.loads(json.dumps(noraise_o1["history"][-1]))
+    stall_cont = json.loads(json.dumps(nr_last))
+    stall_cont["action"] = "subproblem_continue"
+    stall_cont["meaningful_progress"] = False
+    stall_cont["inner_iterations"] = 0
+    stall_cont["inner_attempts"] = 1
+    stall_cont["penalty"] = float(noraise_o1["penalty"])
+    stall_tight_pay["history"] = [stall_cont, nr_last]
+    stall_tight_pay["resume_policy"]["update_stationarity_tol"] = (
+        float(noraise_o1["resume_policy"]["update_stationarity_tol"]) * 0.5
+    )
+    alm_adapter.validate_resume(p_noraise_res, c_noraise, stall_tight_pay)
+    stall_above_pay = json.loads(json.dumps(stall_tight_pay))
+    stall_above_pay["resume_policy"]["update_stationarity_tol"] = (
+        float(noraise_o1["resume_policy"]["update_stationarity_tol"]) * 2.0
+    )
+    with pytest.raises(ValueError, match="continuation-tightened range"):
+        alm_adapter.validate_resume(p_noraise_res, c_noraise, stall_above_pay)
 
     bad_pen_pair = json.loads(json.dumps(pen_pay))
     bad_pen_pair["penalty"] = float(pen_pay["penalty"]) * 2.0

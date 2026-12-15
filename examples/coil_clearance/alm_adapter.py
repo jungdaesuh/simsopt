@@ -2062,35 +2062,52 @@ def _validate_resume_loop_limits(
             if last_raise_idx is not None or starts_at_outer1:
                 start_idx = 0 if last_raise_idx is None else last_raise_idx + 1
                 exp_f, exp_s = float(base_ftol), float(base_stol)
+                had_stall_continue = last_raise_idx is None and max_evicted > 0
                 for entry in parsed_resume.history[start_idx:]:
                     if entry["action"] == "dual_update":
                         exp_f = max(exp_f / pen_scale_f, float(settings.feasibility_tol))
                         exp_s = max(exp_s / pen_scale_f, float(settings.stationarity_tol))
-                if not (
-                    math.isclose(cur_ftol, exp_f, rel_tol=1e-12, abs_tol=1e-12)
-                    and math.isclose(cur_stol, exp_s, rel_tol=1e-12, abs_tol=1e-12)
-                ):
+                    elif (
+                        entry["action"] == "subproblem_continue"
+                        and not entry["meaningful_progress"]
+                    ):
+                        had_stall_continue = True
+                if not math.isclose(cur_ftol, exp_f, rel_tol=1e-12, abs_tol=1e-12):
+                    raise ValueError(
+                        f"resume update_feasibility_tol ({cur_ftol}) disagrees with "
+                        f"scheduled tolerance ({exp_f})"
+                    )
+                if had_stall_continue:
+                    min_s = float(settings.stationarity_tol)
+                    if cur_stol < min_s - 1e-12 or cur_stol > exp_s + 1e-12:
+                        raise ValueError(
+                            f"resume update_stationarity_tol ({cur_stol}) lies outside "
+                            f"continuation-tightened range [{min_s}, {exp_s}]"
+                        )
+                elif not math.isclose(cur_stol, exp_s, rel_tol=1e-12, abs_tol=1e-12):
                     raise ValueError(
                         f"resume update tolerances ({cur_ftol}, {cur_stol}) disagree with "
                         f"scheduled tolerances ({exp_f}, {exp_s})"
                     )
             else:
                 # Last penalty raise occurred before history[0]; count visible post-history[0] dual updates
-                # and verify (cur_ftol, cur_stol) is reachable via d in [vis_duals, completed_outer].
+                # and verify cur_ftol is reachable via d in [vis_duals, completed_outer] while cur_stol
+                # lies within [settings.stationarity_tol, cand_s] (allowing evicted stall-continue tightening).
                 vis_duals = sum(
                     1 for entry in parsed_resume.history if entry["action"] == "dual_update"
                 )
                 tol_reachable = False
                 cand_f, cand_s = float(base_ftol), float(base_stol)
+                min_s = float(settings.stationarity_tol)
                 for d_step in range(int(snapshot.completed_outer_iterations) + 1):
                     if d_step >= vis_duals and (
                         math.isclose(cur_ftol, cand_f, rel_tol=1e-12, abs_tol=1e-12)
-                        and math.isclose(cur_stol, cand_s, rel_tol=1e-12, abs_tol=1e-12)
+                        and min_s - 1e-12 <= cur_stol <= cand_s + 1e-12
                     ):
                         tol_reachable = True
                         break
                     next_f = max(cand_f / pen_scale_f, float(settings.feasibility_tol))
-                    next_s = max(cand_s / pen_scale_f, float(settings.stationarity_tol))
+                    next_s = max(cand_s / pen_scale_f, min_s)
                     if d_step >= vis_duals and next_f == cand_f and next_s == cand_s:
                         break
                     cand_f, cand_s = next_f, next_s
