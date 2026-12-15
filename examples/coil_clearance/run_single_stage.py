@@ -3667,7 +3667,8 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                                 n_entry.get("penalty"),
                             )
                             n_act = str(n_entry.get("action"))
-                            n_raised = min(pen_max_sib, prev_sib_pen * pen_scale_sib)
+                            n_req = prev_sib_pen * pen_scale_sib
+                            n_can_raise = math.isfinite(n_req) and n_req <= pen_max_sib
                             if n_act in ("subproblem_continue", "sufficient_decrease_hold"):
                                 if not math.isclose(n_pen, prev_sib_pen, rel_tol=1e-12, abs_tol=1e-12):
                                     raise ValueError(
@@ -3675,19 +3676,25 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                                         f"disagrees with sibling predecessor penalty ({prev_sib_pen})"
                                     )
                             elif n_act == "dual_update":
-                                if not (
-                                    math.isclose(n_pen, prev_sib_pen, rel_tol=1e-12, abs_tol=1e-12)
-                                    or math.isclose(n_pen, n_raised, rel_tol=1e-12, abs_tol=1e-12)
-                                ):
+                                same_np = math.isclose(n_pen, prev_sib_pen, rel_tol=1e-12, abs_tol=1e-12)
+                                raised_np = n_can_raise and math.isclose(
+                                    n_pen, n_req, rel_tol=1e-12, abs_tol=1e-12
+                                )
+                                if not (same_np or raised_np):
                                     raise ValueError(
                                         f"checkpoint ALM new history[{n_idx}].penalty ({n_pen}) "
-                                        f"disagrees with sibling dual_update transition from {prev_sib_pen}"
+                                        f"disagrees with non-terminal sibling dual_update transition from {prev_sib_pen}"
                                     )
                             else:
-                                if not math.isclose(n_pen, n_raised, rel_tol=1e-12, abs_tol=1e-12):
+                                if not n_can_raise:
+                                    raise ValueError(
+                                        f"checkpoint ALM new history[{n_idx}] {n_act!r} from {prev_sib_pen} "
+                                        f"exceeds penalty_max ({pen_max_sib}) and cannot be resumable"
+                                    )
+                                if not math.isclose(n_pen, n_req, rel_tol=1e-12, abs_tol=1e-12):
                                     raise ValueError(
                                         f"checkpoint ALM new history[{n_idx}].penalty ({n_pen}) "
-                                        f"disagrees with sibling penalty increase ({n_raised})"
+                                        f"disagrees with sibling penalty increase ({n_req})"
                                     )
                             prev_sib_pen = n_pen
                         earlier_new_has_dual = any(

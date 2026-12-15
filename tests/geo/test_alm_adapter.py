@@ -1972,8 +1972,80 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     trunc_mult = json.loads(json.dumps(pay513))
     trunc_mult["multipliers"] = [10.0]
     trunc_mult["resume_policy"]["sufficient_decrease_multipliers"] = [10.0]
+    p513_raw = p513_res.evaluate(np.array(pay513["x"], dtype=np.float64))
+    p513_hard_norm = float(p513_raw.hard_values[0]) / float(pay513["constraint_scales"][0])
+    p513_sd_pen = float(pay513["resume_policy"]["sufficient_decrease_penalty"])
+    trunc_mult["resume_policy"]["sufficient_decrease_measure"] = float(
+        abs(max(p513_hard_norm, -10.0 / p513_sd_pen))
+    )
     with pytest.raises(ValueError, match="no earlier history entry performed a dual_update"):
         alm_adapter.validate_resume(p513_res, c513, trunc_mult)
+
+    # R18b Major #1: over-cap penalty increase (penalty=1, scale=10, cap=5) must NOT be resumable,
+    # while exact-cap increase (penalty=1, scale=10, cap=10) remains resumable!
+    c_overcap = _controls(
+        argv=(
+            "--alm-max-outer",
+            "4",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--alm-penalty-init",
+            "1.0",
+            "--alm-penalty-scale",
+            "10.0",
+            "--alm-penalty-max",
+            "5.0",
+            "--alm-trust-radius-init",
+            "0.001",
+            "--alm-trust-radius-grow",
+            "1.0001",
+            "--maxiter",
+            "10",
+        )
+    )
+    p_cap1, _ = _problem(x0=(0.1, 5.0), limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+    cap_bounds: list[dict] = []
+    alm_adapter.run_alm(
+        p_cap1,
+        c_overcap,
+        callbacks=alm_adapter.AlmCallbacks(
+            on_outer_boundary=lambda ckpt: cap_bounds.append(alm_adapter._owned_copy(ckpt.payload))
+        ),
+    )
+    overcap_term = cap_bounds[-1]
+    assert overcap_term["resume_policy"]["resume_eligible"] is False
+    overcap_resurrect = json.loads(json.dumps(overcap_term))
+    overcap_resurrect["resume_policy"]["resume_eligible"] = True
+    overcap_resurrect["resume_policy"]["termination_reason"] = None
+    overcap_resurrect["resume_policy"]["penalty_cap_reached"] = False
+    overcap_resurrect["resume_policy"]["penalty_cap_requested"] = None
+    overcap_resurrect["resume_policy"]["completed_action"] = "penalty_increase"
+    overcap_resurrect["history"][-1]["action"] = "penalty_increase"
+    p_cap1_res, _ = _problem(
+        x0=overcap_term["x"], limit=10.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
+    )
+    with pytest.raises(ValueError, match="exceed penalty_max"):
+        alm_adapter.validate_resume(p_cap1_res, c_overcap, overcap_resurrect)
+
+    # R18b Major #2: evicted-outer history starting at outer 2 with unreachable penalty (20 vs {1, 10}) fails.
+    evicted_o2 = json.loads(json.dumps(pay513))
+    for entry in evicted_o2["history"]:
+        entry["outer_iteration"] = 2
+        entry["penalty"] = 20.0
+    evicted_o2["history"][-1]["penalty"] = 200.0
+    evicted_o2["penalty"] = 200.0
+    evicted_o2["resume_policy"]["completed_outer_iterations"] = 2
+    evicted_o2["resume_policy"]["sufficient_decrease_penalty"] = 20.0
+    with pytest.raises(ValueError, match="not reachable from penalty_init"):
+        alm_adapter.validate_resume(p513_res, c513, evicted_o2)
+
+    # R18b Major #3: altered update_stationarity_tol after a penalty increase must fail.
+    bad_tol_pay = json.loads(json.dumps(pen_pay))
+    bad_tol_pay["resume_policy"]["update_stationarity_tol"] = (
+        float(pen_pay["resume_policy"]["update_stationarity_tol"]) * 10.0
+    )
+    with pytest.raises(ValueError, match="update tolerances"):
+        alm_adapter.validate_resume(p_pen_res, c_pen, bad_tol_pay)
 
     bad_pen_pair = json.loads(json.dumps(pen_pay))
     bad_pen_pair["penalty"] = float(pen_pay["penalty"]) * 2.0

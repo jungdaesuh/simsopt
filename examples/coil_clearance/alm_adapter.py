@@ -1793,6 +1793,10 @@ def _validate_resume_loop_limits(
             "resume ALM sufficient_decrease_penalty",
         )
         if enforce_resumable:
+            if snapshot.penalty_cap_reached or snapshot.penalty_cap_requested is not None:
+                raise ValueError(
+                    "resumable ALM checkpoint cannot carry penalty_cap_reached or penalty_cap_requested"
+                )
             sd_mult_arr = np.asarray(snapshot.sufficient_decrease_multipliers, dtype=np.float64).reshape(-1)
             cur_mult_arr = np.asarray(snapshot.multipliers, dtype=np.float64).reshape(-1)
             sd_pen = float(snapshot.sufficient_decrease_penalty)
@@ -1801,7 +1805,8 @@ def _validate_resume_loop_limits(
                 raise ValueError(
                     "resume ALM sufficient_decrease_penalty exceeds current ALM penalty"
                 )
-            raised_pen = min(float(settings.penalty_max), sd_pen * float(settings.penalty_scale))
+            requested_pen = sd_pen * float(settings.penalty_scale)
+            can_raise = math.isfinite(requested_pen) and requested_pen <= float(settings.penalty_max)
             if snapshot.completed_action == "sufficient_decrease_hold":
                 if not np.array_equal(sd_mult_arr, cur_mult_arr):
                     raise ValueError(
@@ -1817,19 +1822,25 @@ def _validate_resume_loop_limits(
                         f"resume sufficient_decrease_multipliers must equal multipliers on "
                         f"{snapshot.completed_action!r}"
                     )
-                if not math.isclose(cur_pen, raised_pen, rel_tol=1e-12, abs_tol=1e-12):
+                if not can_raise:
+                    raise ValueError(
+                        f"resumable {snapshot.completed_action!r} from penalty {sd_pen} would "
+                        f"exceed penalty_max ({settings.penalty_max}) and must be terminal"
+                    )
+                if not math.isclose(cur_pen, requested_pen, rel_tol=1e-12, abs_tol=1e-12):
                     raise ValueError(
                         f"resume penalty ({cur_pen}) disagrees with penalty increase from "
                         f"sufficient_decrease_penalty ({sd_pen})"
                     )
             elif snapshot.completed_action == "dual_update":
-                if not (
-                    math.isclose(cur_pen, sd_pen, rel_tol=1e-12, abs_tol=1e-12)
-                    or math.isclose(cur_pen, raised_pen, rel_tol=1e-12, abs_tol=1e-12)
-                ):
+                same_pen = math.isclose(cur_pen, sd_pen, rel_tol=1e-12, abs_tol=1e-12)
+                raised_ok = can_raise and math.isclose(
+                    cur_pen, requested_pen, rel_tol=1e-12, abs_tol=1e-12
+                )
+                if not (same_pen or raised_ok):
                     raise ValueError(
-                        f"resume penalty ({cur_pen}) disagrees with dual_update transition "
-                        f"from sufficient_decrease_penalty ({sd_pen})"
+                        f"resume penalty ({cur_pen}) disagrees with non-terminal dual_update "
+                        f"transition from sufficient_decrease_penalty ({sd_pen})"
                     )
     if int(snapshot.completed_outer_iterations) == 0 and enforce_resumable:
         if snapshot.best_feasible is not None:
@@ -1937,13 +1948,44 @@ def _validate_resume_loop_limits(
         # Validate exact penalty progression across history and predecessor consistency.
         # Evicted same-outer-1 subproblem_continue entries cannot change penalty or multipliers,
         # so whenever first_outer == 1 the pre-history penalty is penalty_init and multipliers are 0.
+        # When first_outer > 1, history[0].penalty must still be reachable from penalty_init * penalty_scale**k.
         starts_at_outer1 = first_outer == 1
+        pen_scale_f = float(settings.penalty_scale)
+        pen_max_f = float(settings.penalty_max)
+        if not starts_at_outer1:
+            first_pen = float(parsed_resume.history[0]["penalty"])
+            first_act = str(parsed_resume.history[0]["action"])
+            min_raises = 1 if first_act in _PENALTY_ONLY_ACTIONS else 0
+            max_raises = (
+                first_outer - 1
+                if first_act in ("subproblem_continue", "sufficient_decrease_hold")
+                else first_outer
+            )
+            reachable = False
+            cand_pen = float(settings.penalty_init)
+            for k_raises in range(max_raises + 1):
+                if not math.isfinite(cand_pen) or cand_pen > pen_max_f:
+                    break
+                if k_raises >= min_raises and math.isclose(
+                    first_pen, cand_pen, rel_tol=1e-12, abs_tol=1e-12
+                ):
+                    reachable = True
+                    break
+                cand_pen *= pen_scale_f
+            if not reachable:
+                raise ValueError(
+                    f"resume history[0].penalty ({first_pen}) is not reachable from "
+                    f"penalty_init ({settings.penalty_init}) with penalty_scale ({pen_scale_f})"
+                )
         prev_pen: float | None = float(settings.penalty_init) if starts_at_outer1 else None
         for idx, entry in enumerate(parsed_resume.history):
             entry_pen = float(entry["penalty"])
+            is_last_hist = idx + 1 == len(parsed_resume.history)
+            allow_cap_clamp = (not enforce_resumable) and is_last_hist
             if prev_pen is not None:
                 act = str(entry["action"])
-                raised = min(float(settings.penalty_max), prev_pen * float(settings.penalty_scale))
+                req_pen = prev_pen * pen_scale_f
+                non_term_raise = math.isfinite(req_pen) and req_pen <= pen_max_f
                 if act in ("subproblem_continue", "sufficient_decrease_hold"):
                     if not math.isclose(entry_pen, prev_pen, rel_tol=1e-12, abs_tol=1e-12):
                         raise ValueError(
@@ -1951,16 +1993,33 @@ def _validate_resume_loop_limits(
                             f"predecessor penalty ({prev_pen}) on {act!r}"
                         )
                 elif act in _PENALTY_ONLY_ACTIONS:
-                    if not math.isclose(entry_pen, raised, rel_tol=1e-12, abs_tol=1e-12):
-                        raise ValueError(
-                            f"resume history[{idx}].penalty ({entry_pen}) disagrees with "
-                            f"penalty increase ({raised}) from {prev_pen} on {act!r}"
-                        )
+                    if not allow_cap_clamp:
+                        if not non_term_raise:
+                            raise ValueError(
+                                f"resume history[{idx}] {act!r} from {prev_pen} exceeds "
+                                f"penalty_max ({pen_max_f}) and cannot be non-terminal"
+                            )
+                        if not math.isclose(entry_pen, req_pen, rel_tol=1e-12, abs_tol=1e-12):
+                            raise ValueError(
+                                f"resume history[{idx}].penalty ({entry_pen}) disagrees with "
+                                f"penalty increase ({req_pen}) from {prev_pen} on {act!r}"
+                            )
+                    else:
+                        clamped = min(pen_max_f, req_pen) if math.isfinite(req_pen) else prev_pen
+                        if not math.isclose(entry_pen, clamped, rel_tol=1e-12, abs_tol=1e-12):
+                            raise ValueError(
+                                f"resume history[{idx}].penalty ({entry_pen}) disagrees with "
+                                f"terminal penalty update ({clamped}) from {prev_pen} on {act!r}"
+                            )
                 elif act == "dual_update":
-                    if not (
-                        math.isclose(entry_pen, prev_pen, rel_tol=1e-12, abs_tol=1e-12)
-                        or math.isclose(entry_pen, raised, rel_tol=1e-12, abs_tol=1e-12)
-                    ):
+                    same_p = math.isclose(entry_pen, prev_pen, rel_tol=1e-12, abs_tol=1e-12)
+                    raised_p = non_term_raise and math.isclose(
+                        entry_pen, req_pen, rel_tol=1e-12, abs_tol=1e-12
+                    )
+                    if allow_cap_clamp and not non_term_raise:
+                        clamped = min(pen_max_f, req_pen) if math.isfinite(req_pen) else prev_pen
+                        raised_p = math.isclose(entry_pen, clamped, rel_tol=1e-12, abs_tol=1e-12)
+                    if not (same_p or raised_p):
                         raise ValueError(
                             f"resume history[{idx}].penalty ({entry_pen}) disagrees with "
                             f"dual_update transition from {prev_pen}"
@@ -1987,6 +2046,59 @@ def _validate_resume_loop_limits(
                     f"resume sufficient_decrease_penalty ({snapshot.sufficient_decrease_penalty}) "
                     f"disagrees with predecessor history penalty ({expected_sd_pen})"
                 )
+            # Validate update_feasibility_tol and update_stationarity_tol against the deterministic schedule.
+            cur_pen = float(snapshot.penalty)
+            base_ftol, base_stol = alm_penalty_schedule_tolerances(settings, cur_pen)
+            # Find the last penalty raise in retained history (if any).
+            last_raise_idx: int | None = None
+            prev_p_tol: float | None = float(settings.penalty_init) if starts_at_outer1 else None
+            for idx, entry in enumerate(parsed_resume.history):
+                ep = float(entry["penalty"])
+                if prev_p_tol is not None and ep > prev_p_tol:
+                    last_raise_idx = idx
+                prev_p_tol = ep
+            cur_ftol = float(snapshot.update_feasibility_tol)
+            cur_stol = float(snapshot.update_stationarity_tol)
+            if last_raise_idx is not None or starts_at_outer1:
+                start_idx = 0 if last_raise_idx is None else last_raise_idx + 1
+                exp_f, exp_s = float(base_ftol), float(base_stol)
+                for entry in parsed_resume.history[start_idx:]:
+                    if entry["action"] == "dual_update":
+                        exp_f = max(exp_f / pen_scale_f, float(settings.feasibility_tol))
+                        exp_s = max(exp_s / pen_scale_f, float(settings.stationarity_tol))
+                if not (
+                    math.isclose(cur_ftol, exp_f, rel_tol=1e-12, abs_tol=1e-12)
+                    and math.isclose(cur_stol, exp_s, rel_tol=1e-12, abs_tol=1e-12)
+                ):
+                    raise ValueError(
+                        f"resume update tolerances ({cur_ftol}, {cur_stol}) disagree with "
+                        f"scheduled tolerances ({exp_f}, {exp_s})"
+                    )
+            else:
+                # Last penalty raise occurred before history[0]; count visible post-history[0] dual updates
+                # and verify (cur_ftol, cur_stol) is reachable via d in [vis_duals, completed_outer].
+                vis_duals = sum(
+                    1 for entry in parsed_resume.history if entry["action"] == "dual_update"
+                )
+                tol_reachable = False
+                cand_f, cand_s = float(base_ftol), float(base_stol)
+                for d_step in range(int(snapshot.completed_outer_iterations) + 1):
+                    if d_step >= vis_duals and (
+                        math.isclose(cur_ftol, cand_f, rel_tol=1e-12, abs_tol=1e-12)
+                        and math.isclose(cur_stol, cand_s, rel_tol=1e-12, abs_tol=1e-12)
+                    ):
+                        tol_reachable = True
+                        break
+                    next_f = max(cand_f / pen_scale_f, float(settings.feasibility_tol))
+                    next_s = max(cand_s / pen_scale_f, float(settings.stationarity_tol))
+                    if d_step >= vis_duals and next_f == cand_f and next_s == cand_s:
+                        break
+                    cand_f, cand_s = next_f, next_s
+                if not tol_reachable:
+                    raise ValueError(
+                        f"resume update tolerances ({cur_ftol}, {cur_stol}) are not reachable "
+                        f"from penalty {cur_pen} schedule"
+                    )
             if starts_at_outer1:
                 prior_has_dual = any(
                     entry["action"] == "dual_update" for entry in parsed_resume.history[:-1]
