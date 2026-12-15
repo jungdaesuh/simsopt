@@ -3140,6 +3140,10 @@ def _validate_resume_checkpoint_payload(
         str(key): _positive_value(f"realized_scales[{key!r}]", value)
         for key, value in realized_raw.items()
     }
+    if accepted_iterations > runtime_maxiter:
+        raise ValueError(
+            "checkpoint accepted_iterations exceeds runtime_maxiter"
+        )
     if remaining_maxiter != max(runtime_maxiter - accepted_iterations, 0):
         raise ValueError(
             "checkpoint remaining_maxiter disagrees with runtime_maxiter - accepted_iterations"
@@ -3155,6 +3159,10 @@ def _validate_resume_checkpoint_payload(
             0,
             None,
         )
+        if spent_inner_static > runtime_inner_maxiter:
+            raise ValueError(
+                "checkpoint alm.resume_policy.total_inner_iterations exceeds runtime_inner_maxiter"
+            )
         if remaining_inner_maxiter != max(runtime_inner_maxiter - spent_inner_static, 0):
             raise ValueError(
                 "checkpoint remaining_inner_maxiter disagrees with "
@@ -3202,25 +3210,45 @@ def _validate_resume_checkpoint_payload(
                         "completed_outer_iterations"
                     )
                 history_cap_static = alm_adapter.history_max_entries()
-                max_possible_static = completed_outer_static * (
-                    int(args.alm_max_subproblem_continuations) + 1
-                )
-                untruncated_static = (
-                    history_cap_static is None
-                    or len(alm_history_raw) < int(history_cap_static)
-                    or max_possible_static <= int(history_cap_static)
-                )
-                if (
-                    untruncated_static
-                    and alm_history_raw
-                    and isinstance(alm_history_raw[0], Mapping)
-                    and alm_history_raw[0].get("outer_iteration") == 1
-                    and spent_inner_static != hist_inner_sum
-                ):
-                    raise ValueError(
-                        "checkpoint alm.resume_policy.total_inner_iterations disagrees with "
-                        "complete alm.history inner_iterations"
-                    )
+                max_per_outer_static = int(args.alm_max_subproblem_continuations) + 1
+                if alm_history_raw and isinstance(alm_history_raw[0], Mapping):
+                    first_outer_static = alm_history_raw[0].get("outer_iteration")
+                    if type(first_outer_static) is int and first_outer_static >= 1:
+                        first_outer_count_static = sum(
+                            1
+                            for e in alm_history_raw
+                            if isinstance(e, Mapping)
+                            and e.get("outer_iteration") == first_outer_static
+                        )
+                        max_evicted_static = (
+                            0
+                            if (
+                                history_cap_static is None
+                                or len(alm_history_raw) < int(history_cap_static)
+                            )
+                            else (
+                                first_outer_static * max_per_outer_static
+                                - first_outer_count_static
+                            )
+                        )
+                        if max_evicted_static == 0 and spent_inner_static != hist_inner_sum:
+                            raise ValueError(
+                                "checkpoint alm.resume_policy.total_inner_iterations disagrees with "
+                                "complete alm.history inner_iterations"
+                            )
+                        chunk_static = int(args.alm_inner_chunk_maxiter)
+                        if max_evicted_static > 0 and chunk_static > 0:
+                            max_total_static = (
+                                hist_inner_sum
+                                + max_evicted_static
+                                * chunk_static
+                                * int(args.alm_max_inner_attempts)
+                            )
+                            if spent_inner_static > max_total_static:
+                                raise ValueError(
+                                    "checkpoint alm.resume_policy.total_inner_iterations exceeds "
+                                    "maximum possible work bound"
+                                )
             if spent_inner_static < accepted_iterations:
                 raise ValueError(
                     "checkpoint alm.resume_policy.total_inner_iterations cannot be less than "
@@ -3554,20 +3582,14 @@ def _prepare_run(args: argparse.Namespace) -> _PreparedRun:
                         )
                     new_inner_sum = sum(int(e["inner_iterations"]) for e in new_entries)
                     history_cap = alm_adapter.history_max_entries()
-                    max_possible_entries = primary_outer * (
-                        int(args.alm_max_subproblem_continuations) + 1
-                    )
-                    untruncated = (
-                        history_cap is None
-                        or len(pri_hist) < int(history_cap)
-                        or max_possible_entries <= int(history_cap)
-                    )
+                    untruncated = history_cap is None or len(pri_hist) < int(history_cap)
                     if untruncated:
                         if len(overlap_entries) != len(sib_hist):
                             raise ValueError(
                                 "checkpoint ALM untruncated history omits entries from "
                                 "sibling alm_state.partial.json"
                             )
+                    if untruncated or overlap_entries:
                         if primary_inner != sibling_inner + new_inner_sum:
                             raise ValueError(
                                 "checkpoint total_inner_iterations disagrees with sibling "

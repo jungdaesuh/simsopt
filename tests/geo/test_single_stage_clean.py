@@ -4326,6 +4326,13 @@ class SingleStageDriverTests(unittest.TestCase):
                 bad_hard_ckpt["alm"]["resume_policy"]["sufficient_decrease_measure"] = float(
                     np.max(np.abs(np.maximum(hard_norm, -sd_mult / sd_pen)))
                 )
+                if bad_hard_ckpt["alm"]["resume_policy"]["completed_action"] == "dual_update":
+                    dual_norm = np.asarray(
+                        hard_probe_raw.dual_update_values, dtype=np.float64
+                    ) / np.asarray(hard_probe_res.scales, dtype=np.float64)
+                    bad_hard_ckpt["alm"]["multipliers"] = np.maximum(
+                        0.0, sd_mult + sd_pen * dual_norm
+                    ).tolist()
                 hard_ckpt_path.write_text(
                     json.dumps(bad_hard_ckpt, indent=2), encoding="utf-8"
                 )
@@ -6017,6 +6024,12 @@ class SingleStageDriverTests(unittest.TestCase):
                     "sib_neg_scale",
                     lambda s: s["constraint_scales"].__setitem__(0, -1.0),
                 ),
+                (
+                    "sib_pos_scale_mismatch",
+                    lambda s: s["constraint_scales"].__setitem__(
+                        0, float(s["constraint_scales"][0]) * 2.0
+                    ),
+                ),
             ]
             for label, mutate_sib in resumable_sib_tampers:
                 with self.subTest(resumable_sibling_tamper=label):
@@ -6038,6 +6051,27 @@ class SingleStageDriverTests(unittest.TestCase):
                             )
                         )
                     self.assertFalse((out_rsib / "evaluation_trace.jsonl").exists())
+
+            # 7. R15 B1: total_inner_iterations exceeding runtime_inner_maxiter (5 > 4) refused.
+            over_budget_dir = root / "over_budget"
+            over_budget_dir.mkdir()
+            over_pri = copy.deepcopy(primary_ckpt)
+            over_pri["alm"]["history"][-1]["inner_iterations"] = (
+                int(over_pri["alm"]["history"][-1]["inner_iterations"]) + 1
+            )
+            over_pri["alm"]["resume_policy"]["total_inner_iterations"] = (
+                int(over_pri["alm"]["resume_policy"]["total_inner_iterations"]) + 1
+            )
+            over_pri["remaining_inner_maxiter"] = 0
+            over_ckpt = over_budget_dir / "solver_state_checkpoint.json"
+            over_ckpt.write_text(json.dumps(over_pri), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "exceeds runtime_inner_maxiter"):
+                rss.main(
+                    self._build_argv(
+                        root / "out_over_budget",
+                        extra=base_extra + ["--resume-solver-checkpoint", str(over_ckpt)],
+                    )
+                )
 
 
 if __name__ == "__main__":

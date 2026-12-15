@@ -167,6 +167,9 @@ _RESUMABLE_OUTER_ACTIONS: Final[frozenset[str]] = frozenset(
         "signal_mismatch_subproblem_limit_penalty_increase",
     }
 )
+_PENALTY_ONLY_ACTIONS: Final[frozenset[str]] = (
+    _RESUMABLE_OUTER_ACTIONS - {"dual_update", "sufficient_decrease_hold"}
+)
 # Accepted points whose evaluation stays available to callbacks and checkpoints.
 _RECENT_POINTS: Final[int] = 64
 
@@ -1585,6 +1588,28 @@ class _Run:
                     f"resume sufficient_decrease_measure ({snapshot.sufficient_decrease_measure!r}) "
                     f"disagrees with restored evaluation ({expected_sdm!r})"
                 )
+            if snapshot.completed_action == "dual_update":
+                dual_g = np.asarray(raw.dual_update_values, dtype=np.float64).reshape(-1) / np.asarray(
+                    resolved.scales, dtype=np.float64
+                ).reshape(-1)
+                expected_mult = np.maximum(0.0, sd_mult + sd_pen * dual_g)
+                if self.settings.multiplier_max is not None:
+                    expected_mult = np.minimum(expected_mult, float(self.settings.multiplier_max))
+                if self.settings.multiplier_decay_damping is not None:
+                    theta = float(self.settings.multiplier_decay_damping)
+                    damped = np.clip(sd_mult + theta * (expected_mult - sd_mult), 0.0, sd_mult)
+                    if self.settings.multiplier_max is not None:
+                        damped = np.minimum(damped, float(self.settings.multiplier_max))
+                    expected_mult = np.where(expected_mult < sd_mult, damped, expected_mult)
+                if not np.allclose(
+                    np.asarray(snapshot.multipliers, dtype=np.float64).reshape(-1),
+                    expected_mult,
+                    rtol=1e-12,
+                    atol=1e-12,
+                ):
+                    raise ValueError(
+                        "resume multipliers disagree with dual_update from sufficient_decrease_multipliers"
+                    )
 
     def execute(self, resume: _Resume | None) -> AlmOutcome:
         if resume is None:
@@ -1686,6 +1711,7 @@ def _validate_resume_loop_limits(
     inner_options: Mapping[str, object],
     *,
     allow_terminal: bool = False,
+    inner_chunk_maxiter: int | None = None,
 ) -> None:
     """Mirror outer-loop resume cap/bound checks before touching caller state or disk."""
     snapshot = parsed_resume.snapshot
@@ -1766,10 +1792,45 @@ def _validate_resume_loop_limits(
             snapshot.sufficient_decrease_penalty,
             "resume ALM sufficient_decrease_penalty",
         )
-        if float(snapshot.sufficient_decrease_penalty) > float(snapshot.penalty):
-            raise ValueError(
-                "resume ALM sufficient_decrease_penalty exceeds current ALM penalty"
-            )
+        if enforce_resumable:
+            sd_mult_arr = np.asarray(snapshot.sufficient_decrease_multipliers, dtype=np.float64).reshape(-1)
+            cur_mult_arr = np.asarray(snapshot.multipliers, dtype=np.float64).reshape(-1)
+            sd_pen = float(snapshot.sufficient_decrease_penalty)
+            cur_pen = float(snapshot.penalty)
+            if sd_pen > cur_pen:
+                raise ValueError(
+                    "resume ALM sufficient_decrease_penalty exceeds current ALM penalty"
+                )
+            raised_pen = min(float(settings.penalty_max), sd_pen * float(settings.penalty_scale))
+            if snapshot.completed_action == "sufficient_decrease_hold":
+                if not np.array_equal(sd_mult_arr, cur_mult_arr):
+                    raise ValueError(
+                        "resume sufficient_decrease_multipliers must equal multipliers on sufficient_decrease_hold"
+                    )
+                if not math.isclose(cur_pen, sd_pen, rel_tol=1e-12, abs_tol=1e-12):
+                    raise ValueError(
+                        "resume sufficient_decrease_penalty must equal penalty on sufficient_decrease_hold"
+                    )
+            elif snapshot.completed_action in _PENALTY_ONLY_ACTIONS:
+                if not np.array_equal(sd_mult_arr, cur_mult_arr):
+                    raise ValueError(
+                        f"resume sufficient_decrease_multipliers must equal multipliers on "
+                        f"{snapshot.completed_action!r}"
+                    )
+                if not math.isclose(cur_pen, raised_pen, rel_tol=1e-12, abs_tol=1e-12):
+                    raise ValueError(
+                        f"resume penalty ({cur_pen}) disagrees with penalty increase from "
+                        f"sufficient_decrease_penalty ({sd_pen})"
+                    )
+            elif snapshot.completed_action == "dual_update":
+                if not (
+                    math.isclose(cur_pen, sd_pen, rel_tol=1e-12, abs_tol=1e-12)
+                    or math.isclose(cur_pen, raised_pen, rel_tol=1e-12, abs_tol=1e-12)
+                ):
+                    raise ValueError(
+                        f"resume penalty ({cur_pen}) disagrees with dual_update transition "
+                        f"from sufficient_decrease_penalty ({sd_pen})"
+                    )
     if int(snapshot.completed_outer_iterations) == 0 and enforce_resumable:
         if snapshot.best_feasible is not None:
             raise ValueError("resume outer-0 best_feasible must be None")
@@ -1831,22 +1892,42 @@ def _validate_resume_loop_limits(
                 f"outer_iteration {outer_it}, exceeding max_subproblem_continuations + 1 "
                 f"({max_entries_per_outer})"
             )
-    max_possible_entries = int(snapshot.completed_outer_iterations) * max_entries_per_outer
-    history_complete = (
-        cap is None
-        or len(parsed_resume.history) < int(cap)
-        or max_possible_entries <= int(cap)
-    )
-    if snapshot.completed_outer_iterations >= 1 and history_complete:
-        if int(parsed_resume.history[0]["outer_iteration"]) != 1:
-            raise ValueError(
-                "resume history starts past outer_iteration 1 without reaching history_max_entries"
-            )
+    if snapshot.completed_outer_iterations >= 1:
+        first_outer = int(parsed_resume.history[0]["outer_iteration"])
+        first_outer_count = counts_by_outer[first_outer]
         hist_inner_total = sum(int(entry["inner_iterations"]) for entry in parsed_resume.history)
-        if int(snapshot.total_inner_iterations) != hist_inner_total:
-            raise ValueError(
-                "resume total_inner_iterations disagrees with untruncated history inner_iterations"
-            )
+        max_evicted = (
+            0
+            if (cap is None or len(parsed_resume.history) < int(cap))
+            else (first_outer * max_entries_per_outer - first_outer_count)
+        )
+        if max_evicted == 0:
+            if first_outer != 1:
+                raise ValueError(
+                    "resume history starts past outer_iteration 1 without reaching history_max_entries"
+                )
+            if int(snapshot.total_inner_iterations) != hist_inner_total:
+                raise ValueError(
+                    "resume total_inner_iterations disagrees with untruncated history inner_iterations"
+                )
+        elif inner_chunk_maxiter is not None and int(inner_chunk_maxiter) > 0:
+            max_attempts = int(settings.max_inner_attempts)
+            max_per_entry = int(inner_chunk_maxiter) * max_attempts
+            for idx, entry in enumerate(parsed_resume.history):
+                if int(entry["inner_attempts"]) > max_attempts:
+                    raise ValueError(
+                        f"resume history[{idx}].inner_attempts exceeds max_inner_attempts ({max_attempts})"
+                    )
+                if int(entry["inner_iterations"]) > max_per_entry:
+                    raise ValueError(
+                        f"resume history[{idx}].inner_iterations exceeds per-step chunk bound ({max_per_entry})"
+                    )
+            max_possible_total = hist_inner_total + max_evicted * max_per_entry
+            if int(snapshot.total_inner_iterations) > max_possible_total:
+                raise ValueError(
+                    f"resume total_inner_iterations ({snapshot.total_inner_iterations}) exceeds "
+                    f"maximum possible work bound ({max_possible_total})"
+                )
 
 
 def validate_resume(
@@ -1868,7 +1949,13 @@ def validate_resume(
         raise ValueError("dof_scale needs --alm-max-step-displacement-mm > 0 (the geometric trust box)")
     run = _Run(problem, checked, controls, AlmCallbacks())
     parsed_resume = _parsed_resume(resume, checked, run.inner_options)
-    _validate_resume_loop_limits(parsed_resume, checked, run.settings, run.inner_options)
+    _validate_resume_loop_limits(
+        parsed_resume,
+        checked,
+        run.settings,
+        run.inner_options,
+        inner_chunk_maxiter=run.policy.inner_chunk_maxiter,
+    )
     state_before = problem.snapshot_state()
     try:
         run.check_resume_scales(parsed_resume)
@@ -1906,6 +1993,7 @@ def validate_sibling_state(
         run.settings,
         run.inner_options,
         allow_terminal=True,
+        inner_chunk_maxiter=run.policy.inner_chunk_maxiter,
     )
 
 
@@ -1951,7 +2039,13 @@ def run_alm(
     run = _Run(problem, checked, controls, callbacks)
     parsed_resume = None if resume is None else _parsed_resume(resume, checked, run.inner_options)
     if parsed_resume is not None:
-        _validate_resume_loop_limits(parsed_resume, checked, run.settings, run.inner_options)
+        _validate_resume_loop_limits(
+            parsed_resume,
+            checked,
+            run.settings,
+            run.inner_options,
+            inner_chunk_maxiter=run.policy.inner_chunk_maxiter,
+        )
     state_before = problem.snapshot_state()
     try:
         return run.execute(parsed_resume)
@@ -2344,6 +2438,15 @@ def _parsed_resume(
                     f"resume trust_radius ({trust_radius!r}) disagrees with "
                     f"history[-1].trust_radius ({prior_history[-1]['trust_radius']!r})"
                 )
+            hist_scales = [float(s) for s in prior_history[-1]["constraint_scales"]]
+            for row_name, cur_scale, hist_scale in zip(
+                checked.rows, vectors["constraint_scales"], hist_scales
+            ):
+                if float(cur_scale) != hist_scale:
+                    raise ValueError(
+                        f"resume constraint_scales for row {row_name!r} disagrees with "
+                        "history[-1].constraint_scales"
+                    )
             if loop["sufficient_decrease_measure"] is None:
                 raise ValueError(
                     "resume sufficient_decrease_measure must be set when completed_outer_iterations >= 1"
