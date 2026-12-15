@@ -5,8 +5,8 @@ version, sha256 checks, legacy acceptance and WOUT lane classification. A
 schema-1 packet is ``biot_savart_opt.json``, ``results.json``,
 ``<stem>_boozer_surface.json`` and ``<stem>_boozer_state.json``; a schema-0
 packet is the 22-key legacy metadata plus the same three data files and a
-``{iota, G, I}`` state sidecar. Units: currents amperes, lengths metres,
-toroidal flux webers, angles radians.
+``{iota, G, I}`` state sidecar. Units: currents amperes, lengths metres, angles
+radians; the stored toroidal flux is the dimensionless VMEC flux label s.
 """
 
 from __future__ import annotations
@@ -150,7 +150,8 @@ class ResumePacket:
     Every constructor call checks the device-independent rules of the packet
     contract; :func:`load_resume_packet` additionally checks the coil payload,
     file digests and the device current limits. ``schema_version`` 0 is the
-    legacy packet and 1 is written by this branch.
+    legacy packet and 1 is written by this branch. ``toroidal_flux_s`` is the
+    dimensionless VMEC flux label s in [0, 1].
     """
 
     schema_version: int
@@ -164,7 +165,7 @@ class ResumePacket:
     state_sha256: str
     tf_current_A: float
     major_radius_m: float
-    toroidal_flux_Wb: float
+    toroidal_flux_s: float
     banana_surf_radius_m: float
     order: int
     banana_init_current_A: float
@@ -199,7 +200,7 @@ class ResumePacket:
         if tf_current == 0.0:
             raise ValueError("tf_current_A must be nonzero")
         _positive_value("major_radius_m", self.major_radius_m)
-        _real_value("toroidal_flux_Wb", self.toroidal_flux_Wb)
+        _flux_label_value("toroidal_flux_s", self.toroidal_flux_s)
         _positive_value("banana_surf_radius_m", self.banana_surf_radius_m)
         _int_value("order", self.order, 1, 64)
         _real_value("banana_init_current_A", self.banana_init_current_A)
@@ -239,12 +240,13 @@ class ResumePacketFields:
 
     ``wout_path`` names the Stage-2 equilibrium; the writer classifies its lane
     and stores only its sha256. ``cc_threshold_m`` and
-    ``curvature_threshold_inv_m`` are provenance in metres and 1/metres.
+    ``curvature_threshold_inv_m`` are provenance in metres and 1/metres;
+    ``toroidal_flux_s`` is the dimensionless VMEC flux label s in [0, 1].
     """
 
     tf_current_A: float
     major_radius_m: float
-    toroidal_flux_Wb: float
+    toroidal_flux_s: float
     banana_surf_radius_m: float
     order: int
     banana_init_current_A: float
@@ -262,7 +264,7 @@ class ResumePacketFields:
         if current == 0.0:
             raise ValueError("tf_current_A must be nonzero")
         _positive_value("major_radius_m", self.major_radius_m)
-        _real_value("toroidal_flux_Wb", self.toroidal_flux_Wb)
+        _flux_label_value("toroidal_flux_s", self.toroidal_flux_s)
         _positive_value("banana_surf_radius_m", self.banana_surf_radius_m)
         _int_value("order", self.order, 1, 64)
         _real_value("banana_init_current_A", self.banana_init_current_A)
@@ -318,6 +320,13 @@ def _positive_value(name: str, value: object) -> float:
     number = _real_value(name, value)
     if not _POSITIVE_MIN <= number <= _POSITIVE_MAX:
         raise ValueError(f"{name} must lie in [1e-12, 1e6]; got {value!r}")
+    return number
+
+
+def _flux_label_value(name: str, value: object) -> float:
+    number = _real_value(name, value)
+    if not 0.0 <= number <= 1.0:
+        raise ValueError(f"{name} must lie in [0, 1]; got {value!r}")
     return number
 
 
@@ -531,7 +540,7 @@ def classify_wout(path) -> WoutConvention:
 
 
 def _signed_G_from_tf_currents(tf_coils) -> float:
-    """``G = mu0 * sum_signed(I_TF)``, the vacuum Boozer G seed in webers."""
+    """``G = mu0 * sum_signed(I_TF)``, the vacuum Boozer G seed in tesla-metres."""
     coils = tuple(tf_coils)
     if not coils:
         raise ValueError("signed Boozer G needs a non-empty TF coil bundle")
@@ -610,9 +619,7 @@ def load_resume_packet(
     if abs(tf_current) > device.tf_current_hard_limit_a:
         raise ValueError("TF_CURRENT_A exceeds the DeviceSpec TF current hard limit")
     major_radius = _positive_value("MAJOR_RADIUS", raw["MAJOR_RADIUS"])
-    toroidal_flux = _real_value("TOROIDAL_FLUX", raw["TOROIDAL_FLUX"])
-    if toroidal_flux == 0.0:
-        raise ValueError("TOROIDAL_FLUX must be nonzero")
+    toroidal_flux = _flux_label_value("TOROIDAL_FLUX", raw["TOROIDAL_FLUX"])
     banana_surf_radius = _positive_value("banana_surf_radius", raw["banana_surf_radius"])
     order = _int_value("order", raw["order"], 1, 64)
     banana_current = _real_value("banana_init_current_A", raw["banana_init_current_A"])
@@ -738,7 +745,7 @@ def load_resume_packet(
         state_sha256=state_sha,
         tf_current_A=tf_current,
         major_radius_m=major_radius,
-        toroidal_flux_Wb=toroidal_flux,
+        toroidal_flux_s=toroidal_flux,
         banana_surf_radius_m=banana_surf_radius,
         order=order,
         banana_init_current_A=banana_current,
@@ -890,7 +897,7 @@ def write_resume_packet(
         "RESUME_PACKET_SCHEMA_VERSION": RESUME_PACKET_SCHEMA_VERSION,
         "TF_CURRENT_A": float(fields.tf_current_A),
         "MAJOR_RADIUS": float(fields.major_radius_m),
-        "TOROIDAL_FLUX": float(fields.toroidal_flux_Wb),
+        "TOROIDAL_FLUX": float(fields.toroidal_flux_s),
         "banana_surf_radius": float(fields.banana_surf_radius_m),
         "order": int(fields.order),
         "banana_init_current_A": float(fields.banana_init_current_A),
@@ -1055,7 +1062,7 @@ def resume_packet_results_fields(packet: ResumePacket) -> dict[str, object]:
         "RESUME_STATE_SHA256": packet.state_sha256,
         "TF_CURRENT_A": float(packet.tf_current_A),
         "MAJOR_RADIUS": float(packet.major_radius_m),
-        "TOROIDAL_FLUX": float(packet.toroidal_flux_Wb),
+        "TOROIDAL_FLUX": float(packet.toroidal_flux_s),
         "RESUME_WOUT_CONVENTION": packet.wout_convention,
         "RESUME_WOUT_OFF_SPEC": packet.wout_off_spec,
     }

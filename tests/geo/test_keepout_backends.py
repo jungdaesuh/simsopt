@@ -47,6 +47,7 @@ def _spec(**overrides):
         "coil_plasma_min_dist_m": 0.5,
         "channel_width_binormal_m": 2.0 * HALF_W,
         "channel_depth_normal_m": 2.0 * HALF_D,
+        "channel_inner_radius_margin_m": 0.25,
         "single_filament_min_bend_radius_m": 0.5,
         "finite_build_numfilaments_n": 2,
         "finite_build_numfilaments_b": 3,
@@ -58,12 +59,19 @@ def _spec(**overrides):
         "hardware_keepout_safety_margin_m": SAFETY_M,
         "vacuum_vessel_major_radius_m": 10.0,
         "vacuum_vessel_minor_radius_m": 5.0,
+        "tf_coil_count": 16,
+        "tf_coil_major_radius_m": 4.0,
+        "tf_coil_minor_radius_m": 1.0,
         "winding_surface_major_radius_m": 3.0,
         "winding_minor_radius_m": 2.0,
+        "winding_surface_major_radius_min_m": 2.5,
+        "winding_surface_major_radius_max_m": 3.5,
+        "winding_minor_radius_min_m": 1.5,
+        "winding_minor_radius_max_m": 2.5,
         "tf_current_default_a": -1000.0,
         "banana_current_default_a": 1000.0,
         "volume_target_m3": 2.0,
-        "toroidal_flux_wb": 0.5,
+        "toroidal_flux_s": 0.5,
         "pack_width_binormal_m": 0.5,
         "pack_depth_normal_m": 0.5,
     }
@@ -626,7 +634,7 @@ class TestFlags(unittest.TestCase):
         device = _spec()
         with tempfile.TemporaryDirectory() as tmp:
             manifest = _sdf_export(Path(tmp))
-            with self.assertRaisesRegex(ValueError, "allow_off_spec"):
+            with self.assertRaisesRegex(ValueError, "--allow-off-spec"):
                 keepout.keepout_config_from_args(
                     self._args(
                         "single_stage",
@@ -2264,6 +2272,20 @@ class TestGradientShapes(unittest.TestCase):
                 self.assertTrue(np.isfinite(row[2]))
                 self.assertTrue(np.isfinite(row[3]))
                 self.assertGreaterEqual(row[2], row[3])
+
+    def test_row_values_matches_alm_row_without_gradient(self):
+        for term in self._terms():
+            with self.subTest(term=type(term).__name__):
+                with mock.patch.object(
+                    type(term),
+                    "_smooth_row_gradient",
+                    side_effect=AssertionError("row gradient evaluated"),
+                ):
+                    smooth, hard = term.row_values()
+                smooth_alm, _gradient, hard_alm, dual = term.alm_row()
+                self.assertEqual(smooth, smooth_alm)
+                self.assertEqual(hard, hard_alm)
+                self.assertEqual(hard_alm, dual)
 
 
 class TestThresholdGradients(unittest.TestCase):

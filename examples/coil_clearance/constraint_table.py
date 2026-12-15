@@ -279,16 +279,21 @@ class DeviceSpec:
     """Device and design limits, read from a JSON object with exactly these keys.
 
     Units are in the suffix: ``_a`` amperes, ``_m`` metres, ``_m3`` cubic
-    metres, ``_rad`` radians, ``_wb`` webers; ``_n`` and ``_b`` counts are
-    integers. Every length, radius, volume and angle, both hard current limits
-    and ``coil_length_min_fraction`` are positive. The two default currents
-    and the toroidal flux carry a sign and only need to be finite.
+    metres, ``_rad`` radians; ``_n`` and ``_b`` filament counts and
+    ``tf_coil_count`` are integers, and ``toroidal_flux_s`` is the dimensionless
+    VMEC normalized toroidal-flux label s in [0, 1]. Every length, radius, volume
+    and angle, both hard current limits, ``coil_length_min_fraction`` and both
+    winding-radius corridor bounds are positive; ``channel_inner_radius_margin_m``
+    accepts zero. The two default currents carry a sign and only need to be
+    finite.
 
     - ``tf_current_hard_limit_a``, ``banana_current_hard_limit_a``: current limits.
     - ``coil_length_target_m``, ``coil_length_hard_limit_m``: coil length target and cap.
     - ``coil_length_min_fraction``: the length floor as a fraction of the target.
     - ``coil_coil_min_dist_m``, ``coil_plasma_min_dist_m``: minimum clearances.
     - ``channel_width_binormal_m``, ``channel_depth_normal_m``: winding channel size.
+    - ``channel_inner_radius_margin_m``: inner-radius margin of the winding channel
+      (>= 0, metres).
     - ``single_filament_min_bend_radius_m``: smallest bend radius of one filament.
     - ``finite_build_numfilaments_n``, ``finite_build_numfilaments_b``: filament
       counts of the finite-build pack (normal, binormal).
@@ -298,10 +303,18 @@ class DeviceSpec:
     - ``poloidal_extent_half_width_rad``: poloidal half-width limit.
     - ``hardware_keepout_safety_margin_m``: margin added to hardware keep-out.
     - ``vacuum_vessel_major_radius_m``, ``vacuum_vessel_minor_radius_m``: vessel.
+    - ``tf_coil_count``, ``tf_coil_major_radius_m``, ``tf_coil_minor_radius_m``:
+      TF coil count and the major and minor radii of each equally spaced TF circle.
     - ``winding_surface_major_radius_m``, ``winding_minor_radius_m``: winding surface.
+    - ``winding_surface_major_radius_min_m``,
+      ``winding_surface_major_radius_max_m``: corridor for a freed winding-surface
+      major radius (min < max).
+    - ``winding_minor_radius_min_m``, ``winding_minor_radius_max_m``: corridor for
+      a freed winding-surface minor radius (min < max).
     - ``tf_current_default_a``, ``banana_current_default_a``: default currents.
     - ``volume_target_m3``: plasma volume target.
-    - ``toroidal_flux_wb``: toroidal flux of the target equilibrium.
+    - ``toroidal_flux_s``: VMEC normalized toroidal-flux label s of the target
+      equilibrium, dimensionless in [0, 1].
     - ``pack_width_binormal_m``, ``pack_depth_normal_m``: conductor pack envelope.
     """
 
@@ -314,6 +327,7 @@ class DeviceSpec:
     coil_plasma_min_dist_m: float
     channel_width_binormal_m: float
     channel_depth_normal_m: float
+    channel_inner_radius_margin_m: float
     single_filament_min_bend_radius_m: float
     finite_build_numfilaments_n: int
     finite_build_numfilaments_b: int
@@ -325,12 +339,19 @@ class DeviceSpec:
     hardware_keepout_safety_margin_m: float
     vacuum_vessel_major_radius_m: float
     vacuum_vessel_minor_radius_m: float
+    tf_coil_count: int
+    tf_coil_major_radius_m: float
+    tf_coil_minor_radius_m: float
     winding_surface_major_radius_m: float
     winding_minor_radius_m: float
+    winding_surface_major_radius_min_m: float
+    winding_surface_major_radius_max_m: float
+    winding_minor_radius_min_m: float
+    winding_minor_radius_max_m: float
     tf_current_default_a: float
     banana_current_default_a: float
     volume_target_m3: float
-    toroidal_flux_wb: float
+    toroidal_flux_s: float
     pack_width_binormal_m: float
     pack_depth_normal_m: float
 
@@ -342,12 +363,35 @@ class DeviceSpec:
                     raise ValueError(f"{field.name} must be a positive int; got {value!r}")
                 continue
             value_f = _real_value(field.name, value)
-            if field.name not in _DEVICE_SIGNED_FIELDS and value_f <= 0.0:
+            if field.name == "toroidal_flux_s":
+                if not 0.0 <= value_f <= 1.0:
+                    raise ValueError(f"{field.name} must lie in [0, 1]; got {value!r}")
+            elif field.name in _DEVICE_NONNEGATIVE_FIELDS:
+                if value_f < 0.0:
+                    raise ValueError(f"{field.name} must be >= 0; got {value!r}")
+            elif field.name not in _DEVICE_SIGNED_FIELDS and value_f <= 0.0:
                 raise ValueError(f"{field.name} must be positive; got {value!r}")
             object.__setattr__(self, field.name, value_f)
         if self.width_min_m >= self.width_max_m:
             raise ValueError(
                 f"width_min_m must be < width_max_m; got {self.width_min_m!r} >= {self.width_max_m!r}"
+            )
+        for low_name, high_name in (
+            ("winding_surface_major_radius_min_m", "winding_surface_major_radius_max_m"),
+            ("winding_minor_radius_min_m", "winding_minor_radius_max_m"),
+        ):
+            low = getattr(self, low_name)
+            high = getattr(self, high_name)
+            if low >= high:
+                raise ValueError(
+                    f"{low_name} must be < {high_name}; got {low!r} >= {high!r}"
+                )
+        if self.target_lcfs_max_minor_radius_m <= 0.0:
+            raise ValueError(
+                "winding_minor_radius_m must exceed coil_plasma_min_dist_m so "
+                "target_lcfs_max_minor_radius_m > 0; got "
+                f"winding_minor_radius_m={self.winding_minor_radius_m!r}, "
+                f"coil_plasma_min_dist_m={self.coil_plasma_min_dist_m!r}"
             )
 
     @property
@@ -358,6 +402,16 @@ class DeviceSpec:
     @property
     def coil_length_min_m(self) -> float:
         return self.coil_length_target_m * self.coil_length_min_fraction
+
+    @property
+    def target_lcfs_max_major_radius_m(self) -> float:
+        """Target LCFS major-radius cap, metres."""
+        return self.winding_surface_major_radius_m
+
+    @property
+    def target_lcfs_max_minor_radius_m(self) -> float:
+        """Target LCFS minor-radius cap, metres (winding minor minus coil-plasma gap)."""
+        return self.winding_minor_radius_m - self.coil_plasma_min_dist_m
 
     def lcfs_outboard_edge_cap_m(self, winding_r0_m: float, winding_minor_m: float) -> float:
         """Largest outboard LCFS edge R + a that keeps the coil-plasma gap to a
@@ -370,10 +424,13 @@ class DeviceSpec:
 
 
 _DEVICE_COUNT_FIELDS: Final[frozenset[str]] = frozenset(
-    {"finite_build_numfilaments_n", "finite_build_numfilaments_b"}
+    {"finite_build_numfilaments_n", "finite_build_numfilaments_b", "tf_coil_count"}
 )
 _DEVICE_SIGNED_FIELDS: Final[frozenset[str]] = frozenset(
-    {"tf_current_default_a", "banana_current_default_a", "toroidal_flux_wb"}
+    {"tf_current_default_a", "banana_current_default_a"}
+)
+_DEVICE_NONNEGATIVE_FIELDS: Final[frozenset[str]] = frozenset(
+    {"channel_inner_radius_margin_m"}
 )
 DEVICE_SPEC_FIELDS: Final[tuple[str, ...]] = tuple(field.name for field in dataclasses.fields(DeviceSpec))
 

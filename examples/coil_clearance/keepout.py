@@ -100,6 +100,8 @@ class KeepoutTerm(Protocol):
 
     def alm_row(self) -> tuple[float, np.ndarray, float, float]: ...
 
+    def row_values(self) -> tuple[float, float]: ...
+
     def proxy_min_clearance_m(self) -> float: ...
 
     def per_group_proxy_min_clearance_m(self) -> Mapping[str, float]: ...
@@ -1359,7 +1361,7 @@ class KeepoutConfig:
                 if self.backend != "sdf":
                     raise ValueError("measured_correction requires backend 'sdf'")
                 if not self.allow_off_spec:
-                    raise ValueError("measured_correction requires allow_off_spec")
+                    raise ValueError("measured_correction requires --allow-off-spec")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2476,6 +2478,11 @@ class CurveHardwareKeepout(Optimizable):
         )
         return float(max(_OUT_OF_REACH_SHORTFALL, worst))
 
+    def row_values(self) -> tuple[float, float]:
+        """Smooth and hard signed row values from the measured proxy minima (no gradient)."""
+        minima = self.per_group_proxy_min_clearance_m()
+        return self._smooth_row_value(), self._row_value(minima)
+
     def alm_row(self) -> tuple[float, np.ndarray, float, float]:
         minima = self.per_group_proxy_min_clearance_m()
         hard = self._row_value(minima)
@@ -2785,6 +2792,11 @@ class CurveHardwareSdfKeepout(Optimizable):
             )
         )
 
+    def row_values(self) -> tuple[float, float]:
+        """Smooth and hard signed row values from the measured proxy minima (no gradient)."""
+        minima = self.per_group_proxy_min_clearance_m()
+        return self._smooth_row_value(), self._row_value(minima)
+
     def alm_row(self) -> tuple[float, np.ndarray, float, float]:
         minima = self.per_group_proxy_min_clearance_m()
         hard = self._row_value(minima)
@@ -3017,6 +3029,11 @@ class CurveVesselWallBand(Optimizable):
 
     def _row_value(self, minima: Mapping[str, float]) -> float:
         return float((self.margin - minima["vessel"]) / self.length_scale_m)
+
+    def row_values(self) -> tuple[float, float]:
+        """Smooth and hard signed row values from the measured proxy minima (no gradient)."""
+        minima = self.per_group_proxy_min_clearance_m()
+        return self._smooth_row_value(), self._row_value(minima)
 
     def alm_row(self) -> tuple[float, np.ndarray, float, float]:
         minima = self.per_group_proxy_min_clearance_m()

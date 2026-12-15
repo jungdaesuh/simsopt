@@ -43,6 +43,7 @@ def _spec(**overrides):
         "coil_plasma_min_dist_m": 0.1,
         "channel_width_binormal_m": 0.4,
         "channel_depth_normal_m": 0.2,
+        "channel_inner_radius_margin_m": 0.25,
         "single_filament_min_bend_radius_m": 0.5,
         "finite_build_numfilaments_n": 2,
         "finite_build_numfilaments_b": 3,
@@ -54,12 +55,19 @@ def _spec(**overrides):
         "hardware_keepout_safety_margin_m": 0.1,
         "vacuum_vessel_major_radius_m": 3.0,
         "vacuum_vessel_minor_radius_m": 1.5,
+        "tf_coil_count": 16,
+        "tf_coil_major_radius_m": 4.0,
+        "tf_coil_minor_radius_m": 1.0,
         "winding_surface_major_radius_m": 2.8,
         "winding_minor_radius_m": 0.8,
+        "winding_surface_major_radius_min_m": 2.5,
+        "winding_surface_major_radius_max_m": 3.5,
+        "winding_minor_radius_min_m": 0.5,
+        "winding_minor_radius_max_m": 1.0,
         "tf_current_default_a": -1000.0,
         "banana_current_default_a": 1000.0,
         "volume_target_m3": 2.0,
-        "toroidal_flux_wb": 0.5,
+        "toroidal_flux_s": 0.5,
         "pack_width_binormal_m": 0.3,
         "pack_depth_normal_m": 0.2,
     }
@@ -126,7 +134,7 @@ def _fields():
     return handoff.ResumePacketFields(
         tf_current_A=1.0,
         major_radius_m=3.0,
-        toroidal_flux_Wb=0.5,
+        toroidal_flux_s=0.5,
         banana_surf_radius_m=0.5,
         order=1,
         banana_init_current_A=0.1,
@@ -255,7 +263,7 @@ def _real_packet(directory):
     fields = handoff.ResumePacketFields(
         tf_current_A=1.0,
         major_radius_m=1.4714,
-        toroidal_flux_Wb=0.5,
+        toroidal_flux_s=0.5,
         banana_surf_radius_m=0.6,
         order=3,
         banana_init_current_A=2.0e5,
@@ -316,6 +324,10 @@ class HandoffTests(unittest.TestCase):
         fields = handoff.resume_packet_results_fields(loaded)
         self.assertEqual(fields["RESUME_PACKET_SCHEMA_VERSION"], 1)
         self.assertNotIn("SOURCE_PATH", fields)
+        payload = _read(loaded.results_path)
+        self.assertEqual(payload["TOROIDAL_FLUX"], loaded.toroidal_flux_s)
+        self.assertNotIn("toroidal_flux_s", payload)
+        self.assertEqual(fields["TOROIDAL_FLUX"], loaded.toroidal_flux_s)
 
     def test_schema0_round_trip_and_privacy(self):
         with tempfile.TemporaryDirectory() as name:
@@ -335,6 +347,8 @@ class HandoffTests(unittest.TestCase):
                     legacy[key] = payload[key]
                 else:
                     legacy[key] = 0.0
+            legacy["TOROIDAL_FLUX"] = 0.25
+            self.assertIn("TOROIDAL_FLUX", legacy)
             self.assertEqual(len(legacy), 22)
             _write_json(results_path, legacy)
             _write_json(state_path, {"iota": self.packet.iota, "G": self.packet.G, "I": 0.0})
@@ -342,6 +356,7 @@ class HandoffTests(unittest.TestCase):
                 bs_path, surface_path, allow_off_spec=False, device=_spec()
             )
             self.assertEqual(loaded.schema_version, 0)
+            self.assertEqual(loaded.toroidal_flux_s, 0.25)
             self.assertIsNone(loaded.wout_convention)
             self.assertIsNone(loaded.wout_off_spec)
             self.assertIsNone(loaded.cc_threshold_m)
@@ -418,7 +433,8 @@ class HandoffTests(unittest.TestCase):
             "tf_current": set_result("TF_CURRENT_A", 2000.0),
             "banana_current": set_result("banana_init_current_A", 2000.0),
             "major_radius": set_result("MAJOR_RADIUS", 0.0),
-            "toroidal_flux": set_result("TOROIDAL_FLUX", 0.0),
+            "toroidal_flux": set_result("TOROIDAL_FLUX", 1.5),
+            "toroidal_flux_negative": set_result("TOROIDAL_FLUX", -0.1),
             "winding_major": set_result("COIL_WINDING_SURFACE_MAJOR_RADIUS_M", 0.0),
             "winding_minor": set_result("COIL_WINDING_SURFACE_MINOR_RADIUS_M", 0.0),
             "winding_r0": set_result("COIL_WINDING_SURFACE_R0_COEFFICIENT_M", 0.0),
@@ -513,7 +529,7 @@ class HandoffTests(unittest.TestCase):
                 packet_one = _write(Path(first))
                 field, boozer, result = _base_objects()
                 fields = _fields()
-                fields = dataclasses.replace(fields, toroidal_flux_Wb=0.75)
+                fields = dataclasses.replace(fields, toroidal_flux_s=0.75)
                 packet_two = handoff.write_resume_packet(
                     second,
                     biot_savart=field,
@@ -525,7 +541,7 @@ class HandoffTests(unittest.TestCase):
                     device=_spec(),
                 )
                 self.assertNotEqual(packet_one.results_sha256, packet_two.results_sha256)
-                self.assertNotEqual(packet_one.toroidal_flux_Wb, packet_two.toroidal_flux_Wb)
+                self.assertNotEqual(packet_one.toroidal_flux_s, packet_two.toroidal_flux_s)
 
     def test_checkpoint_seed_sidecar(self):
         sidecar = handoff.build_checkpoint_seed_sidecar(
@@ -703,6 +719,20 @@ class HandoffTests(unittest.TestCase):
         coil = Coil(_curve(4.0, 0.0), Current(2.0))
         value = handoff._signed_G_from_tf_currents([coil])
         self.assertEqual(value, simsoptpp.MU0 * 2.0)
+
+    def test_toroidal_flux_label_range_on_packet_and_fields(self):
+        for flux in (0.0, 0.5, 1.0):
+            with self.subTest(flux=flux):
+                fields = dataclasses.replace(_fields(), toroidal_flux_s=flux)
+                packet = dataclasses.replace(self.packet, toroidal_flux_s=flux)
+                self.assertEqual(fields.toroidal_flux_s, flux)
+                self.assertEqual(packet.toroidal_flux_s, flux)
+        for flux in (-0.1, 1.0000001, float("nan"), float("inf")):
+            with self.subTest(flux=flux):
+                with self.assertRaisesRegex(ValueError, "toroidal_flux_s"):
+                    dataclasses.replace(_fields(), toroidal_flux_s=flux)
+                with self.assertRaisesRegex(ValueError, "toroidal_flux_s"):
+                    dataclasses.replace(self.packet, toroidal_flux_s=flux)
 
     def test_public_dataclasses_survive_pickle_deepcopy_asdict(self):
         objects = [

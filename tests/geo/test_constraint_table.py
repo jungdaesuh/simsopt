@@ -57,6 +57,7 @@ SYNTHETIC_SPEC = {
     "coil_plasma_min_dist_m": 0.5,
     "channel_width_binormal_m": 0.5,
     "channel_depth_normal_m": 0.5,
+    "channel_inner_radius_margin_m": 0.0,
     "single_filament_min_bend_radius_m": 0.5,
     "finite_build_numfilaments_n": 2,
     "finite_build_numfilaments_b": 3,
@@ -68,12 +69,19 @@ SYNTHETIC_SPEC = {
     "hardware_keepout_safety_margin_m": 0.5,
     "vacuum_vessel_major_radius_m": 3.0,
     "vacuum_vessel_minor_radius_m": 2.0,
+    "tf_coil_count": 12,
+    "tf_coil_major_radius_m": 4.0,
+    "tf_coil_minor_radius_m": 1.0,
     "winding_surface_major_radius_m": 3.0,
     "winding_minor_radius_m": 2.0,
+    "winding_surface_major_radius_min_m": 2.5,
+    "winding_surface_major_radius_max_m": 3.5,
+    "winding_minor_radius_min_m": 1.5,
+    "winding_minor_radius_max_m": 2.5,
     "tf_current_default_a": -1000.0,
     "banana_current_default_a": 1000.0,
     "volume_target_m3": 2.0,
-    "toroidal_flux_wb": 0.5,
+    "toroidal_flux_s": 0.5,
     "pack_width_binormal_m": 0.5,
     "pack_depth_normal_m": 0.5,
 }
@@ -248,9 +256,71 @@ def test_device_spec_loads_synthetic_values_and_derived_members():
     assert constraint_table.DEVICE_SPEC_FIELDS == tuple(SYNTHETIC_SPEC)
     assert spec.max_curvature_inv_m == 4.0
     assert spec.coil_length_min_m == 1.0
+    assert spec.target_lcfs_max_major_radius_m == 3.0
+    assert spec.target_lcfs_max_minor_radius_m == 1.5
     assert spec.lcfs_outboard_edge_cap_m(3.0, 2.0) == 4.5
     assert spec.lcfs_inboard_edge_cap_m(3.0, 2.0) == 1.5
     assert isinstance(spec.finite_build_numfilaments_n, int)
+    assert isinstance(spec.tf_coil_count, int)
+
+
+def test_device_spec_flux_label_and_zero_margin_are_accepted():
+    for flux in (0.0, 0.5, 1.0):
+        spec = constraint_table.DeviceSpec(
+            **{**SYNTHETIC_SPEC, "toroidal_flux_s": flux}
+        )
+        assert spec.toroidal_flux_s == flux
+    spec = constraint_table.DeviceSpec(
+        **{
+            **SYNTHETIC_SPEC,
+            "channel_inner_radius_margin_m": 0.25,
+        }
+    )
+    assert spec.channel_inner_radius_margin_m == 0.25
+    zero = constraint_table.DeviceSpec(
+        **{**SYNTHETIC_SPEC, "channel_inner_radius_margin_m": 0.0}
+    )
+    assert zero.channel_inner_radius_margin_m == 0.0
+
+
+def test_device_spec_rejects_nonpositive_target_lcfs_minor_cap():
+    content = {
+        **SYNTHETIC_SPEC,
+        "coil_plasma_min_dist_m": SYNTHETIC_SPEC["winding_minor_radius_m"],
+    }
+    with pytest.raises(ValueError) as error:
+        constraint_table.DeviceSpec(**content)
+    message = str(error.value)
+    assert "winding_minor_radius_m" in message
+    assert "coil_plasma_min_dist_m" in message
+    assert "target_lcfs_max_minor_radius_m" in message
+
+
+NEW_DEVICE_SPEC_KEYS = (
+    "tf_coil_count",
+    "tf_coil_major_radius_m",
+    "tf_coil_minor_radius_m",
+    "winding_surface_major_radius_min_m",
+    "winding_surface_major_radius_max_m",
+    "winding_minor_radius_min_m",
+    "winding_minor_radius_max_m",
+    "channel_inner_radius_margin_m",
+    "toroidal_flux_s",
+)
+
+
+def test_device_spec_json_round_trip_and_key_closure():
+    with tempfile.TemporaryDirectory() as directory:
+        spec = constraint_table.load_device_spec(_write_spec(directory, SYNTHETIC_SPEC))
+        assert dataclasses.asdict(spec) == SYNTHETIC_SPEC
+        for key in NEW_DEVICE_SPEC_KEYS:
+            missing = dict(SYNTHETIC_SPEC)
+            del missing[key]
+            with pytest.raises(ValueError, match=key):
+                constraint_table.load_device_spec(_write_spec(directory, missing))
+        extra = {**SYNTHETIC_SPEC, "surplus_m": 1.0}
+        with pytest.raises(ValueError, match="surplus_m"):
+            constraint_table.load_device_spec(_write_spec(directory, extra))
 
 
 @pytest.mark.parametrize(
@@ -260,7 +330,21 @@ def test_device_spec_loads_synthetic_values_and_derived_members():
         ({"width_max_m": None}, "width_max_m"),
         ({"coil_length_target_m": True}, "coil_length_target_m"),
         ({"tf_current_hard_limit_a": float("nan")}, "tf_current_hard_limit_a"),
-        ({"toroidal_flux_wb": float("inf")}, "toroidal_flux_wb"),
+        ({"toroidal_flux_s": -0.1}, "toroidal_flux_s"),
+        ({"toroidal_flux_s": 1.0000001}, "toroidal_flux_s"),
+        ({"toroidal_flux_s": float("nan")}, "toroidal_flux_s"),
+        ({"toroidal_flux_s": float("inf")}, "toroidal_flux_s"),
+        ({"tf_coil_count": 0}, "tf_coil_count"),
+        ({"tf_coil_count": -1}, "tf_coil_count"),
+        ({"tf_coil_count": 1.5}, "tf_coil_count"),
+        ({"tf_coil_count": True}, "tf_coil_count"),
+        ({"channel_inner_radius_margin_m": -0.1}, "channel_inner_radius_margin_m"),
+        ({"winding_surface_major_radius_min_m": 3.5}, "winding_surface_major_radius_min_m"),
+        ({"winding_surface_major_radius_max_m": 2.5}, "winding_surface_major_radius_max_m"),
+        ({"winding_minor_radius_min_m": 2.5}, "winding_minor_radius_min_m"),
+        ({"winding_minor_radius_max_m": 1.5}, "winding_minor_radius_max_m"),
+        ({"coil_plasma_min_dist_m": 2.0}, "coil_plasma_min_dist_m"),
+        ({"coil_plasma_min_dist_m": 2.5}, "coil_plasma_min_dist_m"),
         ({"winding_minor_radius_m": 0.0}, "winding_minor_radius_m"),
         ({"coil_coil_min_dist_m": -0.5}, "coil_coil_min_dist_m"),
         ({"finite_build_numfilaments_b": 3.0}, "finite_build_numfilaments_b"),

@@ -13,6 +13,7 @@ import dataclasses
 import math
 from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 from jax import grad
@@ -547,6 +548,27 @@ class SurfaceSolveReport:
 
 
 @dataclasses.dataclass(frozen=True)
+class LastEvaluation:
+    """Read-only readout of the most recent public evaluation.
+
+    ``value`` and ``grad`` are NaN on a failed solve or a rejected trial;
+    ``thresholds`` and ``term_values`` are immutable copies keyed by row and
+    term name. ``report`` is the solve's own report. ``rejection_reason`` is the
+    ``reject_solved`` reason or None. ``hard_row_values`` maps row names to the
+    hard signed row values when requested or computed by ``evaluate_alm_raw``,
+    and is None otherwise.
+    """
+
+    value: float
+    grad: np.ndarray
+    thresholds: Mapping[str, float]
+    term_values: Mapping[str, float]
+    report: SurfaceSolveReport
+    rejection_reason: str | None
+    hard_row_values: Mapping[str, float] | None
+
+
+@dataclasses.dataclass(frozen=True)
 class OffgridGateResult:
     """Fail-closed 4x off-grid ``max |B.n| / |B|`` gate result."""
 
@@ -1034,6 +1056,9 @@ class SingleStageProblem:
         self._last_grad = np.full(len(biot_savart.dof_names), float("nan"))
         self._last_rows = None
         self._last_thresholds = dict(settings.thresholds)
+        self._last_rejection_reason: str | None = None
+        self._last_hard_row_values: dict[str, float] | None = None
+        self._last_evaluation: LastEvaluation | None = None
         groups = packet.coil_groups
         self._tf_coils = tuple(biot_savart.coils[groups.tf[0] : groups.tf[0] + groups.tf[1]])
         self._banana_coils = tuple(
@@ -1279,6 +1304,10 @@ class SingleStageProblem:
         """The most recent surface-solve report."""
         return self._last_report
 
+    def last_evaluation(self) -> LastEvaluation | None:
+        """Readout of the most recent value_and_grad or evaluate_alm_raw call."""
+        return self._last_evaluation
+
     def term_values(self) -> Mapping[str, float]:
         """Weighted penalty terms at the last evaluated DOF vector."""
         return dict(self._last_term_values)
@@ -1287,11 +1316,44 @@ class SingleStageProblem:
         """ALM rows in ``constraint_table.ROW_ORDER`` order."""
         return self._row_names
 
-    def value_and_grad(self, x: np.ndarray) -> tuple[float, np.ndarray]:
-        """Penalty objective and gradient at ``x``; NaN on a failed solve."""
-        evaluation = self._evaluate(self._checked_x(x), with_rows=False)
+    def value_and_grad(
+        self,
+        x: np.ndarray,
+        *,
+        reject_solved=None,
+        with_hard_rows: bool = False,
+    ) -> tuple[float, np.ndarray]:
+        """Penalty objective and gradient at ``x``; NaN on a failed solve.
+
+        ``reject_solved`` is called with the trial DOF vector after a successful
+        surface solve and before any term is evaluated; a non-empty reason string
+        rejects the trial exactly like a failed solve. ``with_hard_rows`` also
+        computes the hard row values, values only, without changing the
+        objective or gradient.
+        """
+        if reject_solved is not None and not callable(reject_solved):
+            raise ValueError("reject_solved must be None or callable")
+        _bool_value("with_hard_rows", with_hard_rows)
+        evaluation = self._evaluate(
+            self._checked_x(x),
+            with_rows=False,
+            reject_solved=reject_solved,
+            with_hard_rows=with_hard_rows,
+        )
         if evaluation is None or not math.isfinite(evaluation.value):
-            return float("nan"), np.full(len(self.dof_names), float("nan"))
+            value = float("nan")
+            gradient = np.full(len(self.dof_names), float("nan"))
+            self._record_last_evaluation(
+                value=value,
+                grad=gradient,
+                rejection_reason=self._last_rejection_reason,
+            )
+            return value, gradient
+        self._record_last_evaluation(
+            value=evaluation.value,
+            grad=evaluation.grad,
+            rejection_reason=None,
+        )
         return evaluation.value, evaluation.grad
 
     def evaluate_alm_raw(self, x: np.ndarray) -> alm_adapter.RawEvaluation:
@@ -1304,7 +1366,7 @@ class SingleStageProblem:
             dict(evaluation.thresholds) if evaluation is not None else dict(self._last_thresholds)
         )
         if evaluation is None or not math.isfinite(evaluation.value):
-            return alm_adapter.RawEvaluation(
+            raw = alm_adapter.RawEvaluation(
                 base_value=float("nan"),
                 base_grad=np.full(n, float("nan")),
                 row_names=self._row_names,
@@ -1316,6 +1378,12 @@ class SingleStageProblem:
                 rejected=True,
                 diagnostics={"rejected_reason": "surface_solve_failed"},
             )
+            self._record_last_evaluation(
+                value=float("nan"),
+                grad=np.full(n, float("nan")),
+                rejection_reason=None,
+            )
+            return raw
         values, grads, hard, dual = evaluation.rows
         if not all(
             np.all(np.isfinite(array))
@@ -1327,7 +1395,7 @@ class SingleStageProblem:
                 dual,
             )
         ):
-            return alm_adapter.RawEvaluation(
+            raw = alm_adapter.RawEvaluation(
                 base_value=float("nan"),
                 base_grad=np.full(n, float("nan")),
                 row_names=self._row_names,
@@ -1339,7 +1407,13 @@ class SingleStageProblem:
                 rejected=True,
                 diagnostics={"rejected_reason": "nonfinite_evaluation"},
             )
-        return alm_adapter.RawEvaluation(
+            self._record_last_evaluation(
+                value=float("nan"),
+                grad=np.full(n, float("nan")),
+                rejection_reason=None,
+            )
+            return raw
+        raw = alm_adapter.RawEvaluation(
             base_value=float(evaluation.base_value),
             base_grad=np.array(evaluation.base_grad, copy=True),
             row_names=self._row_names,
@@ -1350,6 +1424,40 @@ class SingleStageProblem:
             thresholds=thresholds,
             rejected=False,
             diagnostics=self._diagnostics(),
+        )
+        self._record_last_evaluation(
+            value=evaluation.value,
+            grad=evaluation.grad,
+            rejection_reason=None,
+        )
+        return raw
+
+    def _record_last_evaluation(
+        self,
+        *,
+        value: float,
+        grad: np.ndarray,
+        rejection_reason: str | None,
+    ) -> None:
+        grad_copy = np.array(grad, dtype=float, copy=True)
+        grad_copy.setflags(write=False)
+        report = dataclasses.replace(
+            self._last_report,
+            abort_reasons=MappingProxyType(dict(self._last_report.abort_reasons)),
+        )
+        hard_values = self._last_hard_row_values
+        self._last_evaluation = LastEvaluation(
+            value=float(value),
+            grad=grad_copy,
+            thresholds=MappingProxyType(dict(self._last_thresholds)),
+            term_values=MappingProxyType(dict(self._last_term_values)),
+            report=report,
+            rejection_reason=rejection_reason,
+            hard_row_values=(
+                None
+                if hard_values is None
+                else MappingProxyType(dict(hard_values))
+            ),
         )
 
     def snapshot(self):
@@ -1450,7 +1558,14 @@ class SingleStageProblem:
             abort_reasons=abort,
         )
 
-    def _evaluate(self, x: np.ndarray, *, with_rows: bool) -> _Evaluation | None:
+    def _evaluate(
+        self,
+        x: np.ndarray,
+        *,
+        with_rows: bool,
+        reject_solved=None,
+        with_hard_rows: bool = False,
+    ) -> _Evaluation | None:
         entry = self._snapshot_solve_state()
         try:
             self._biot_savart.x = x
@@ -1464,7 +1579,25 @@ class SingleStageProblem:
                 self._last_value = float("nan")
                 self._last_grad = np.full(len(self.dof_names), float("nan"))
                 self._last_rows = None
+                self._last_rejection_reason = None
+                self._last_hard_row_values = None
                 return None
+            if reject_solved is not None:
+                reason = reject_solved(np.array(x, dtype=float, copy=True))
+                if reason is not None and (not isinstance(reason, str) or not reason):
+                    raise ValueError(
+                        "reject_solved must return None or a non-empty reason string"
+                    )
+                if reason is not None:
+                    self._restore_solve_state(entry)
+                    self._last_report = report
+                    self._last_term_values = {name: 0.0 for name in _TERM_NAMES}
+                    self._last_value = float("nan")
+                    self._last_grad = np.full(len(self.dof_names), float("nan"))
+                    self._last_rows = None
+                    self._last_rejection_reason = reason
+                    self._last_hard_row_values = None
+                    return None
             value = 0.0
             grad = np.zeros(len(self.dof_names))
             base_value = 0.0
@@ -1484,12 +1617,27 @@ class SingleStageProblem:
                     base_value += weighted
                     if gradient is not None:
                         base_grad = base_grad + gradient
-            rows = self._row_values(report, thresholds) if with_rows else None
+            rows = None
+            hard_row_values = None
+            if with_rows:
+                rows = self._row_values(report, thresholds)
+                hard_row_values = {
+                    name: float(hard_value)
+                    for name, hard_value in zip(self._row_names, rows[2])
+                }
+            elif with_hard_rows:
+                hard_rows = self._hard_row_values(thresholds)
+                hard_row_values = {
+                    name: float(hard_value)
+                    for name, hard_value in zip(self._row_names, hard_rows)
+                }
             self._last_report = report
             self._last_term_values = term_values
             self._last_value = float(value)
             self._last_grad = np.array(grad, copy=True)
             self._last_rows = rows
+            self._last_rejection_reason = None
+            self._last_hard_row_values = hard_row_values
             return _Evaluation(
                 float(value),
                 np.array(grad, copy=True),
@@ -1529,6 +1677,108 @@ class SingleStageProblem:
                 self._settings.device.lcfs_inboard_edge_cap_m(major, minor),
             )
         return {name: thresholds[name] for name in self._row_names}
+
+    def _lcfs_signed_values(self, thresholds) -> dict[str, float]:
+        self._lcfs_major.recompute_bell()
+        self._lcfs_minor.recompute_bell()
+        major = float(self._lcfs_major.J())
+        minor = float(self._lcfs_minor.J())
+        signed: dict[str, float] = {}
+        if "lcfs_major_radius" in self._row_names:
+            signed["lcfs_major_radius"] = major - thresholds["lcfs_major_radius"]
+        if "lcfs_outboard_edge" in self._row_names:
+            signed["lcfs_outboard_edge"] = (
+                major + minor - thresholds["lcfs_outboard_edge"]
+            )
+        if "lcfs_inboard_edge" in self._row_names:
+            signed["lcfs_inboard_edge"] = thresholds["lcfs_inboard_edge"] - (
+                major - minor
+            )
+        if "lcfs_minor_radius" in self._row_names:
+            signed["lcfs_minor_radius"] = minor - thresholds["lcfs_minor_radius"]
+        return signed
+
+    def _hard_row_values(self, thresholds) -> np.ndarray:
+        settings = self._settings
+        distance_smoothing = settings.smoothing["distance"]
+        curvature_smoothing = settings.smoothing["curvature"]
+        hard: dict[str, float] = {}
+
+        hard["coil_coil_spacing"] = _hard_curve_curve_signed(
+            self._curves, thresholds["coil_coil_spacing"]
+        )
+        hard["coil_surface_spacing"] = _hard_curve_surface_signed(
+            self._curves,
+            self._boozer_surface.surface,
+            thresholds["coil_surface_spacing"],
+        )
+        hard["max_curvature"] = max(
+            _hard_max_curvature_signed(curve, thresholds["max_curvature"])
+            for curve in self._banana_curves
+        )
+
+        length_rows = [
+            (CurveLength(curve), curve) for curve in self._banana_curves
+        ]
+        hard["coil_length_upper_bound"] = max(
+            float(objective.J()) - thresholds["coil_length_upper_bound"]
+            for objective, _curve in length_rows
+        )
+        hard["coil_length_min"] = max(
+            thresholds["coil_length_min"] - float(objective.J())
+            for objective, _curve in length_rows
+        )
+
+        poloidal_rows = [
+            coil_terms.smooth_max_poloidal_extent_signed_constraint(
+                curve,
+                settings.banana_surf_major_radius_m,
+                thresholds["poloidal_extent"],
+                curvature_smoothing,
+                self._biot_savart,
+            )
+            for curve in self._banana_curves
+        ]
+        hard["poloidal_extent"] = max(
+            poloidal_rows, key=lambda row: row[0]
+        )[2]
+
+        width_values = [
+            float(coil_terms.EllipseWidth(curve).J())
+            for curve in self._banana_curves
+        ]
+        hard["width_min"] = thresholds["width_min"] - min(width_values)
+        hard["width_max"] = max(width_values) - thresholds["width_max"]
+
+        self_rows = [
+            _self_intersect_signed_row(
+                curve,
+                thresholds["self_intersect"],
+                distance_smoothing,
+                self._biot_savart,
+            )
+            for curve in self._banana_curves
+        ]
+        hard["self_intersect"] = max(self_rows, key=lambda row: row[0])[2]
+
+        hard["banana_current_upper_bound"] = max(
+            abs(float(coil.current.get_value()))
+            - thresholds["banana_current_upper_bound"]
+            for coil in self._banana_coils
+        )
+
+        for name, term_name in (
+            ("hardware_keepout", "hardware_keepout"),
+            ("vessel_wall_band", "vessel_keepout"),
+        ):
+            term = self._terms[term_name]
+            if term.objective is None:
+                continue
+            _signed, hard_value = term.objective.row_values()
+            hard[name] = float(hard_value)
+
+        hard.update(self._lcfs_signed_values(thresholds))
+        return np.array([hard[name] for name in self._row_names], dtype=float)
 
     def _row_values(self, report: SurfaceSolveReport, thresholds):
         settings = self._settings
@@ -1631,8 +1881,9 @@ class SingleStageProblem:
         worst = max(poloidal_rows, key=lambda row: row[0])
         values["poloidal_extent"] = worst[0]
         grads["poloidal_extent"] = worst[1]
-        hard["poloidal_extent"] = worst[2]
-        dual["poloidal_extent"] = worst[2]
+        hard_poloidal = worst[2]
+        hard["poloidal_extent"] = hard_poloidal
+        dual["poloidal_extent"] = hard_poloidal
 
         width_terms = [
             (coil_terms.EllipseWidth(curve), curve) for curve in self._banana_curves
@@ -1663,19 +1914,26 @@ class SingleStageProblem:
         worst = max(self_rows, key=lambda row: row[0])
         values["self_intersect"] = worst[0]
         grads["self_intersect"] = worst[1]
-        hard["self_intersect"] = worst[2]
-        dual["self_intersect"] = worst[2]
+        hard_self = worst[2]
+        hard["self_intersect"] = hard_self
+        dual["self_intersect"] = hard_self
 
         current_rows = []
         for coil in self._banana_coils:
             current = coil.current
             magnitude = abs(float(current.get_value()))
             signed = magnitude - thresholds["banana_current_upper_bound"]
-            sign = 0.0 if magnitude == 0.0 else math.copysign(1.0, float(current.get_value()))
+            sign = (
+                0.0
+                if magnitude == 0.0
+                else math.copysign(1.0, float(current.get_value()))
+            )
             gradient = (
                 np.zeros(len(self.dof_names))
                 if settings.hold_banana_current
-                else np.asarray(current.vjp(np.array([sign]))(self._biot_savart), dtype=float)
+                else np.asarray(
+                    current.vjp(np.array([sign]))(self._biot_savart), dtype=float
+                )
             )
             current_rows.append((signed, gradient))
         worst = max(current_rows, key=lambda row: row[0])
@@ -1708,10 +1966,7 @@ class SingleStageProblem:
         return values_array, grads_array, hard_array, dual_array
 
     def _add_lcfs_rows(self, values, grads, hard, dual, thresholds) -> None:
-        self._lcfs_major.recompute_bell()
-        self._lcfs_minor.recompute_bell()
-        major = float(self._lcfs_major.J())
-        minor = float(self._lcfs_minor.J())
+        signed = self._lcfs_signed_values(thresholds)
         major_grad = _objective_gradient(self._lcfs_major, self._biot_savart)
         minor_grad = _objective_gradient(self._lcfs_minor, self._biot_savart)
         _major, _minor, surface = _live_winding_radii(
@@ -1719,42 +1974,31 @@ class SingleStageProblem:
             self._settings.banana_surf_major_radius_m,
             self._settings.banana_surf_radius_m,
         )
+        for name, value in signed.items():
+            values[name] = value
+            hard[name] = value
+            dual[name] = value
         if "lcfs_major_radius" in self._row_names:
-            values["lcfs_major_radius"] = major - thresholds["lcfs_major_radius"]
             grads["lcfs_major_radius"] = major_grad + _surface_coefficient_gradient(
                 surface, (("rc(0,0)", -1.0),), self._biot_savart
             )
-            hard["lcfs_major_radius"] = values["lcfs_major_radius"]
-            dual["lcfs_major_radius"] = values["lcfs_major_radius"]
         if "lcfs_outboard_edge" in self._row_names:
-            value = major + minor - thresholds["lcfs_outboard_edge"]
             gradient = major_grad + minor_grad
             gradient = gradient + _surface_coefficient_gradient(
                 surface, (("rc(0,0)", -1.0), ("rc(1,0)", -1.0)), self._biot_savart
             )
-            values["lcfs_outboard_edge"] = value
             grads["lcfs_outboard_edge"] = gradient
-            hard["lcfs_outboard_edge"] = value
-            dual["lcfs_outboard_edge"] = value
         if "lcfs_inboard_edge" in self._row_names:
-            value = thresholds["lcfs_inboard_edge"] - (major - minor)
             gradient = -major_grad + minor_grad
             gradient = gradient + _surface_coefficient_gradient(
                 surface, (("rc(0,0)", 1.0), ("rc(1,0)", -1.0)), self._biot_savart
             )
-            values["lcfs_inboard_edge"] = value
             grads["lcfs_inboard_edge"] = gradient
-            hard["lcfs_inboard_edge"] = value
-            dual["lcfs_inboard_edge"] = value
         if "lcfs_minor_radius" in self._row_names:
-            value = minor - thresholds["lcfs_minor_radius"]
             gradient = minor_grad + _surface_coefficient_gradient(
                 surface, (("rc(1,0)", -1.0),), self._biot_savart
             )
-            values["lcfs_minor_radius"] = value
             grads["lcfs_minor_radius"] = gradient
-            hard["lcfs_minor_radius"] = value
-            dual["lcfs_minor_radius"] = value
 
     def _diagnostics(self) -> dict[str, object]:
         by_name = {}

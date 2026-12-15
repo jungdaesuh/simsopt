@@ -55,6 +55,7 @@ def _spec(**overrides):
         "coil_plasma_min_dist_m": 0.1,
         "channel_width_binormal_m": 0.4,
         "channel_depth_normal_m": 0.2,
+        "channel_inner_radius_margin_m": 0.25,
         "single_filament_min_bend_radius_m": 0.5,
         "finite_build_numfilaments_n": 2,
         "finite_build_numfilaments_b": 3,
@@ -66,12 +67,19 @@ def _spec(**overrides):
         "hardware_keepout_safety_margin_m": 0.1,
         "vacuum_vessel_major_radius_m": 3.0,
         "vacuum_vessel_minor_radius_m": 1.5,
+        "tf_coil_count": 16,
+        "tf_coil_major_radius_m": 4.0,
+        "tf_coil_minor_radius_m": 1.0,
         "winding_surface_major_radius_m": 2.8,
         "winding_minor_radius_m": 0.8,
+        "winding_surface_major_radius_min_m": 2.5,
+        "winding_surface_major_radius_max_m": 3.5,
+        "winding_minor_radius_min_m": 0.5,
+        "winding_minor_radius_max_m": 1.0,
         "tf_current_default_a": -1000.0,
         "banana_current_default_a": 1000.0,
         "volume_target_m3": 2.0,
-        "toroidal_flux_wb": 0.5,
+        "toroidal_flux_s": 0.5,
         "pack_width_binormal_m": 0.3,
         "pack_depth_normal_m": 0.2,
     }
@@ -126,7 +134,7 @@ def _fields():
     return handoff.ResumePacketFields(
         tf_current_A=1.0,
         major_radius_m=3.0,
-        toroidal_flux_Wb=0.5,
+        toroidal_flux_s=0.5,
         banana_surf_radius_m=0.5,
         order=1,
         banana_init_current_A=0.1,
@@ -285,7 +293,7 @@ def _real_packet(directory, *, banana_symmetry=False):
     fields = handoff.ResumePacketFields(
         tf_current_A=1.0,
         major_radius_m=1.4714,
-        toroidal_flux_Wb=0.5,
+        toroidal_flux_s=0.5,
         banana_surf_radius_m=0.6,
         order=3,
         banana_init_current_A=2.0e5,
@@ -1062,6 +1070,149 @@ class RealFieldTests(unittest.TestCase):
         self.assertGreater(errors[0], errors[-1])
         self.assertLess(errors[-1], 1.0e-3)
 
+    @staticmethod
+    def _trial_x(problem):
+        x0 = problem.x.copy()
+        names = list(problem.dof_names)
+        index = next(i for i, name in enumerate(names) if name.endswith(":phic(0)"))
+        direction = np.zeros(x0.size)
+        direction[index] = 1.0
+        return x0 + 1.0e-2 * direction
+
+    def test_value_and_grad_reject_solved_skips_terms_and_restores_state(self):
+        problem = self.centered_problem
+        x0 = problem.x.copy()
+        value_before, gradient_before = problem.value_and_grad(x0)
+        trial = self._trial_x(problem)
+        seen = []
+        reason = "synthetic_rejected_trial"
+
+        def reject(trial_x):
+            seen.append(np.array(trial_x, copy=True))
+            return reason
+
+        with mock.patch.object(
+            problem._terms["length"],
+            "value",
+            side_effect=AssertionError("term evaluated"),
+        ):
+            value, gradient = problem.value_and_grad(trial, reject_solved=reject)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(np.array_equal(seen[0], trial))
+        self.assertTrue(math.isnan(value))
+        self.assertTrue(np.all(np.isnan(gradient)))
+        self.assertEqual(gradient.shape, (len(problem.dof_names),))
+        evaluation = problem.last_evaluation()
+        self.assertIsNotNone(evaluation)
+        self.assertEqual(evaluation.rejection_reason, reason)
+        self.assertTrue(math.isnan(evaluation.value))
+        self.assertTrue(np.all(np.isnan(evaluation.grad)))
+        self.assertIsNone(evaluation.hard_row_values)
+        self.assertTrue(evaluation.report.success)
+        value_after, gradient_after = problem.value_and_grad(x0)
+        self.assertEqual(value_before, value_after)
+        self.assertTrue(np.array_equal(gradient_before, gradient_after))
+
+    def test_value_and_grad_keep_callbacks_match_plain_call(self):
+        problem = self.centered_problem
+        x0 = problem.x.copy()
+        plain_value, plain_gradient = problem.value_and_grad(x0)
+        explicit_value, explicit_gradient = problem.value_and_grad(
+            x0, reject_solved=None
+        )
+        seen = []
+
+        def keep(trial_x):
+            seen.append(np.array(trial_x, copy=True))
+            return None
+
+        kept_value, kept_gradient = problem.value_and_grad(x0, reject_solved=keep)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(np.array_equal(seen[0], x0))
+        self.assertEqual(explicit_value, plain_value)
+        self.assertTrue(np.array_equal(explicit_gradient, plain_gradient))
+        self.assertEqual(kept_value, plain_value)
+        self.assertTrue(np.array_equal(kept_gradient, plain_gradient))
+
+    def test_value_and_grad_with_hard_rows_matches_alm_raw(self):
+        problem = self.centered_problem
+        x0 = problem.x.copy()
+        plain_value, plain_gradient = problem.value_and_grad(x0)
+        hard_value, hard_gradient = problem.value_and_grad(x0, with_hard_rows=True)
+        self.assertEqual(hard_value, plain_value)
+        self.assertTrue(np.array_equal(hard_gradient, plain_gradient))
+        evaluation = problem.last_evaluation()
+        self.assertIsNotNone(evaluation)
+        self.assertIsNotNone(evaluation.hard_row_values)
+        self.assertEqual(set(evaluation.hard_row_values), set(problem.alm_row_names()))
+        self.assertFalse(evaluation.grad.flags.writeable)
+        with self.assertRaises(TypeError):
+            evaluation.hard_row_values["coil_coil_spacing"] = 0.0
+        raw = problem.evaluate_alm_raw(x0)
+        self.assertFalse(raw.rejected)
+        expected = {
+            name: float(value)
+            for name, value in zip(raw.row_names, raw.hard_values)
+        }
+        self.assertEqual(dict(evaluation.hard_row_values), expected)
+        raw_evaluation = problem.last_evaluation()
+        self.assertIsNotNone(raw_evaluation)
+        self.assertEqual(dict(raw_evaluation.hard_row_values), expected)
+
+    def test_last_evaluation_after_success_failed_solve_and_rejection(self):
+        problem, _settings_value = self._problem()
+        self.assertIsNone(problem.last_evaluation())
+        x0 = problem.x.copy()
+        value, gradient = problem.value_and_grad(x0)
+        success = problem.last_evaluation()
+        self.assertIsNotNone(success)
+        self.assertEqual(success.value, value)
+        self.assertTrue(np.array_equal(success.grad, gradient))
+        self.assertFalse(success.grad.flags.writeable)
+        self.assertEqual(dict(success.term_values), dict(problem.term_values()))
+        self.assertEqual(success.report, problem.last_surface_solve)
+        self.assertIsNot(success.report, problem.last_surface_solve)
+        self.assertIsNone(success.rejection_reason)
+        self.assertIsNone(success.hard_row_values)
+        with self.assertRaises(TypeError):
+            success.term_values["res"] = 0.0
+        raw = problem.evaluate_alm_raw(x0)
+        self.assertFalse(raw.rejected)
+        raw_evaluation = problem.last_evaluation()
+        self.assertIsNotNone(raw_evaluation)
+        self.assertEqual(raw_evaluation.value, value)
+        self.assertTrue(np.array_equal(raw_evaluation.grad, gradient))
+        self.assertEqual(dict(raw_evaluation.thresholds), raw.thresholds)
+        self.assertIsNotNone(raw_evaluation.hard_row_values)
+        trial = self._trial_x(problem)
+        with mock.patch.object(
+            problem.boozer_surface, "run_code", return_value={"success": False}
+        ):
+            failed_value, failed_gradient = problem.value_and_grad(trial)
+        self.assertTrue(math.isnan(failed_value))
+        self.assertTrue(np.all(np.isnan(failed_gradient)))
+        failed = problem.last_evaluation()
+        self.assertIsNotNone(failed)
+        self.assertTrue(math.isnan(failed.value))
+        self.assertTrue(np.all(np.isnan(failed.grad)))
+        self.assertFalse(failed.report.success)
+        self.assertIsNone(failed.rejection_reason)
+        self.assertIsNone(failed.hard_row_values)
+        self.assertTrue(all(entry == 0.0 for entry in failed.term_values.values()))
+        reason = "synthetic_rejection_reason"
+        rejected_value, rejected_gradient = problem.value_and_grad(
+            trial, reject_solved=lambda trial_x: reason
+        )
+        self.assertTrue(math.isnan(rejected_value))
+        self.assertTrue(np.all(np.isnan(rejected_gradient)))
+        rejected = problem.last_evaluation()
+        self.assertIsNotNone(rejected)
+        self.assertTrue(math.isnan(rejected.value))
+        self.assertTrue(np.all(np.isnan(rejected.grad)))
+        self.assertTrue(rejected.report.success)
+        self.assertEqual(rejected.rejection_reason, reason)
+        self.assertIsNone(rejected.hard_row_values)
+
     def test_value_and_grad_taylor(self):
         centered = self.centered_problem
         _raw, value_errors, base_errors, _row_errors = self._taylor_every_row(
@@ -1352,6 +1503,62 @@ class KeepoutWiringTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as name:
             args, manifest = self._sdf_config(Path(name))
             self._check_only(args, manifest)
+
+    def test_values_only_hard_rows_match_gradient_path_without_row_gradients(self):
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            packet, _volume = _real_packet(directory, banana_symmetry=True)
+            args, _export = self._point_cloud_config(directory)
+            spec = _real_spec()
+            config = keepout.keepout_config_from_args(
+                args, stage="single_stage", device=spec
+            )
+            loaded = keepout.load_keepout(config, device=spec)
+            self.assertIsNotNone(loaded)
+            settings = sso.single_stage_settings_from_args(
+                args, packet, loaded, device=spec
+            )
+            problem = sso.build_single_stage_problem(packet, WOUT, settings)
+            self.assertGreaterEqual(len(problem._banana_curves), 2)
+            self.assertIn("hardware_keepout", problem.alm_row_names())
+            x0 = problem.x.copy()
+            raw = problem.evaluate_alm_raw(x0)
+            self.assertFalse(raw.rejected)
+            expected = {
+                row_name: float(hard_value)
+                for row_name, hard_value in zip(raw.row_names, raw.hard_values)
+            }
+            keepout_term = problem._terms["hardware_keepout"].objective
+            with mock.patch.object(
+                sso,
+                "smooth_min_curve_curve_signed_constraint",
+                side_effect=AssertionError("coil-coil row gradient evaluated"),
+            ), mock.patch.object(
+                sso,
+                "_curve_surface_signed_row",
+                side_effect=AssertionError("coil-surface row gradient evaluated"),
+            ), mock.patch.object(
+                keepout_term,
+                "alm_row",
+                side_effect=AssertionError("keep-out row gradient evaluated"),
+            ):
+                value, gradient = problem.value_and_grad(x0, with_hard_rows=True)
+            evaluation = problem.last_evaluation()
+            self.assertIsNotNone(evaluation)
+            self.assertIsNotNone(evaluation.hard_row_values)
+            self.assertEqual(evaluation.value, value)
+            self.assertTrue(np.array_equal(evaluation.grad, gradient))
+            actual = dict(evaluation.hard_row_values)
+            self.assertEqual(set(actual), set(expected))
+            for row_name in expected:
+                with self.subTest(row=row_name):
+                    self.assertEqual(
+                        np.float64(actual[row_name]).tobytes(),
+                        np.float64(expected[row_name]).tobytes(),
+                    )
+            plain_value, plain_gradient = problem.value_and_grad(x0)
+            self.assertEqual(plain_value, value)
+            self.assertTrue(np.array_equal(plain_gradient, gradient))
 
 
 if __name__ == "__main__":

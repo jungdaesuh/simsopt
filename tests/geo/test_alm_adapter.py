@@ -36,7 +36,7 @@ class _Dofs:
 
 
 def _problem(x0=(3.0, 2.0), *, stage="single_stage", rows=(ROW,), limit=1.0, f_scale=1.0,
-             nan_if=None, fail_on_call=None, live=False, **fields):
+             nan_if=None, reject_if=None, fail_on_call=None, live=False, **fields):
     """min |x|^2 / f_scale subject to limit - x[0] <= 0 (one row per name)."""
     dofs = _Dofs(x0)
 
@@ -51,10 +51,11 @@ def _problem(x0=(3.0, 2.0), *, stage="single_stage", rows=(ROW,), limit=1.0, f_s
         base = float(x @ x) / f_scale
         if nan_if is not None and nan_if(x):
             base = float("nan")
+        rejected = bool(reject_if(x)) if reject_if is not None else False
         return alm_adapter.RawEvaluation(
             base_value=base, base_grad=2.0 * x / f_scale, row_names=tuple(rows), values=values,
             grads=np.tile([-1.0, 0.5 * x[1] if live else 0.0], (len(rows), 1)), hard_values=values,
-            dual_update_values=values, thresholds={name: threshold for name in rows}, rejected=False,
+            dual_update_values=values, thresholds={name: threshold for name in rows}, rejected=rejected,
             diagnostics={"calls": dofs.calls},
         )
 
@@ -80,6 +81,47 @@ def _controls(stage="single_stage", argv=()):
 
 def _replace(problem, **fields):
     return alm_adapter.AlmProblem(**{**problem.__dict__, **fields})
+
+
+def _record_evaluations(problem):
+    """Wrap ``problem.evaluate``; record each raw call's x bytes and usability."""
+    calls = []
+    inner = problem.evaluate
+
+    def evaluate(x):
+        raw = inner(x)
+        finite = bool(np.isfinite(raw.base_value)) and all(
+            bool(np.all(np.isfinite(array)))
+            for array in (
+                raw.base_grad, raw.values, raw.grads, raw.hard_values, raw.dual_update_values,
+            )
+        )
+        calls.append((np.array(x, dtype=np.float64).tobytes(), not raw.rejected and finite))
+        return raw
+
+    return _replace(problem, evaluate=evaluate), calls
+
+
+def _evaluation_counts(calls, x0, projected_x0=None):
+    x0_keys = {np.array(x0, dtype=np.float64).tobytes()}
+    if projected_x0 is not None:
+        x0_keys.add(np.array(projected_x0, dtype=np.float64).tobytes())
+    unusable = sum(1 for _key, usable in calls if not usable)
+    usable_away = sum(1 for key, usable in calls if usable and key not in x0_keys)
+    return unusable, usable_away
+
+
+def _spy_solver_termination_reason(monkeypatch):
+    original = simsopt_alm.minimize_alm
+    reasons = []
+
+    def spy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        reasons.append(result.termination_reason)
+        return result
+
+    monkeypatch.setattr(simsopt_alm, "minimize_alm", spy)
+    return reasons
 
 
 def _assert_rejected_before_dofs(problem, dofs, controls, message, resume=None):
@@ -302,6 +344,104 @@ def test_activity_tolerances_pass_through_to_resolve_rows(monkeypatch):
     assert seen == [tolerances]
 
 
+def test_raw_evaluation_activity_tolerances_are_a_read_only_copy():
+    tolerances = {ROW: 0.25}
+    raw = alm_adapter.RawEvaluation(
+        base_value=1.0, base_grad=np.ones(2), row_names=(ROW,), values=np.zeros(1), grads=np.zeros((1, 2)),
+        hard_values=np.zeros(1), dual_update_values=np.zeros(1), thresholds={ROW: 1.0}, rejected=False,
+        diagnostics={}, activity_tolerances=tolerances)
+    tolerances[ROW] = 0.0
+    assert dict(raw.activity_tolerances) == {ROW: 0.25}
+    with pytest.raises(TypeError):
+        raw.activity_tolerances[ROW] = 0.0
+    default = alm_adapter.RawEvaluation(
+        base_value=1.0, base_grad=np.ones(2), row_names=(ROW,), values=np.zeros(1), grads=np.zeros((1, 2)),
+        hard_values=np.zeros(1), dual_update_values=np.zeros(1), thresholds={ROW: 1.0}, rejected=False,
+        diagnostics={})
+    assert default.activity_tolerances is None
+
+
+def test_per_evaluation_activity_tolerances_reach_the_library(monkeypatch):
+    rows = (ROW, "max_curvature")
+    problem_tolerances = {ROW: 0.004, "max_curvature": 0.05}
+    raw_tolerances = {ROW: 0.25, "max_curvature": 0.5}
+    problem, dofs = _problem(stage="stage2", rows=rows, activity_tolerances=problem_tolerances)
+    inner = problem.evaluate
+
+    def with_tolerances(x):
+        raw = inner(x)
+        return alm_adapter.RawEvaluation(**{**raw.__dict__, "activity_tolerances": raw_tolerances})
+
+    problem = _replace(problem, evaluate=with_tolerances)
+    original = simsopt_alm.minimize_alm
+    received = []
+
+    def spy(x0, constraint_names, evaluate_problem, settings, inner_options, *args, **kwargs):
+        def recording(x, multipliers, penalty):
+            evaluation = evaluate_problem(x, multipliers, penalty)
+            received.append(np.asarray(evaluation["constraint_activity_tolerances"]).copy())
+            return evaluation
+
+        return original(x0, constraint_names, recording, settings, inner_options, *args, **kwargs)
+
+    monkeypatch.setattr(simsopt_alm, "minimize_alm", spy)
+    outcome = alm_adapter.run_alm(problem, _controls("stage2"))
+    assert outcome.row_names == rows
+    assert received and all(array.tolist() == [0.25, 0.5] for array in received)
+    assert all(array.tolist() != [0.004, 0.05] for array in received)
+
+
+def test_per_evaluation_stage2_activity_tolerances_require_every_row():
+    rows = (ROW, "max_curvature")
+    problem, dofs = _problem(stage="stage2", rows=rows)
+    inner = problem.evaluate
+
+    def missing_row(x):
+        raw = inner(x)
+        return alm_adapter.RawEvaluation(**{**raw.__dict__, "activity_tolerances": {ROW: 0.25}})
+
+    problem = _replace(problem, evaluate=missing_row)
+    before = dofs.x.copy()
+    with pytest.raises(ValueError, match="activity_tolerances is missing row 'max_curvature'"):
+        alm_adapter.run_alm(problem, _controls("stage2"))
+    assert dofs.x.tobytes() == before.tobytes() and dofs.calls == 1
+
+
+def test_none_raw_activity_tolerances_match_the_problem_mapping_bitwise(monkeypatch):
+    rows = (ROW, "max_curvature")
+    problem_tolerances = {ROW: 0.004, "max_curvature": 0.05}
+    original = simsopt_alm.minimize_alm
+    received = []
+
+    def spy(x0, constraint_names, evaluate_problem, settings, inner_options, *args, **kwargs):
+        def recording(x, multipliers, penalty):
+            evaluation = evaluate_problem(x, multipliers, penalty)
+            received.append(np.asarray(evaluation["constraint_activity_tolerances"]).copy())
+            return evaluation
+
+        return original(x0, constraint_names, recording, settings, inner_options, *args, **kwargs)
+
+    monkeypatch.setattr(simsopt_alm, "minimize_alm", spy)
+    default_problem, _ = _problem(stage="stage2", rows=rows, activity_tolerances=problem_tolerances)
+    default_outcome = alm_adapter.run_alm(default_problem, _controls("stage2"))
+    default_received = list(received)
+    received.clear()
+    explicit_problem, _ = _problem(stage="stage2", rows=rows, activity_tolerances=problem_tolerances)
+    inner = explicit_problem.evaluate
+
+    def explicit_none(x):
+        raw = inner(x)
+        return alm_adapter.RawEvaluation(**{**raw.__dict__, "activity_tolerances": None})
+
+    explicit_outcome = alm_adapter.run_alm(
+        _replace(explicit_problem, evaluate=explicit_none), _controls("stage2"))
+    assert default_received and all(array.tolist() == [0.004, 0.05] for array in default_received)
+    assert len(received) == len(default_received)
+    assert all(left.tobytes() == right.tobytes() for left, right in zip(default_received, received))
+    assert explicit_outcome.x.tobytes() == default_outcome.x.tobytes()
+    assert explicit_outcome.results_fields() == default_outcome.results_fields()
+
+
 # --- CLI ---------------------------------------------------------------------------
 
 STAGE2_DEFAULTS = {
@@ -495,6 +635,8 @@ def test_converged_outcome_history_and_results_fields():
     problem, dofs = _problem()
     outcome = alm_adapter.run_alm(problem, _controls())
     assert outcome.success and outcome.converged_to_tolerances and outcome.termination_reason == "converged"
+    assert outcome.termination_reason == outcome.solver_termination_reason
+    assert outcome.usable_evaluations_away_from_x0 > 0
     assert np.allclose(outcome.x, [1.0, 0.0], atol=1e-5) and dofs.x.tobytes() == outcome.x.tobytes()
     required = {"inner_success", "signal_mismatch_active", "multiplier_cap_binding", "hard_positive_shift_zero",
                 "meaningful_progress", "infeasible_stall", "inner_iterations", "inner_attempts",
@@ -504,6 +646,9 @@ def test_converged_outcome_history_and_results_fields():
     assert fields["ALM_SCALE_RULES_DIGEST"] == constraint_table.scale_rules_digest("single_stage")
     assert fields["ALM_SCHEMA_VERSION"] == alm_adapter.ALM_SCHEMA_VERSION
     assert fields["ALM_CONSTRAINT_SCALES"] == [1.0] and fields["ALM_CONSTRAINT_SCALE_SOURCES"] == [f"threshold:{ROW}"]
+    assert fields["ALM_SOLVER_TERMINATION_REASON"] == "converged"
+    assert fields["ALM_UNUSABLE_EVALUATIONS"] == outcome.unusable_evaluations
+    assert fields["ALM_USABLE_EVALUATIONS_AWAY_FROM_X0"] == outcome.usable_evaluations_away_from_x0
     json.dumps(fields, allow_nan=False)
 
 
@@ -552,13 +697,147 @@ def test_non_finite_trials_are_rejected_and_the_run_recovers():
     assert any(rejected) and outcome.termination_reason == "converged"
 
 
-def test_every_trial_failing_stops_with_an_explicit_reason():
+def test_every_trial_rejected_stops_with_every_trial_rejected(monkeypatch):
+    x0 = np.array([0.5, 2.0])
+    problem, dofs = _problem(x0, reject_if=lambda x: not np.array_equal(x, x0))
+    problem, calls = _record_evaluations(problem)
+    solver_reasons = _spy_solver_termination_reason(monkeypatch)
+    outcome = alm_adapter.run_alm(problem, _controls())
+    unusable, usable_away = _evaluation_counts(calls, x0)
+    assert not outcome.success and outcome.termination_reason == "every_trial_rejected"
+    assert outcome.solver_termination_reason == solver_reasons[-1]
+    assert outcome.solver_termination_reason != "every_trial_rejected"
+    assert unusable > 0 and usable_away == 0
+    assert outcome.unusable_evaluations == unusable
+    assert outcome.usable_evaluations_away_from_x0 == usable_away
+    fields = outcome.results_fields()
+    assert fields["ALM_TERMINATION_REASON"] == "every_trial_rejected"
+    assert fields["ALM_SOLVER_TERMINATION_REASON"] == solver_reasons[-1]
+    assert fields["ALM_UNUSABLE_EVALUATIONS"] == unusable
+    assert fields["ALM_USABLE_EVALUATIONS_AWAY_FROM_X0"] == usable_away
+    assert fields["ALM_SUCCESS"] is False
+    json.dumps(fields, allow_nan=False)
+
+
+def test_every_trial_failing_stops_with_an_explicit_reason(monkeypatch):
     x0 = np.array([0.5, 2.0])
     problem, dofs = _problem(x0, nan_if=lambda x: not np.array_equal(x, x0))
+    problem, calls = _record_evaluations(problem)
+    solver_reasons = _spy_solver_termination_reason(monkeypatch)
     outcome = alm_adapter.run_alm(problem, _controls())
-    assert not outcome.success and outcome.termination_reason == "penalty_cap_reached"
+    unusable, usable_away = _evaluation_counts(calls, x0)
+    assert not outcome.success and outcome.termination_reason == "every_trial_rejected"
+    assert outcome.solver_termination_reason == solver_reasons[-1] != "every_trial_rejected"
+    assert unusable > 0 and usable_away == 0
+    assert outcome.unusable_evaluations == unusable
+    assert outcome.usable_evaluations_away_from_x0 == usable_away
+    fields = outcome.results_fields()
+    assert fields["ALM_TERMINATION_REASON"] == "every_trial_rejected"
+    assert fields["ALM_SOLVER_TERMINATION_REASON"] == outcome.solver_termination_reason
+    assert fields["ALM_UNUSABLE_EVALUATIONS"] == unusable
+    assert fields["ALM_USABLE_EVALUATIONS_AWAY_FROM_X0"] == usable_away
+    assert fields["ALM_SUCCESS"] is False
     assert outcome.x.tolist() == x0.tolist()
     assert all(entry["infeasible_stall"] for entry in outcome.history[:-1])
+    json.dumps(fields, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    "unusable, away, converged, expected",
+    [
+        (0, 0, False, False),
+        (0, 0, True, False),
+        (0, 3, False, False),
+        (1, 0, False, True),
+        (1, 0, True, False),
+        (1, 3, False, False),
+        (1, 3, True, False),
+        (4, 0, False, True),
+    ],
+)
+def test_every_trial_rejected_rule_requires_failure_and_no_convergence(
+    unusable, away, converged, expected
+):
+    assert alm_adapter._every_trial_rejected(unusable, away, converged) is expected
+
+
+def test_every_trial_rejected_with_clipped_x0_and_resume(monkeypatch):
+    x0 = np.array([0.5, 2.0])
+    projected = np.array([0.5, 1.0])
+    bounds = ((None, None), (None, 1.0))
+
+    def reject_away_from_start(x):
+        return not (np.array_equal(x, x0) or np.array_equal(x, projected))
+
+    problem, dofs = _problem(x0, reject_if=reject_away_from_start, base_bounds=bounds)
+    problem, calls = _record_evaluations(problem)
+    solver_reasons = _spy_solver_termination_reason(monkeypatch)
+    outcome, checkpoints = _run_with_checkpoints(problem, _controls())
+    unusable, usable_away = _evaluation_counts(calls, x0, projected)
+    assert not outcome.success and outcome.termination_reason == "every_trial_rejected"
+    assert outcome.solver_termination_reason == solver_reasons[-1] != "every_trial_rejected"
+    assert unusable > 0 and usable_away == 0
+    assert outcome.unusable_evaluations == unusable
+    assert outcome.usable_evaluations_away_from_x0 == usable_away
+    assert outcome.x.tobytes() == projected.tobytes()
+    assert all(cp.payload["initial_x0"] == x0.tolist() for cp in checkpoints)
+    assert all(cp.payload["projected_initial_x0"] == projected.tolist() for cp in checkpoints)
+    checkpoint = next(
+        cp for cp in checkpoints
+        if cp.payload["resume_policy"]["resume_eligible"]
+        and 0 < cp.payload["resume_policy"]["completed_outer_iterations"] < outcome.outer_iterations
+    )
+    payload = _written(checkpoint)
+    resumed_problem, resumed_dofs = _problem(
+        payload["x"], reject_if=reject_away_from_start, base_bounds=bounds
+    )
+    resumed = alm_adapter.run_alm(resumed_problem, _controls(), resume=payload)
+    assert resumed.termination_reason == "every_trial_rejected"
+    assert resumed.solver_termination_reason == outcome.solver_termination_reason
+    assert resumed.success == outcome.success
+    assert resumed.x.tobytes() == outcome.x.tobytes()
+    assert resumed.outer_iterations == outcome.outer_iterations
+    assert resumed.unusable_evaluations == outcome.unusable_evaluations
+    assert resumed.usable_evaluations_away_from_x0 == outcome.usable_evaluations_away_from_x0
+    assert resumed.results_fields()["ALM_UNUSABLE_EVALUATIONS"] == unusable
+    assert resumed.results_fields()["ALM_USABLE_EVALUATIONS_AWAY_FROM_X0"] == usable_away
+    json.dumps(resumed.results_fields(), allow_nan=False)
+
+
+def test_on_accepted_process_budget_returns_the_library_budget_outcome():
+    assert alm_adapter.ProcessBudgetExhausted is simsopt_alm.ALMProcessBudgetExhausted
+    problem, dofs = _problem()
+    accepted = []
+    calls = 0
+
+    def on_accepted(x, terms):
+        nonlocal calls
+        calls += 1
+        accepted.append(np.array(x, dtype=np.float64))
+        if len(accepted) == 2:
+            raise alm_adapter.ProcessBudgetExhausted("accepted-iteration budget spent")
+
+    outcome = alm_adapter.run_alm(
+        problem, _controls(), callbacks=alm_adapter.AlmCallbacks(on_accepted=on_accepted))
+    assert isinstance(outcome, alm_adapter.AlmOutcome)
+    assert outcome.termination_reason == "process_budget_exhausted"
+    assert outcome.solver_termination_reason == "process_budget_exhausted"
+    assert not outcome.success
+    assert calls == len(accepted) == 2
+    assert outcome.history and outcome.history[-1]["action"] == "process_budget_exhausted"
+    fields = outcome.results_fields()
+    expected = {
+        "ALM_SCHEMA_VERSION", "ALM_SCALE_RULES_DIGEST", "ALM_SUCCESS", "ALM_CONVERGED_TO_TOLERANCES",
+        "ALM_TERMINATION_REASON", "ALM_SOLVER_TERMINATION_REASON", "ALM_UNUSABLE_EVALUATIONS",
+        "ALM_USABLE_EVALUATIONS_AWAY_FROM_X0", "ALM_OUTER_ITERATIONS", "ALM_NIT", "ALM_CONSTRAINT_NAMES",
+        "ALM_RAW_CONSTRAINT_VALUES", "ALM_NORMALIZED_CONSTRAINT_VALUES", "ALM_CONSTRAINT_SCALES",
+        "ALM_CONSTRAINT_SCALE_SOURCES", "ALM_MULTIPLIERS", "ALM_PENALTY", "ALM_RESTORED_BEST_FEASIBLE",
+        "ALM_BEST_FEASIBLE_X", "ALM_HISTORY_LENGTH",
+    }
+    assert set(fields) == expected
+    assert fields["ALM_TERMINATION_REASON"] == fields["ALM_SOLVER_TERMINATION_REASON"] == "process_budget_exhausted"
+    assert fields["ALM_SUCCESS"] is False
+    json.dumps(fields, allow_nan=False)
 
 
 # --- State file and resume -----------------------------------------------------------
@@ -597,6 +876,131 @@ def test_matching_resume_continues_the_run(live):
     initial = _written(checkpoints[0])
     from_zero = alm_adapter.run_alm(_problem(rows=rows, live=live)[0], _controls(), resume=initial)
     assert from_zero.x.tobytes() == full.x.tobytes()
+
+
+def test_history_projects_gap_fields_with_library_values(monkeypatch):
+    recorder_class = alm_adapter.ALMHistoryRecorder
+    original_history = recorder_class.history
+    captured = []
+
+    def spy(self):
+        entries = original_history(self)
+        captured.append(entries)
+        return entries
+
+    monkeypatch.setattr(recorder_class, "history", spy)
+    problem, dofs = _problem(rows=(ROW, LIVE_ROW))
+    outcome, checkpoints = _run_with_checkpoints(problem, _controls())
+    library_entries = captured[-1]
+    assert library_entries and len(library_entries) == len(outcome.history)
+    gap_keys = (
+        "constraint_names",
+        "surrogate_minus_hard_normalized_gap",
+        "surrogate_hard_sign_mismatch_by_constraint",
+        "effective_feasibility_tolerance",
+    )
+    for library_entry, projected in zip(library_entries, outcome.history):
+        for key in gap_keys:
+            assert key in library_entry
+            assert key in projected
+            assert projected[key] == library_entry[key]
+    assert all(entry["constraint_names"] == [ROW, LIVE_ROW] for entry in outcome.history)
+    assert all(len(entry["surrogate_minus_hard_normalized_gap"]) == 2 for entry in outcome.history)
+    assert all(len(entry["surrogate_hard_sign_mismatch_by_constraint"]) == 2 for entry in outcome.history)
+    for checkpoint in checkpoints:
+        projected_history = checkpoint.payload["history"]
+        assert len(projected_history) <= len(library_entries)
+        for library_entry, projected in zip(library_entries, projected_history):
+            for key in gap_keys:
+                assert key in projected
+                assert projected[key] == library_entry[key]
+
+
+def test_resume_carries_evaluation_counts_and_outcome():
+    x0 = np.array([3.0, 2.0])
+    reject_once = {"done": False}
+
+    def nan_once(x):
+        if not reject_once["done"] and not np.array_equal(x, x0):
+            reject_once["done"] = True
+            return True
+        return False
+
+    problem, dofs = _problem(x0, nan_if=nan_once)
+    full, checkpoints = _run_with_checkpoints(problem, _controls())
+    assert full.unusable_evaluations > 0
+    assert full.usable_evaluations_away_from_x0 > 0
+    checkpoint = next(
+        cp for cp in checkpoints
+        if cp.payload["resume_policy"]["resume_eligible"]
+        and 0 < cp.payload["resume_policy"]["completed_outer_iterations"] < full.outer_iterations
+        and cp.payload["unusable_evaluations"] > 0
+        and cp.payload["usable_evaluations_away_from_x0"] > 0
+    )
+    payload = _written(checkpoint)
+    assert payload["schema_version"] == alm_adapter.ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION
+    assert payload["initial_x0"] == list(problem.x0)
+    resumed_problem, resumed_dofs = _problem(payload["x"])
+    resumed = alm_adapter.run_alm(resumed_problem, _controls(), resume=payload)
+    assert resumed.termination_reason == full.termination_reason
+    assert resumed.solver_termination_reason == full.solver_termination_reason
+    assert resumed.success == full.success
+    assert resumed.converged_to_tolerances == full.converged_to_tolerances
+    assert resumed.x.tobytes() == full.x.tobytes()
+    assert resumed.outer_iterations == full.outer_iterations
+    assert resumed.unusable_evaluations == full.unusable_evaluations
+    assert resumed.usable_evaluations_away_from_x0 == full.usable_evaluations_away_from_x0
+    resumed_fields = resumed.results_fields()
+    full_fields = full.results_fields()
+    for key in (
+        "ALM_TERMINATION_REASON", "ALM_SOLVER_TERMINATION_REASON", "ALM_SUCCESS",
+        "ALM_UNUSABLE_EVALUATIONS", "ALM_USABLE_EVALUATIONS_AWAY_FROM_X0",
+    ):
+        assert resumed_fields[key] == full_fields[key]
+
+
+def test_double_resume_keeps_the_original_start_and_counts():
+    x0 = np.array([3.0, 2.0])
+    problem, dofs = _problem(x0)
+    full, checkpoints = _run_with_checkpoints(problem, _controls())
+    by_outer = {
+        cp.payload["resume_policy"]["completed_outer_iterations"]: cp for cp in checkpoints
+    }
+    first = _written(by_outer[6])
+    assert first["initial_x0"] == x0.tolist()
+    assert first["projected_initial_x0"] == x0.tolist()
+    first_problem, _ = _problem(first["x"])
+    segment_checkpoints = []
+    alm_adapter.run_alm(
+        first_problem, _controls(), resume=first,
+        callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=segment_checkpoints.append),
+    )
+    second_checkpoint = next(
+        cp for cp in segment_checkpoints
+        if cp.payload["resume_policy"]["completed_outer_iterations"] == 7
+    )
+    second = _written(second_checkpoint)
+    assert second["initial_x0"] == x0.tolist()
+    assert second["projected_initial_x0"] == x0.tolist()
+    assert second["unusable_evaluations"] == by_outer[7].payload["unusable_evaluations"]
+    assert second["usable_evaluations_away_from_x0"] == by_outer[7].payload["usable_evaluations_away_from_x0"]
+    second_problem, _ = _problem(second["x"])
+    resumed = alm_adapter.run_alm(second_problem, _controls(), resume=second)
+    assert resumed.termination_reason == full.termination_reason
+    assert resumed.solver_termination_reason == full.solver_termination_reason
+    assert resumed.success == full.success
+    assert resumed.converged_to_tolerances == full.converged_to_tolerances
+    assert resumed.x.tobytes() == full.x.tobytes()
+    assert resumed.outer_iterations == full.outer_iterations
+    assert resumed.unusable_evaluations == full.unusable_evaluations
+    assert resumed.usable_evaluations_away_from_x0 == full.usable_evaluations_away_from_x0
+    resumed_fields = resumed.results_fields()
+    full_fields = full.results_fields()
+    for key in (
+        "ALM_TERMINATION_REASON", "ALM_SOLVER_TERMINATION_REASON", "ALM_SUCCESS",
+        "ALM_UNUSABLE_EVALUATIONS", "ALM_USABLE_EVALUATIONS_AWAY_FROM_X0",
+    ):
+        assert resumed_fields[key] == full_fields[key]
 
 
 def test_resume_carries_the_best_feasible_incumbent():
@@ -642,6 +1046,8 @@ def test_resume_with_a_perturbed_scale_names_the_row():
 @pytest.mark.parametrize("change, message", [
     (lambda p: p.update(schema_version="alm_transition_checkpoint_v1"), "schema_version"),
     (lambda p: p.pop("history"), "missing"),
+    (lambda p: p.pop("projected_initial_x0"), "missing"),
+    (lambda p: p.update(projected_initial_x0=[1.0]), "projected_initial_x0"),
     (lambda p: p.update(extra=1), "extra"),
     (lambda p: p.update(penalty="1.0"), "penalty"),
     (lambda p: p.update(multipliers=[True]), "multipliers"),

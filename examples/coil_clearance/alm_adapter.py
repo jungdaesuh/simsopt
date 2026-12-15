@@ -63,8 +63,12 @@ from simsopt_alm.policy import (
 JSON = Union[None, bool, int, float, str, List["JSON"], Mapping[str, "JSON"]]
 
 ALM_SCHEMA_VERSION: Final[str] = "alm_normalized_constraints_v2"
-ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION: Final[str] = "coil_clearance_alm_transition_v1"
+ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION: Final[str] = "coil_clearance_alm_transition_v2"
 DEFAULT_LBFGSB_MAXCOR: Final[int] = 40
+
+# The library's accepted-iteration budget exception, exported unchanged for
+# drivers that must not import simsopt_alm themselves.
+ProcessBudgetExhausted = simsopt_alm.ALMProcessBudgetExhausted
 
 _POSITIVE_MIN: Final[float] = 1e-12
 _POSITIVE_MAX: Final[float] = 1e6
@@ -559,6 +563,14 @@ class RawEvaluation:
     thresholds: Mapping[str, float]  # thresholds in force at x (live rows included)
     rejected: bool
     diagnostics: Mapping[str, JSON]
+    activity_tolerances: Mapping[str, float] | None = None  # replaces AlmProblem's when not None
+
+    def __post_init__(self) -> None:
+        # A non-mapping value stays as given; resolve_rows rejects it.
+        if isinstance(self.activity_tolerances, Mapping):
+            object.__setattr__(
+                self, "activity_tolerances", types.MappingProxyType(dict(self.activity_tolerances))
+            )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -727,9 +739,11 @@ def augmented_terms(
     activity_tolerances: Mapping[str, float] | None = None,
 ) -> AugmentedTerms:
     """PHR augmented-Lagrangian terms of one raw evaluation, its rows scaled by
-    ``constraint_table.resolve_rows``. ``activity_tolerances`` (physical units)
-    pass through to it under the rule :class:`AlmProblem` states."""
-    return _augmented(raw, _checked_stage(stage), multipliers, penalty, activity_tolerances)[0]
+    ``constraint_table.resolve_rows``. An explicit ``activity_tolerances``
+    (physical units) replaces ``raw.activity_tolerances``; otherwise the raw
+    evaluation's own mapping is used under the rule :class:`AlmProblem` states."""
+    effective_tolerances = activity_tolerances if activity_tolerances is not None else raw.activity_tolerances
+    return _augmented(raw, _checked_stage(stage), multipliers, penalty, effective_tolerances)[0]
 
 
 # --- The run -------------------------------------------------------------------
@@ -743,9 +757,10 @@ class AlmProblem:
     tolerances in physical units; the problem keeps a read-only copy. None
     gives every row ``constraint_table.ACTIVITY_TOLERANCE_FRACTION * scale``.
     A Stage 2 mapping needs a key for every row; in a single-stage mapping a
-    row without a key gets that fraction of its scale.
-    ``constraint_table.resolve_rows`` owns this rule, and ``run_alm`` applies
-    it before any DOF moves.
+    row without a key gets that fraction of its scale. A RawEvaluation whose
+    own ``activity_tolerances`` is not None replaces this mapping for that
+    evaluation. ``constraint_table.resolve_rows`` owns this rule, and
+    ``run_alm`` applies it before any DOF moves.
     """
 
     stage: constraint_table.Stage
@@ -774,6 +789,20 @@ class AlmCheckpoint:
 
 @dataclasses.dataclass(frozen=True)
 class AlmCallbacks:
+    """Optional run callbacks.
+
+    Only ``on_accepted`` may raise :data:`ProcessBudgetExhausted`: the library
+    calls it once per outer iteration, after the outer iteration's inner
+    solve, and catches that exception to end the run without another accepted
+    iteration. ``run_alm`` then returns an :class:`AlmOutcome` whose
+    ``termination_reason`` and ``solver_termination_reason`` are
+    ``"process_budget_exhausted"``, except that ``termination_reason`` is
+    ``"every_trial_rejected"`` when the every-trial-rejected rule applies
+    (``solver_termination_reason`` keeps the library's reason). Raising it
+    from ``on_outer_boundary`` or ``on_inner_iterate`` is not caught by the
+    library; it propagates out of ``run_alm`` after restoring the entry state.
+    """
+
     on_accepted: Callable[[np.ndarray, AugmentedTerms], None] | None = None
     on_outer_boundary: Callable[[AlmCheckpoint], None] | None = None
     on_inner_iterate: Callable[[np.ndarray], None] | None = None
@@ -781,11 +810,27 @@ class AlmCallbacks:
 
 @dataclasses.dataclass(frozen=True)
 class AlmOutcome:
+    """The result of one ``run_alm`` call.
+
+    A run with at least one unusable evaluation (rejected or non-finite), no
+    usable evaluation away from the run's start (its initial ``problem.x0`` or
+    the bound-projected x0 the library starts from, compared bit for bit), and
+    no convergence to tolerances ends with ``success=False`` and
+    ``termination_reason="every_trial_rejected"``; ``solver_termination_reason``
+    keeps the library's own reason. A rejected or non-finite evaluation at the
+    run's start keeps its existing behavior: ``run_alm`` restores the entry
+    state and re-raises ``UnusableEvaluation``. The two counts cover the whole
+    run, including iterations before a resumed checkpoint.
+    """
+
     stage: constraint_table.Stage
     x: np.ndarray
     success: bool
     converged_to_tolerances: bool
     termination_reason: str
+    solver_termination_reason: str
+    unusable_evaluations: int
+    usable_evaluations_away_from_x0: int
     outer_iterations: int
     nit: int
     row_names: tuple[str, ...]
@@ -806,6 +851,9 @@ class AlmOutcome:
             "ALM_SUCCESS": bool(self.success),
             "ALM_CONVERGED_TO_TOLERANCES": bool(self.converged_to_tolerances),
             "ALM_TERMINATION_REASON": self.termination_reason,
+            "ALM_SOLVER_TERMINATION_REASON": self.solver_termination_reason,
+            "ALM_UNUSABLE_EVALUATIONS": int(self.unusable_evaluations),
+            "ALM_USABLE_EVALUATIONS_AWAY_FROM_X0": int(self.usable_evaluations_away_from_x0),
             "ALM_OUTER_ITERATIONS": int(self.outer_iterations),
             "ALM_NIT": int(self.nit),
             "ALM_CONSTRAINT_NAMES": list(self.row_names),
@@ -836,12 +884,20 @@ _HISTORY_FIELDS: Final[tuple[str, ...]] = (
     "penalty",
     "constraint_scales",
     "trust_radius",
+    "constraint_names",
+    "surrogate_minus_hard_normalized_gap",
+    "surrogate_hard_sign_mismatch_by_constraint",
+    "effective_feasibility_tolerance",
 )
 
 
 def _history_entries(recorder: ALMHistoryRecorder) -> tuple[Mapping[str, JSON], ...]:
+    # Every materialized library history entry carries all four gap fields:
+    # constraint_names and effective_feasibility_tolerance on every measured
+    # entry, and the two surrogate gaps in the materialized per-constraint
+    # diagnostics. Direct indexing invents no default.
     return tuple(
-        types.MappingProxyType({key: _owned_copy(entry.get(key)) for key in _HISTORY_FIELDS})
+        types.MappingProxyType({key: _owned_copy(entry[key]) for key in _HISTORY_FIELDS})
         for entry in recorder.history()
     )
 
@@ -920,26 +976,60 @@ class _Point:
     terms: AugmentedTerms
 
 
+def _projected_x0(x0: np.ndarray, base_bounds: tuple[tuple[float | None, float | None], ...] | None) -> np.ndarray:
+    """``x0`` projected onto ``base_bounds``, as the library starts the run."""
+    projected = np.array(x0, dtype=np.float64)
+    if base_bounds is not None:
+        lower = np.array([-np.inf if lo is None else lo for lo, _ in base_bounds])
+        upper = np.array([np.inf if hi is None else hi for _, hi in base_bounds])
+        projected = np.clip(projected, lower, upper)
+    return projected
+
+
 class _Evaluator:
     """``minimize_alm``'s evaluator over ``problem.evaluate``. A trial whose
     raw evaluation is rejected or non-finite raises ``UnusableEvaluation`` (the
     solver rejects the trial; at an outer iterate it propagates); a malformed
     evaluation raises a plain ``ValueError``. Recent accepted candidates keep
-    their evaluation for callbacks and checkpoints."""
+    their evaluation for callbacks and checkpoints. Records the unusable
+    evaluations and the usable ones away from the run's start (the initial
+    ``problem.x0`` or its bound projection)."""
 
     def __init__(self, problem: AlmProblem, checked: _CheckedProblem) -> None:
         self._problem = problem
         self._checked = checked
         self._recent: OrderedDict[bytes, _Point] = OrderedDict()
         self._live_key: bytes | None = None
+        self.unusable_evaluations = 0
+        self.usable_evaluations_away_from_x0 = 0
+        self.initial_x0 = np.array(checked.x0, dtype=np.float64)
+        self.projected_initial_x0 = _projected_x0(checked.x0, checked.base_bounds)
+        self._start_keys = {self.initial_x0.tobytes(), self.projected_initial_x0.tobytes()}
 
-    def raw(self, x: np.ndarray) -> tuple[RawEvaluation, _CheckedRaw]:
+    def restore_run_counts(
+        self,
+        initial_x0: np.ndarray,
+        projected_initial_x0: np.ndarray,
+        unusable_evaluations: int,
+        usable_evaluations_away_from_x0: int,
+    ) -> None:
+        """Continue a checkpointed run: compare points with its starts and
+        carry the evaluation counts already spent."""
+        self.initial_x0 = np.array(initial_x0, dtype=np.float64)
+        self.projected_initial_x0 = np.array(projected_initial_x0, dtype=np.float64)
+        self._start_keys = {self.initial_x0.tobytes(), self.projected_initial_x0.tobytes()}
+        self.unusable_evaluations = int(unusable_evaluations)
+        self.usable_evaluations_away_from_x0 = int(usable_evaluations_away_from_x0)
+
+    def raw(self, x: np.ndarray, *, record: bool = True) -> tuple[RawEvaluation, _CheckedRaw]:
         x_owned = np.array(x, dtype=np.float64)
         self._live_key = None
         raw = self._problem.evaluate(x_owned.copy())
         self._live_key = x_owned.tobytes()
         raw, checked = _checked_raw(raw, self._checked.rows, x_owned.size)
         if raw.rejected:
+            if record:
+                self.unusable_evaluations += 1
             raise UnusableEvaluation("the evaluation rejected this point")
         finite = math.isfinite(checked.base_value) and all(
             bool(np.all(np.isfinite(array)))
@@ -955,15 +1045,24 @@ class _Evaluator:
         if not finite or any(
             isinstance(value, float) and not math.isfinite(value) for value in live_thresholds
         ):
+            if record:
+                self.unusable_evaluations += 1
             raise UnusableEvaluation("the evaluation is not finite at this point")
+        if record and x_owned.tobytes() not in self._start_keys:
+            self.usable_evaluations_away_from_x0 += 1
         return raw, checked
 
     def augmented(
         self, x: np.ndarray, multipliers: object, penalty: object
     ) -> tuple[AugmentedTerms, dict[str, object]]:
         raw, checked = self.raw(x)
+        activity_tolerances = (
+            raw.activity_tolerances
+            if raw.activity_tolerances is not None
+            else self._problem.activity_tolerances
+        )
         terms, evaluation = _augmented(
-            raw, self._checked.stage, multipliers, penalty, self._problem.activity_tolerances, checked=checked
+            raw, self._checked.stage, multipliers, penalty, activity_tolerances, checked=checked
         )
         key = np.asarray(x, dtype=np.float64).tobytes()
         self._recent[key] = _Point(raw, terms)
@@ -995,6 +1094,24 @@ class _Resume:
     snapshot: ALMTransitionSnapshot
     x: np.ndarray
     scales: tuple[float, ...]
+    initial_x0: np.ndarray
+    projected_initial_x0: np.ndarray
+    unusable_evaluations: int
+    usable_evaluations_away_from_x0: int
+
+
+def _every_trial_rejected(
+    unusable_evaluations: int,
+    usable_evaluations_away_from_x0: int,
+    converged_to_tolerances: bool,
+) -> bool:
+    """The explicit failure rule: at least one unusable evaluation, none
+    usable away from the run's start, and no convergence to tolerances."""
+    return (
+        unusable_evaluations > 0
+        and usable_evaluations_away_from_x0 == 0
+        and not converged_to_tolerances
+    )
 
 
 class _Run:
@@ -1046,6 +1163,10 @@ class _Run:
             "penalty": float(snapshot.penalty),
             "trust_radius": snapshot.trust_radius,
             "x": list(snapshot.x),
+            "initial_x0": list(self.evaluator.initial_x0),
+            "projected_initial_x0": list(self.evaluator.projected_initial_x0),
+            "unusable_evaluations": self.evaluator.unusable_evaluations,
+            "usable_evaluations_away_from_x0": self.evaluator.usable_evaluations_away_from_x0,
             "history": [dict(entry) for entry in _history_entries(self.recorder)],
             "best_feasible": None
             if best is None
@@ -1081,12 +1202,8 @@ class _Run:
             self.callbacks.on_accepted(_read_only(x), point.terms)
 
     def initial_checkpoint(self) -> None:
-        """Publish the iteration-0 checkpoint at x0 (projected onto the bounds)."""
-        x0 = self.checked.x0
-        if self.checked.base_bounds is not None:
-            lower = np.array([-np.inf if lo is None else lo for lo, _ in self.checked.base_bounds])
-            upper = np.array([np.inf if hi is None else hi for _, hi in self.checked.base_bounds])
-            x0 = np.clip(x0, lower, upper)
+        """Publish the iteration-0 checkpoint at the bound-projected x0."""
+        x0 = _projected_x0(self.checked.x0, self.checked.base_bounds)
         multipliers = np.zeros(len(self.checked.rows))
         penalty = self.settings.penalty_init
         self.evaluator.augmented(x0, multipliers, penalty)
@@ -1121,13 +1238,20 @@ class _Run:
         self.on_boundary(self.inner_options, boundary)
 
     def check_resume_scales(self, resume: _Resume) -> None:
-        """The scales at the restored DOFs must equal the stored ones bit for bit."""
-        raw, _checked = self.evaluator.raw(resume.x)
+        """The scales at the restored DOFs must equal the stored ones bit for bit.
+        This validation re-evaluates a point from the checkpointed run, so it
+        does not count toward the run's evaluation totals."""
+        raw, _checked = self.evaluator.raw(resume.x, record=False)
+        activity_tolerances = (
+            raw.activity_tolerances
+            if raw.activity_tolerances is not None
+            else self.problem.activity_tolerances
+        )
         resolved = constraint_table.resolve_rows(
             self.checked.stage,
             raw.row_names,
             raw.thresholds,
-            activity_tolerances=self.problem.activity_tolerances,
+            activity_tolerances=activity_tolerances,
         )
         for name, stored, current in zip(self.checked.rows, resume.scales, resolved.scales):
             if np.float64(stored).tobytes() != np.float64(current).tobytes():
@@ -1141,6 +1265,12 @@ class _Run:
                 self.initial_checkpoint()
             checkpointing = alm_checkpointing(self.inner_options)
         else:
+            self.evaluator.restore_run_counts(
+                resume.initial_x0,
+                resume.projected_initial_x0,
+                resume.unusable_evaluations,
+                resume.usable_evaluations_away_from_x0,
+            )
             self.check_resume_scales(resume)
             best = resume.snapshot.best_feasible
             if best is not None:
@@ -1180,12 +1310,24 @@ class _Run:
         )
         point = self.evaluator.point(result.x)
         best_x = _read_only(result.x) if result.restored_best_feasible else self.best_feasible_x
+        solver_termination_reason = str(result.termination_reason)
+        converged_to_tolerances = bool(measurement.kkt_point)
+        unusable_evaluations = self.evaluator.unusable_evaluations
+        usable_evaluations_away_from_x0 = self.evaluator.usable_evaluations_away_from_x0
+        every_trial_rejected = _every_trial_rejected(
+            unusable_evaluations,
+            usable_evaluations_away_from_x0,
+            converged_to_tolerances,
+        )
         return AlmOutcome(
             stage=self.checked.stage,
             x=_read_only(result.x),
-            success=bool(result.success),
-            converged_to_tolerances=bool(measurement.kkt_point),
-            termination_reason=str(result.termination_reason),
+            success=False if every_trial_rejected else bool(result.success),
+            converged_to_tolerances=converged_to_tolerances,
+            termination_reason="every_trial_rejected" if every_trial_rejected else solver_termination_reason,
+            solver_termination_reason=solver_termination_reason,
+            unusable_evaluations=unusable_evaluations,
+            usable_evaluations_away_from_x0=usable_evaluations_away_from_x0,
             outer_iterations=int(result.outer_iterations),
             nit=int(result.nit),
             row_names=self.checked.rows,
@@ -1221,11 +1363,20 @@ def run_alm(
 
     ``resume`` is a state file this function's checkpoints wrote; the caller
     starts ``problem`` at its ``x``. The resumed run carries the stored loop
-    state and best-feasible incumbent (x, evaluation, multipliers, penalty).
-    The caller's own state at that incumbent is not in the file: if the
-    resumed run ends on it, simsopt-alm returns its x without calling
-    ``restore_state``, and the closing evaluation at the returned x moves the
-    caller there through ``problem.evaluate``.
+    state, best-feasible incumbent (x, evaluation, multipliers, penalty), the
+    initial ``problem.x0``, its bound-projected start and the evaluation
+    counts. The caller's own state
+    at that incumbent is not in the file: if the resumed run ends on it,
+    simsopt-alm returns its x without calling ``restore_state``, and the
+    closing evaluation at the returned x moves the caller there through
+    ``problem.evaluate``.
+
+    A run with at least one unusable evaluation, none usable away from its
+    start (the initial ``problem.x0`` or its bound projection) and no
+    convergence to tolerances ends with
+    ``termination_reason="every_trial_rejected"``; a rejected or non-finite
+    evaluation at the run's start restores the entry state and re-raises
+    ``UnusableEvaluation`` as before.
     """
     checked = _checked_problem(problem)
     if not isinstance(controls, AlmControls):
@@ -1265,6 +1416,10 @@ _TOP_LEVEL_FIELDS: Final[tuple[str, ...]] = (
     "penalty",
     "trust_radius",
     "x",
+    "initial_x0",
+    "projected_initial_x0",
+    "unusable_evaluations",
+    "usable_evaluations_away_from_x0",
     "history",
     "best_feasible",
     "inner_options",
@@ -1374,6 +1529,8 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         ("constraint_scale_sources", "strs", m),
         ("multipliers", "floats", m),
         ("x", "floats", n),
+        ("initial_x0", "floats", n),
+        ("projected_initial_x0", "floats", n),
     ):
         vectors[key] = _typed(key, kind, resume[key])
         if len(vectors[key]) != size:
@@ -1385,6 +1542,19 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
     x = np.array(vectors["x"], dtype=np.float64)
     if not np.array_equal(x, checked.x0):
         raise ValueError("resume x differs from problem.x0; start the problem at the stored x")
+    initial_x0 = np.array(vectors["initial_x0"], dtype=np.float64)
+    projected_initial_x0 = np.array(vectors["projected_initial_x0"], dtype=np.float64)
+    unusable_evaluations = _typed("unusable_evaluations", "int", resume["unusable_evaluations"])
+    if unusable_evaluations < 0:
+        raise ValueError(f"resume unusable_evaluations must be >= 0; got {unusable_evaluations!r}")
+    usable_evaluations_away_from_x0 = _typed(
+        "usable_evaluations_away_from_x0", "int", resume["usable_evaluations_away_from_x0"]
+    )
+    if usable_evaluations_away_from_x0 < 0:
+        raise ValueError(
+            "resume usable_evaluations_away_from_x0 must be >= 0; "
+            f"got {usable_evaluations_away_from_x0!r}"
+        )
     penalty = _typed("penalty", "float", resume["penalty"])
     trust_radius = _typed("trust_radius", "float_or_none", resume["trust_radius"])
     if not isinstance(resume["history"], list) or not all(
@@ -1420,7 +1590,15 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         inner_options=None,
         **loop,
     )
-    return _Resume(snapshot=snapshot, x=x, scales=vectors["constraint_scales"])
+    return _Resume(
+        snapshot=snapshot,
+        x=x,
+        scales=vectors["constraint_scales"],
+        initial_x0=initial_x0,
+        projected_initial_x0=projected_initial_x0,
+        unusable_evaluations=unusable_evaluations,
+        usable_evaluations_away_from_x0=usable_evaluations_away_from_x0,
+    )
 
 
 def write_alm_partial_state(out_dir: Path, checkpoint: AlmCheckpoint) -> Path:
