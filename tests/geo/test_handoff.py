@@ -824,6 +824,45 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual(len(backup_files), 1)
         self.assertEqual(backup_files[0].read_bytes(), before_bytes["biot_savart_opt.json"])
 
+        # 8. EIO during backup-phase target inspection (Path.stat) must abort
+        # BEFORE touching any live file instead of treating the file as absent
+        # and unlinking it during rollback (guards Python 3.14 Path.exists).
+        stat_target = Path(self.directory) / "replace_stat_eio"
+        stat_target.mkdir()
+        stat_first = _write(stat_target)
+        stat_before = {name: (stat_target / name).read_bytes() for name in names}
+        original_stat = Path.stat
+
+        def fail_stat_on_second_target(path_self, *args, **kwargs):
+            if path_self == stat_target / "seed_boozer_surface.json":
+                raise OSError(errno.EIO, "simulated EIO during backup inspection")
+            return original_stat(path_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "stat", autospec=True, side_effect=fail_stat_on_second_target):
+            with self.assertRaises(OSError) as ctx:
+                handoff.write_resume_packet(
+                    stat_target,
+                    biot_savart=changed_field,
+                    boozer_surface=changed_boozer,
+                    iota=float(changed_result["iota"]),
+                    G=float(changed_result["G"]) if changed_result["G"] != 0.0 else simsoptpp.MU0,
+                    fields=updated_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+        self.assertEqual(ctx.exception.errno, errno.EIO)
+        for name in names:
+            self.assertTrue((stat_target / name).is_file(), name)
+            self.assertEqual((stat_target / name).read_bytes(), stat_before[name], name)
+        stat_reloaded = handoff.load_resume_packet(
+            stat_target / "biot_savart_opt.json",
+            stat_target / "seed_boozer_surface.json",
+            allow_off_spec=True,
+            device=_spec(),
+        )
+        self.assertEqual(stat_reloaded.bs_sha256, stat_first.bs_sha256)
+        self.assertEqual(stat_reloaded.results_sha256, stat_first.results_sha256)
+
     def test_solve_packet_surface(self):
         with tempfile.TemporaryDirectory() as name:
             real_packet, real_field = _real_packet(Path(name))

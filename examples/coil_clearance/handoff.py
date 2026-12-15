@@ -835,10 +835,13 @@ def _publish_and_verify(
     """
     backups: dict[Path, Path] = {}
     for index, target in enumerate(temporary):
-        if target.exists():
-            backup = backup_dir / f"backup_{index}_{target.name}"
-            shutil.copy2(target, backup)
-            backups[target] = backup
+        try:
+            target.stat()
+        except FileNotFoundError:
+            continue
+        backup = backup_dir / f"backup_{index}_{target.name}"
+        shutil.copy2(target, backup)
+        backups[target] = backup
     try:
         for target, temp in temporary.items():
             os.replace(temp, target)

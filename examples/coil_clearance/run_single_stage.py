@@ -4146,31 +4146,39 @@ def _run_penalty(context: _RunContext) -> int:
         if getattr(result, "nit", 0) is not None and not int(getattr(result, "nit", 0)):
             if not optimizer_success and str(termination_message).strip() in ("ABNORMAL:", "ABNORMAL"):
                 termination_message = "ABNORMAL: empty SciPy L-BFGS-B task"
-        if (
-            optimizer_status == 99
-            and int(context.counters["optimizer_invalid_accepts_total"]) > 0
-        ):
+        restored = context.restored_counters
+        invalid_accepts_delta = int(
+            context.counters["optimizer_invalid_accepts_total"]
+        ) - int(restored["optimizer_invalid_accepts_total"])
+        solve_attempts_delta = int(
+            context.counters["surface_solve_attempts"]
+        ) - int(restored["surface_solve_attempts"])
+        solve_successes_delta = int(
+            context.counters["surface_solve_successes"]
+        ) - int(restored["surface_solve_successes"])
+        nonfinite_rejects_delta = int(
+            context.counters["nonfinite_evaluation_rejects"]
+        ) - int(restored["nonfinite_evaluation_rejects"])
+        accepted_delta = int(context.counters["accepted_iterations"]) - int(
+            restored["accepted_iterations"]
+        )
+        if optimizer_status == 99 and invalid_accepts_delta > 0:
             optimizer_success = False
             termination_message = (
                 "optimizer_invalid_accept: optimizer accepted a candidate "
                 "that was not the last successful trial"
             )
-        if (
-            int(context.counters["surface_solve_attempts"]) > 0
-            and int(context.counters["surface_solve_successes"]) == 0
-        ):
+        if solve_attempts_delta > 0 and solve_successes_delta == 0:
             optimizer_success = False
             termination_message = "surface_solve_failed: every trial failed the surface solve"
         elif (
-            int(context.counters["nonfinite_evaluation_rejects"]) > 0
-            and int(context.counters["accepted_iterations"]) == 0
+            nonfinite_rejects_delta > 0
+            and accepted_delta == 0
             and (
-                int(context.counters["nonfinite_evaluation_rejects"])
-                >= int(context.counters["surface_solve_successes"])
+                nonfinite_rejects_delta >= solve_successes_delta
                 or (
                     not optimizer_success
-                    and int(context.counters["nonfinite_evaluation_rejects"])
-                    >= max(int(context.counters["surface_solve_successes"]) - 1, 1)
+                    and nonfinite_rejects_delta >= max(solve_successes_delta - 1, 1)
                 )
             )
         ):
@@ -4178,7 +4186,7 @@ def _run_penalty(context: _RunContext) -> int:
             termination_message = (
                 "nonfinite_evaluation: every solved trial produced non-finite values"
             )
-        if int(context.counters["accepted_iterations"]) == 0:
+        if accepted_delta == 0:
             context.accepted_x = search.accepted_x.copy()
             context.accepted_snapshot = search.accepted_snapshot
             context.accepted_J = search.accepted_J

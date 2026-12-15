@@ -43,6 +43,7 @@ ALLOWED_REJECTION_REASONS = {
     "surface_solve",
     "runaway_trial_step",
     "hardware",
+    "nonfinite_evaluation",
 }
 
 
@@ -3968,12 +3969,10 @@ class SingleStageDriverTests(unittest.TestCase):
                 )
 
             orig_private_eval = sso.SingleStageProblem._evaluate
-            calls = {"count": 0}
 
-            def nan_value_on_second(problem_self, x, **kwargs):
+            def nan_value_on_alm_trial(problem_self, x, **kwargs):
                 res = orig_private_eval(problem_self, x, **kwargs)
-                calls["count"] += 1
-                if calls["count"] >= 2 and res is not None:
+                if kwargs.get("with_rows") and res is not None:
                     return dataclasses.replace(res, value=float("nan"))
                 return res
 
@@ -3982,7 +3981,7 @@ class SingleStageDriverTests(unittest.TestCase):
                 mock.patch.object(
                     sso.SingleStageProblem,
                     "_evaluate",
-                    new=nan_value_on_second,
+                    new=nan_value_on_alm_trial,
                 ),
             ):
                 rc = rss.main(
@@ -4345,6 +4344,114 @@ class SingleStageDriverTests(unittest.TestCase):
                 results["SEARCH_STEP_SURFACE_SOLVE_REJECTS"], trace_solve_rejects
             )
             self.assertEqual(trace_nonfinite, trace_solve_ok)
+
+    def test_resumed_penalty_nonfinite_continuation_never_reports_convergence(self):
+        """M4 major: resumed penalty runs judge termination from current-process deltas."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original_hard_rows = sso.SingleStageProblem._hard_row_values
+
+            # (a) Seed checkpoint with --maxiter 0 + --gtol 1e-8, resumed when
+            # the sole continuation evaluation produces non-finite hard rows.
+            seed_a = root / "seed_gtol"
+            extra_a = [
+                "--maxiter",
+                "0",
+                "--hardware-search-mode",
+                "warn",
+                "--single-stage-qs-weight",
+                "1.0",
+                "--gtol",
+                "1e-8",
+            ]
+            self.assertEqual(rss.main(self._build_argv(seed_a, extra=extra_a)), 0)
+            cont_gtol_dir = root / "cont_gtol"
+
+            def nan_all_search_evals(problem_self, thresholds):
+                rows = np.array(
+                    original_hard_rows(problem_self, thresholds),
+                    dtype=np.float64,
+                    copy=True,
+                )
+                rows[0] = float("nan")
+                return rows
+
+            with mock.patch.object(
+                sso.SingleStageProblem,
+                "_hard_row_values",
+                autospec=True,
+                side_effect=nan_all_search_evals,
+            ):
+                rc_a = rss.main(
+                    self._build_argv(
+                        cont_gtol_dir,
+                        extra=extra_a
+                        + [
+                            "--resume-solver-checkpoint",
+                            str(seed_a / "solver_state_checkpoint.json"),
+                            "--resume-solver-continuation-maxiter",
+                            "2",
+                        ],
+                    )
+                )
+            self.assertEqual(rc_a, 0)
+            res_a = json.loads(
+                (cont_gtol_dir / "results.json").read_text(encoding="utf-8")
+            )
+            self.assertIs(res_a["OPTIMIZER_SUCCESS"], False)
+            self.assertEqual(res_a["SEARCH_STEP_IT"], 0)
+            self.assertGreater(res_a["SEARCH_STEP_NONFINITE_EVALUATION_REJECTS"], 0)
+            self.assertIn("nonfinite_evaluation", res_a["TERMINATION_MESSAGE"])
+
+            # (b) Seed checkpoint with 1 previously accepted iteration, resumed
+            # when every continuation evaluation produces non-finite hard rows.
+            seed_b = root / "seed_one_step"
+            extra_b = [
+                "--maxiter",
+                "1",
+                "--hardware-search-mode",
+                "warn",
+                "--single-stage-qs-weight",
+                "1.0",
+                "--penalty-max-step-displacement-mm",
+                "20.0",
+                "--gtol",
+                "1e-8",
+            ]
+            self.assertEqual(rss.main(self._build_argv(seed_b, extra=extra_b)), 0)
+            seed_b_res = json.loads(
+                (seed_b / "results.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(seed_b_res["SEARCH_STEP_IT"], 1)
+            cont_trials_dir = root / "cont_trials"
+
+            with mock.patch.object(
+                sso.SingleStageProblem,
+                "_hard_row_values",
+                autospec=True,
+                side_effect=nan_all_search_evals,
+            ):
+                rc_b = rss.main(
+                    self._build_argv(
+                        cont_trials_dir,
+                        extra=extra_b
+                        + [
+                            "--resume-solver-checkpoint",
+                            str(seed_b / "solver_state_checkpoint.json"),
+                            "--resume-solver-continuation-maxiter",
+                            "2",
+                        ],
+                    )
+                )
+            self.assertEqual(rc_b, 0)
+            res_b = json.loads(
+                (cont_trials_dir / "results.json").read_text(encoding="utf-8")
+            )
+            self.assertIs(res_b["OPTIMIZER_SUCCESS"], False)
+            self.assertEqual(res_b["SEARCH_STEP_IT"], 1)
+            self.assertGreater(res_b["SEARCH_STEP_NONFINITE_EVALUATION_REJECTS"], 0)
+            self.assertIn("nonfinite_evaluation", res_b["TERMINATION_MESSAGE"])
+            self.assertNotIn("ABNORMAL", res_b["TERMINATION_MESSAGE"])
 
     def test_two_file_crash_window_recovery_and_second_relocated_restart(self):
         """Blocker 3 & Major 5: crash between solver_state_checkpoint and alm_state.partial,
