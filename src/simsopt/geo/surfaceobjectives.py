@@ -827,16 +827,16 @@ class MajorRadius(Optimizable):
         self._dJ = None
 
     def compute(self):
-        self.boozer_surface.run_code_from_last_solution()
-
-        surface = self.surface
-        self._J = surface.major_radius()
+        res = self.boozer_surface.run_code_from_last_solution()
 
         booz_surf = self.boozer_surface
-        iota = booz_surf.res['iota']
-        G = booz_surf.res['G']
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = self.boozer_surface.res['vjp']
+        iota = res['iota']
+        G = res['G']
+        P, L, U = res['PLU']
+        dconstraint_dcoils_vjp = res['vjp']
+
+        surface = self.surface
+        value = surface.major_radius()
 
         # tack on dJ_diota = dJ_dG = 0 to the end of dJ_ds
         dJ_ds = np.zeros(L.shape[0])
@@ -845,6 +845,7 @@ class MajorRadius(Optimizable):
         adj = forward_backward(P, L, U, dJ_ds)
 
         adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        self._J = value
         self._dJ = -1 * adj_times_dg_dcoil
 
 
@@ -878,20 +879,23 @@ class _BoozerSurfaceGeometry(Optimizable):
         self._dJ = None
 
     def compute(self):
-        self.boozer_surface.run_code_from_last_solution()
-        self._J, dj_ds = self._value_and_surface_gradient()
+        res = self.boozer_surface.run_code_from_last_solution()
 
         booz_surf = self.boozer_surface
-        iota = booz_surf.res['iota']
-        G = booz_surf.res['G']
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = booz_surf.res['vjp']
+        iota = res['iota']
+        G = res['G']
+        P, L, U = res['PLU']
+        dconstraint_dcoils_vjp = res['vjp']
+
+        value, dj_ds = self._value_and_surface_gradient()
 
         # the quantity does not depend on iota or G: their entries of dJ_ds stay zero
         dJ_ds = np.zeros(L.shape[0])
         dJ_ds[:dj_ds.size] = dj_ds
         adj = forward_backward(P, L, U, dJ_ds)
-        self._dJ = -1 * dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        dJ_val = -1 * dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        self._J = value
+        self._dJ = dJ_val
 
 
 class VolumeBoozer(_BoozerSurfaceGeometry):
@@ -1012,7 +1016,7 @@ class NonQuasiSymmetricRatio(Optimizable):
             B_QS = B_QS[:, None]
 
         B_nonQS = modB - B_QS
-        self._J = np.mean(dS * B_nonQS**2) / np.mean(dS * B_QS**2)
+        value = np.mean(dS * B_nonQS**2) / np.mean(dS * B_QS**2)
 
         booz_surf = self.boozer_surface
         iota = booz_surf.res['iota']
@@ -1030,6 +1034,7 @@ class NonQuasiSymmetricRatio(Optimizable):
         adj = forward_backward(P, L, U, dJ_ds)
 
         adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        self._J = value
         self._dJ = dJ_by_dcoils-adj_times_dg_dcoil
 
     def dJ_by_dB(self):
@@ -1151,13 +1156,12 @@ class Iotas(Optimizable):
 
     def compute(self):
         res = self.boozer_surface.run_code_from_last_solution()
-        self._J = res['iota']
 
         booz_surf = self.boozer_surface
-        iota = booz_surf.res['iota']
-        G = booz_surf.res['G']
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = self.boozer_surface.res['vjp']
+        iota = res['iota']
+        G = res['G']
+        P, L, U = res['PLU']
+        dconstraint_dcoils_vjp = res['vjp']
 
         dJ_ds = np.zeros(L.shape[0])
         if G is not None:
@@ -1170,6 +1174,7 @@ class Iotas(Optimizable):
         adj = forward_backward(P, L, U, dJ_ds)
 
         adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        self._J = iota
         self._dJ = -1.*adj_times_dg_dcoil
 
 
@@ -1247,7 +1252,7 @@ class BoozerResidual(Optimizable):
                                                 weight_inv_modB=weight_inv_modB, include_mixed_derivatives=False)
         constraint_scale = np.sqrt(self.constraint_weight)
         rtil = np.concatenate((r/sqrt_num_points, [constraint_scale*(booz_surf.label.J()-booz_surf.targetlabel)]))
-        self._J = 0.5*np.sum(rtil**2)
+        value = 0.5*np.sum(rtil**2)
 
         P, L, U = res['PLU']
 
@@ -1269,6 +1274,7 @@ class BoozerResidual(Optimizable):
                                                            weight_inv_modB=weight_inv_modB, field_ready=True)
         else:
             adj_times_dg_dcoil = res['vjp'](adj, booz_surf, iota, G)
+        self._J = value
         self._dJ = dJ_by_dcoils - adj_times_dg_dcoil
 
     def dJ_by_dB(self):
@@ -1315,11 +1321,19 @@ def _boozer_exact_residual_vjp_from_dresidual_dB(lm, biotsavart, label, mask, dr
     """
     Contract the BoozerExact adjoint with the residual B-derivative ``dres_dB`` (shape (n, 3))
     on the masked residual components, and add the label term.
+
+    When ``stellsym=False``, ``lm`` carries an extra trailing entry for the
+    vertical-position constraint ``z(0, 0) = 0``, whose direct coil partial is zero.
     """
     dres_dB = dres_dB.reshape((-1, 3, 3))
-    lm_label = lm[-1]
+    n_masked = int(np.count_nonzero(mask))
+    if len(lm) - n_masked not in (1, 2):
+        raise ValueError(
+            f"Unexpected BoozerExact adjoint length {len(lm)} for {n_masked} masked residuals"
+        )
+    lm_label = lm[n_masked]
     lmask = np.zeros(mask.shape)
-    lmask[mask] = lm[:-1]
+    lmask[mask] = lm[:n_masked]
     lm_cons = lmask.reshape((-1, 3))
 
     lm_times_dres_dB = np.sum(lm_cons[:, :, None] * dres_dB, axis=1).reshape((-1, 3))

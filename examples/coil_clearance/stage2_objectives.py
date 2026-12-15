@@ -1437,9 +1437,28 @@ class Stage2Problem:
                 raise ValueError("loaded Stage-2 banana coils do not share one master curve")
         self._banana_curve = master
         self._tf_coils = tuple(tf_coils)
+        if not self._tf_coils:
+            raise ValueError("loaded Stage-2 seed has no TF coils")
+        tf_currents: list[float] = []
         for coil in self._tf_coils:
             coil.curve.fix_all()
             coil.current.fix_all()
+            current_val = _real_value(
+                "loaded TF coil current", coil.current.get_value()
+            )
+            if current_val == 0.0:
+                raise ValueError("loaded Stage-2 TF coil current must be nonzero")
+            if abs(current_val) > self._device.tf_current_hard_limit_a:
+                raise ValueError(
+                    "loaded Stage-2 TF coil current exceeds the DeviceSpec TF current hard limit"
+                )
+            tf_currents.append(current_val)
+        first_tf = tf_currents[0]
+        if any(
+            not math.isclose(val, first_tf, rel_tol=1e-9, abs_tol=1e-9)
+            for val in tf_currents[1:]
+        ):
+            raise ValueError("loaded Stage-2 TF coils do not share one uniform current")
         self._winding_surface = master.surf
         loaded_pack = _loaded_pack_settings(
             banana_coils, master, settings.stage2_bs_path
@@ -2329,7 +2348,12 @@ class Stage2Problem:
                     break
             if match is not None and abs(scale) > 0.0:
                 limit = float(settings.banana_current_max_A) / abs(scale)
-                seed = float(settings.banana_init_current_A)
+                loaded_seed = float(self._initial_banana_current_A)
+                seed = (
+                    loaded_seed
+                    if settings.stage2_bs_path is not None and loaded_seed != 0.0
+                    else float(settings.banana_init_current_A)
+                )
                 if np.sign(seed) == np.sign(scale):
                     lower[match] = max(float(lower[match]), 0.0)
                     upper[match] = min(float(upper[match]), limit)

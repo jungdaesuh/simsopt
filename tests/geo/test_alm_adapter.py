@@ -1412,3 +1412,141 @@ def test_no_private_simsopt_alm_imports(module):
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
             assert not any(isinstance(inner, (ast.Import, ast.ImportFrom)) for inner in ast.walk(node))
+
+
+def test_validate_resume_and_run_alm_reject_trust_radius_violations():
+    """Finding 9: reject resumed trust_radius > trust_radius_max or None under active box."""
+    problem, dofs = _problem(dof_scale=np.array([1.0, 1.0]))
+    controls = _controls(
+        argv=(
+            "--alm-max-outer",
+            "3",
+            "--alm-max-step-displacement-mm",
+            "1.0",
+            "--alm-max-step-displacement-mm-cap",
+            "4.0",
+            "--alm-max-subproblem-continuations",
+            "0",
+        )
+    )
+    saved: list[dict] = []
+
+    def stop_on_first(ckpt):
+        saved.append(alm_adapter._owned_copy(ckpt.payload))
+        raise _Boom("stop after outer 1")
+
+    with pytest.raises(_Boom):
+        alm_adapter.run_alm(
+            problem,
+            controls,
+            callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=stop_on_first),
+        )
+    assert saved
+    base_payload = saved[0]
+    x_resumed = np.array(base_payload["x"], dtype=np.float64)
+    resumed_problem, resumed_dofs = _problem(x0=x_resumed, dof_scale=np.array([1.0, 1.0]))
+
+    for bad_radius, pattern in (
+        (12.0, "exceeds trust_radius_max"),
+        (None, "must be provided"),
+        (0.0, "finite and positive"),
+        (True, "real number"),
+    ):
+        payload = json.loads(json.dumps(base_payload))
+        payload["trust_radius"] = bad_radius
+        calls_before = resumed_dofs.calls
+        with pytest.raises(ValueError, match=pattern):
+            alm_adapter.validate_resume(resumed_problem, controls, payload)
+        assert resumed_dofs.calls == calls_before
+        with pytest.raises(ValueError, match=pattern):
+            alm_adapter.run_alm(resumed_problem, controls, resume=payload)
+        assert resumed_dofs.calls == calls_before
+
+    # Unboxed run rejects non-None resumed trust_radius.
+    unboxed_problem, _ = _problem(x0=x_resumed)
+    unboxed_controls = _controls(
+        argv=("--alm-max-outer", "3", "--alm-trust-radius-init", "0.0")
+    )
+    unboxed_payload = json.loads(json.dumps(base_payload))
+    unboxed_payload["trust_radius"] = 1.0
+    with pytest.raises(ValueError, match="must be None"):
+        alm_adapter.validate_resume(unboxed_problem, unboxed_controls, unboxed_payload)
+
+
+def test_resume_preserves_prior_history_entries():
+    """F-alm-resume-history: resumed outcome carries prior outer history entries."""
+    controls = _controls(
+        argv=(
+            "--alm-max-outer",
+            "3",
+            "--alm-inner-chunk-maxiter",
+            "1",
+            "--maxiter",
+            "3",
+        )
+    )
+    fresh_problem, _ = _problem(x0=(-2.0, 2.0), limit=1.0)
+    fresh = alm_adapter.run_alm(fresh_problem, controls)
+    assert len(fresh.history) >= 2
+
+    saved: list[dict] = []
+
+    def stop_first(ckpt):
+        saved.append(alm_adapter._owned_copy(ckpt.payload))
+        raise _Boom("stop after outer 1")
+
+    part_problem, _ = _problem(x0=(-2.0, 2.0), limit=1.0)
+    with pytest.raises(_Boom):
+        alm_adapter.run_alm(
+            part_problem,
+            controls,
+            callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=stop_first),
+        )
+    ckpt = saved[0]
+    resumed_problem, _ = _problem(x0=np.array(ckpt["x"], dtype=np.float64), limit=1.0)
+    resumed = alm_adapter.run_alm(resumed_problem, controls, resume=ckpt)
+    assert len(resumed.history) == len(fresh.history)
+    assert resumed.history[0]["outer_iteration"] == 1
+    assert resumed.history[-1]["outer_iteration"] == fresh.history[-1]["outer_iteration"]
+
+
+def test_fresh_rejection_reference_updates_barrier_anchor():
+    """F-CLI-no-op-switch: fresh_rejection_reference changes rejected-trial barrier anchor."""
+    base_problem, _ = _problem(x0=(3.0, 2.0), reject_if=lambda x: x[0] < 0.0)
+
+    def eval_with_barrier(x):
+        raw = base_problem.evaluate(x)
+        if raw.rejected:
+            return dataclasses.replace(raw, rejection_barrier_factor=10.0)
+        return raw
+
+    problem = _replace(base_problem, evaluate=eval_with_barrier)
+    checked = alm_adapter._checked_problem(problem)
+    x_high = np.array([10.0, 10.0], dtype=np.float64)
+    x_bad = np.array([-1.0, 0.0], dtype=np.float64)
+    lam = np.array([0.0], dtype=np.float64)
+    mu = 1.0
+
+    ev_fixed = alm_adapter._Evaluator(problem, checked, fresh_rejection_reference=False)
+    ev_fresh = alm_adapter._Evaluator(problem, checked, fresh_rejection_reference=True)
+    for ev in (ev_fixed, ev_fresh):
+        ev(problem.x0, lam, mu)
+        ev(x_high, lam, mu)
+
+    barrier_fixed = ev_fixed(x_bad, lam, mu)
+    barrier_fresh = ev_fresh(x_bad, lam, mu)
+    assert float(barrier_fresh["total"]) > float(barrier_fixed["total"])
+
+
+def test_missing_simsopt_alm_measurement_blocks_only_alm_entry_points(monkeypatch):
+    """Finding 11: CLI parsing works without measurement; ALM entry points raise RuntimeError."""
+    controls = _controls()
+    problem, _ = _problem()
+    monkeypatch.setattr(alm_adapter, "_MEASUREMENT_AVAILABLE", False)
+    with pytest.raises(RuntimeError, match="simsopt_alm.measurement"):
+        alm_adapter.run_alm(problem, controls)
+    monkeypatch.setattr(alm_adapter, "_ALM_CORE_AVAILABLE", False)
+    with pytest.raises(RuntimeError, match="optional simsopt-alm"):
+        alm_adapter.augmented_terms(
+            problem.evaluate(problem.x0), "single_stage", np.zeros(1), 1.0
+        )

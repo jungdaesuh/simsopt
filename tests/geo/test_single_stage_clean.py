@@ -31,6 +31,7 @@ import run_single_stage as rss  # noqa: E402
 import schema  # noqa: E402
 import single_stage_objectives as sso  # noqa: E402
 from simsopt.field import BiotSavart, Coil, Current  # noqa: E402
+from simsopt.field.coil import ScaledCurrent  # noqa: E402
 from simsopt.geo import SurfaceRZFourier, SurfaceXYZTensorFourier, Volume  # noqa: E402
 from simsopt.geo.boozersurface import CHORD_NEWTON_ABORT_REASONS, BoozerSurface  # noqa: E402
 from simsopt.geo.curvecwsfourier import CurveCWSFourierCPP  # noqa: E402
@@ -2053,9 +2054,12 @@ class SingleStageDriverTests(unittest.TestCase):
                         "requested_maxiter",
                         "runtime_maxiter",
                         "remaining_maxiter",
+                        "runtime_inner_maxiter",
+                        "remaining_inner_maxiter",
                         "accepted_iterations",
                         "accepted_boozer_stage",
                         "accepted_incumbent",
+                        "best_feasible",
                         "run_counters",
                         "out_dir_iter",
                         "scale_rules_digest",
@@ -4588,6 +4592,449 @@ class SingleStageDriverTests(unittest.TestCase):
         self.assertAlmostEqual(fields.winding_major_radius_m, float(surf.major_radius()), places=9)
         self.assertAlmostEqual(fields.winding_minor_radius_m, float(surf.minor_radius()), places=9)
         self.assertAlmostEqual(fields.banana_surf_radius_m, float(surf.minor_radius()), places=9)
+
+    def test_lcfs_violation_blocks_best_feasible_and_final_feasibility(self):
+        """Finding 1: active LCFS violation blocks best_feasible and FINAL_FEASIBILITY_OK."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # Build a packet with banana_surf_radius=1.0 so edge_envelope violates
+            # lcfs_inboard_edge (+0.55 m) while all hardware rows pass.
+            tight_packet_dir = root / "tight_packet"
+            tight_packet_dir.mkdir()
+            bs = self.problem.biot_savart
+            fields = dataclasses.replace(
+                rss._packet_fields_for_write(self.prepared, self.problem),
+                banana_surf_radius_m=1.0,
+            )
+            pkt = handoff.write_resume_packet(
+                tight_packet_dir,
+                biot_savart=bs,
+                boozer_surface=self.problem.boozer_surface,
+                iota=self.prepared.packet.iota,
+                G=self.prepared.packet.G,
+                fields=fields,
+                stem="tight",
+                device=self.device,
+            )
+            spec_path = root / "spec.json"
+            spec_path.write_text(json.dumps(_synthetic_device_spec_values()), encoding="utf-8")
+
+            def _argv(out_dir: Path, extra: list[str]) -> list[str]:
+                return [
+                    "--device-spec",
+                    str(spec_path),
+                    "--equilibrium-path",
+                    str(WOUT),
+                    "--resume-bs-path",
+                    str(pkt.bs_path),
+                    "--resume-surface-path",
+                    str(pkt.surface_path),
+                    "--nphi",
+                    "9",
+                    "--ntheta",
+                    "9",
+                    "--mpol",
+                    "2",
+                    "--ntor",
+                    "0",
+                    "--vol-target",
+                    repr(float(self.packet_volume)),
+                    "--constraint-weight",
+                    "100",
+                    "--offgrid-flux-surface-max-bn-over-b",
+                    "1.0",
+                    "--single-stage-qs-weight",
+                    "0",
+                    "--vessel-keepout-weight",
+                    "0",
+                    "--allow-off-spec",
+                    *extra,
+                    "--output-root",
+                    str(out_dir),
+                ]
+
+            for method, extra_method in (
+                ("penalty", ["--constraint-method", "penalty", "--maxiter", "1", "--gtol", "1e-15"]),
+                (
+                    "alm",
+                    [
+                        "--constraint-method",
+                        "alm",
+                        "--length-weight",
+                        "0.0",
+                        "--hardware-search-mode",
+                        "warn",
+                        "--alm-max-outer",
+                        "1",
+                        "--alm-inner-chunk-maxiter",
+                        "1",
+                        "--maxiter",
+                        "1",
+                    ],
+                ),
+            ):
+                with self.subTest(method=method):
+                    out_centered = root / f"{method}_centered"
+                    self.assertEqual(
+                        rss.main(
+                            _argv(out_centered, extra_method + ["--lcfs-constraint-mode", "centered"])
+                        ),
+                        0,
+                    )
+                    res_c = json.loads((out_centered / "results.json").read_text(encoding="utf-8"))
+                    self.assertTrue(res_c["HARDWARE_CONSTRAINTS_OK"])
+                    self.assertTrue(res_c["FINAL_FEASIBILITY_OK"])
+
+                    out_env = root / f"{method}_edge_envelope"
+                    self.assertEqual(
+                        rss.main(
+                            _argv(
+                                out_env,
+                                extra_method + ["--lcfs-constraint-mode", "edge_envelope"],
+                            )
+                        ),
+                        0,
+                    )
+                    res_e = json.loads((out_env / "results.json").read_text(encoding="utf-8"))
+                    self.assertTrue(res_e["HARDWARE_CONSTRAINTS_OK"])
+                    self.assertFalse(res_e["FINAL_FEASIBILITY_OK"])
+                    self.assertFalse(res_e["BEST_FEASIBLE_AVAILABLE"])
+                    self.assertFalse((out_env / "best_feasible" / "results.json").exists())
+
+    def test_scaled_current_banana_coil_unfixes_shared_leaf_when_allowed(self):
+        """Finding 3: ScaledCurrent banana coils unfix their shared leaf Current once."""
+        for use_scaled in (False, True):
+            for hold in (False, True):
+                with self.subTest(use_scaled=use_scaled, hold=hold):
+                    tf_coils = [Coil(_curve(4.0, 0.0), Current(-1000.0))]
+                    leaf = Current(1.0) if use_scaled else Current(0.1)
+                    b_cur_0 = ScaledCurrent(leaf, 0.1) if use_scaled else leaf
+                    b_cur_1 = ScaledCurrent(leaf, 0.1) if use_scaled else leaf
+                    banana_coils = [
+                        Coil(_curve(2.8, 0.5, a=0.3, b=0.3), b_cur_0),
+                        Coil(_curve(2.8, 2.0, a=0.3, b=0.3), b_cur_1),
+                    ]
+                    bs = BiotSavart(tf_coils + banana_coils)
+                    groups = handoff.CoilGroups(tf=(0, 1), banana=(1, 2))
+                    sso._fix_and_unfix_coils(
+                        bs,
+                        SimpleNamespace(coil_groups=groups),
+                        SimpleNamespace(hold_banana_current=hold),
+                    )
+                    free_names = list(bs.dof_names)
+                    current_free = [n for n in free_names if "Current" in n]
+                    # TF current stays fixed in every case.
+                    self.assertEqual(len(tf_coils[0].current.dof_names), 0)
+                    if hold:
+                        self.assertEqual(current_free, [])
+                    else:
+                        # Exactly one shared free leaf current DOF for both banana coils.
+                        self.assertEqual(len(current_free), 1)
+                        # Moving the single leaf moves both banana coils together.
+                        leaf.x = np.array([leaf.x[0] * 1.5])
+                        self.assertAlmostEqual(
+                            banana_coils[0].current.get_value(),
+                            banana_coils[1].current.get_value(),
+                            places=12,
+                        )
+                        self.assertAlmostEqual(
+                            banana_coils[0].current.get_value(), 0.15, places=12
+                        )
+
+    def test_alm_resume_enforces_remaining_inner_budget_and_explicit_extension(self):
+        """Finding 7: ordinary ALM restart spends only remaining inner iterations; continuation extends."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_extra = [
+                "--constraint-method",
+                "alm",
+                "--length-weight",
+                "0.0",
+                "--hardware-search-mode",
+                "warn",
+                "--curvature-threshold",
+                "8.0",
+                "--alm-max-outer",
+                "4",
+                "--alm-inner-chunk-maxiter",
+                "2",
+                "--maxiter",
+                "3",
+            ]
+            fresh_dir = root / "fresh"
+            self.assertEqual(rss.main(self._build_argv(fresh_dir, extra=base_extra)), 0)
+            fresh_res = json.loads((fresh_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(fresh_res["ALM_NIT"], 3)
+
+            part_dir = root / "part"
+            original_write = alm_adapter.write_alm_partial_state
+
+            def stop_after_first_outer(out_dir, chk):
+                path = original_write(out_dir, chk)
+                if int(chk.payload["resume_policy"]["completed_outer_iterations"]) == 1:
+                    raise RuntimeError("simulated interrupt after outer 1")
+                return path
+
+            with mock.patch.object(
+                alm_adapter,
+                "write_alm_partial_state",
+                side_effect=stop_after_first_outer,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated interrupt"):
+                    rss.main(self._build_argv(part_dir, extra=base_extra))
+
+            resumed_dir = root / "resumed"
+            self.assertEqual(
+                rss.main(
+                    self._build_argv(
+                        resumed_dir,
+                        extra=base_extra
+                        + [
+                            "--resume-solver-checkpoint",
+                            str(part_dir / "solver_state_checkpoint.json"),
+                        ],
+                    )
+                ),
+                0,
+            )
+            resumed_res = json.loads((resumed_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(resumed_res["ALM_NIT"], fresh_res["ALM_NIT"])
+            self.assertEqual(resumed_res["SEARCH_STEP_IT"], fresh_res["SEARCH_STEP_IT"])
+            self.assertEqual(resumed_res["ALM_HISTORY_LENGTH"], fresh_res["ALM_HISTORY_LENGTH"])
+
+            # A non-terminal checkpoint whose inner budget is already exhausted
+            # (--maxiter 2, --alm-inner-chunk-maxiter 2, interrupted after outer 1 with 2 spent)
+            # must exit cleanly with 0 extra inner work on plain restart, and extend work
+            # only when --resume-solver-continuation-maxiter is explicitly supplied.
+            zero_base = [
+                "--constraint-method",
+                "alm",
+                "--length-weight",
+                "0.0",
+                "--hardware-search-mode",
+                "warn",
+                "--curvature-threshold",
+                "8.0",
+                "--alm-max-outer",
+                "4",
+                "--alm-inner-chunk-maxiter",
+                "2",
+                "--maxiter",
+                "2",
+            ]
+            part_zero_dir = root / "part_zero"
+            with mock.patch.object(
+                alm_adapter,
+                "write_alm_partial_state",
+                side_effect=stop_after_first_outer,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "simulated interrupt"):
+                    rss.main(self._build_argv(part_zero_dir, extra=zero_base))
+            zero_ckpt = json.loads(
+                (part_zero_dir / "solver_state_checkpoint.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(int(zero_ckpt["remaining_inner_maxiter"]), 0)
+
+            zero_dir = root / "zero_remaining"
+            self.assertEqual(
+                rss.main(
+                    self._build_argv(
+                        zero_dir,
+                        extra=zero_base
+                        + [
+                            "--resume-solver-checkpoint",
+                            str(part_zero_dir / "solver_state_checkpoint.json"),
+                        ],
+                    )
+                ),
+                0,
+            )
+            zero_res = json.loads((zero_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertEqual(zero_res["ALM_NIT"], 2)
+            self.assertEqual(zero_res["ALM_TERMINATION_REASON"], "process_budget_exhausted")
+
+            # Explicit continuation budget on the exhausted non-terminal checkpoint extends work.
+            ext_dir = root / "extended"
+            self.assertEqual(
+                rss.main(
+                    self._build_argv(
+                        ext_dir,
+                        extra=zero_base
+                        + [
+                            "--resume-solver-checkpoint",
+                            str(part_zero_dir / "solver_state_checkpoint.json"),
+                            "--resume-solver-continuation-maxiter",
+                            "2",
+                        ],
+                    )
+                ),
+                0,
+            )
+            ext_res = json.loads((ext_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertGreater(ext_res["ALM_NIT"], 2)
+
+    def test_penalty_resume_preserves_best_feasible_across_zero_work_worse_cont_and_new_dir(self):
+        """Finding 8: resumed penalty runs preserve best_feasible across 0 work, worse step, and new dir."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            base_extra = [
+                "--constraint-method",
+                "penalty",
+                "--lcfs-constraint-mode",
+                "centered",
+                "--maxiter",
+                "1",
+                "--gtol",
+                "1e-15",
+            ]
+            run1_dir = root / "run1"
+            self.assertEqual(rss.main(self._build_argv(run1_dir, extra=base_extra)), 0)
+            res1 = json.loads((run1_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertTrue(res1["FINAL_FEASIBILITY_OK"])
+            self.assertTrue(res1["BEST_FEASIBLE_AVAILABLE"])
+            best1 = json.loads(
+                (run1_dir / "best_feasible" / "best_feasible_results.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            # (a) Same directory, 0 work left.
+            self.assertEqual(
+                rss.main(
+                    self._build_argv(
+                        run1_dir,
+                        extra=base_extra
+                        + [
+                            "--resume-solver-checkpoint",
+                            str(run1_dir / "solver_state_checkpoint.json"),
+                        ],
+                    )
+                ),
+                0,
+            )
+            res_same = json.loads((run1_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertTrue(res_same["BEST_FEASIBLE_AVAILABLE"])
+            self.assertTrue((run1_dir / "best_feasible" / "best_feasible_results.json").is_file())
+
+            # (b) New output directory, 0 work left -> best_feasible packet materialized there.
+            reloc_dir = root / "relocated"
+            self.assertEqual(
+                rss.main(
+                    self._build_argv(
+                        reloc_dir,
+                        extra=base_extra
+                        + [
+                            "--resume-solver-checkpoint",
+                            str(run1_dir / "solver_state_checkpoint.json"),
+                        ],
+                    )
+                ),
+                0,
+            )
+            res_reloc = json.loads((reloc_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertTrue(res_reloc["BEST_FEASIBLE_AVAILABLE"])
+            best_reloc = json.loads(
+                (reloc_dir / "best_feasible" / "best_feasible_results.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertAlmostEqual(
+                float(best_reloc["objective_J"]),
+                float(best1["objective_J"]),
+                places=12,
+            )
+
+            # (c) Worse continuation must NOT overwrite the better resumed best_feasible.
+            worse_dir = root / "worse_cont"
+            original_eval = sso.SingleStageProblem.value_and_grad
+
+            def worse_eval(problem_self, x, *args, **kwargs):
+                val, grad = original_eval(problem_self, x, *args, **kwargs)
+                return float(val) + 1e3, grad
+
+            with mock.patch.object(
+                sso.SingleStageProblem,
+                "value_and_grad",
+                autospec=True,
+                side_effect=worse_eval,
+            ):
+                self.assertEqual(
+                    rss.main(
+                        self._build_argv(
+                            worse_dir,
+                            extra=base_extra
+                            + [
+                                "--resume-solver-checkpoint",
+                                str(run1_dir / "solver_state_checkpoint.json"),
+                                "--resume-solver-continuation-maxiter",
+                                "1",
+                            ],
+                        )
+                    ),
+                    0,
+                )
+            res_worse = json.loads((worse_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertTrue(res_worse["BEST_FEASIBLE_AVAILABLE"])
+            best_worse = json.loads(
+                (worse_dir / "best_feasible" / "best_feasible_results.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertLess(
+                float(best_worse["objective_J"]),
+                float(best1["objective_J"]) + 10.0,
+            )
+
+    def test_resumed_penalty_zero_qs_one_iter_false_convergence_guard(self):
+        """Round-7 advisory: 1-iter zero-QS --gtol 1e-8 resumed penalty with non-finite cont never claims convergence."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed_dir = root / "seed_zero_qs"
+            extra = [
+                "--maxiter",
+                "1",
+                "--hardware-search-mode",
+                "warn",
+                "--single-stage-qs-weight",
+                "0.0",
+                "--gtol",
+                "1e-8",
+            ]
+            self.assertEqual(rss.main(self._build_argv(seed_dir, extra=extra)), 0)
+            original_hard_rows = sso.SingleStageProblem._hard_row_values
+
+            def nan_rows(problem_self, thresholds):
+                rows = np.array(
+                    original_hard_rows(problem_self, thresholds),
+                    dtype=np.float64,
+                    copy=True,
+                )
+                rows[0] = float("nan")
+                return rows
+
+            cont_dir = root / "cont_zero_qs"
+            with mock.patch.object(
+                sso.SingleStageProblem,
+                "_hard_row_values",
+                autospec=True,
+                side_effect=nan_rows,
+            ):
+                rc = rss.main(
+                    self._build_argv(
+                        cont_dir,
+                        extra=extra
+                        + [
+                            "--resume-solver-checkpoint",
+                            str(seed_dir / "solver_state_checkpoint.json"),
+                            "--resume-solver-continuation-maxiter",
+                            "1",
+                        ],
+                    )
+                )
+            self.assertEqual(rc, 0)
+            res = json.loads((cont_dir / "results.json").read_text(encoding="utf-8"))
+            self.assertIs(res["OPTIMIZER_SUCCESS"], False)
+            self.assertGreater(res["SEARCH_STEP_NONFINITE_EVALUATION_REJECTS"], 0)
 
 
 if __name__ == "__main__":

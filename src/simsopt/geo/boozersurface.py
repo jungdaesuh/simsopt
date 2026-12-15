@@ -260,6 +260,12 @@ class BoozerSurface(Optimizable):
     def recompute_bell(self, parent=None):
         self.need_to_run_code = True
 
+    def _invalidate_children(self):
+        for weakref_child in self._children:
+            child = weakref_child()
+            if child is not None:
+                child.set_recompute_flag(parent=self)
+
     @property
     def chord_newton_stats(self):
         """
@@ -901,6 +907,7 @@ class BoozerSurface(Optimizable):
 
         self.res = resdict
         self.need_to_run_code = False
+        self._invalidate_children()
 
         if verbose:
             print(f"{method} solve - {resdict['success']}  iter={resdict['iter']}, iota={resdict['iota']:.16f}, ||grad||_inf = {np.linalg.norm(resdict['gradient'], ord=np.inf):.3e}", flush=True)
@@ -998,6 +1005,7 @@ class BoozerSurface(Optimizable):
 
         self.res = res
         self.need_to_run_code = False
+        self._invalidate_children()
         # Only a converged solve hands its factorization to later Chord-Newton warm starts.
         if keep_factor and res['success'] and res['PLU'] is not None:
             self._record_chord_plu(chord_key, chord_coil_dofs, x, res['PLU'], **chord_key_args)
@@ -1126,6 +1134,7 @@ class BoozerSurface(Optimizable):
 
         self.res = resdict
         self.need_to_run_code = False
+        self._invalidate_children()
         return resdict
 
     def _get_residual_vector_and_jacobian(self, x, constraint_weight, optimize_G, weight_inv_modB):
@@ -1260,6 +1269,7 @@ class BoozerSurface(Optimizable):
 
         self.res = res
         self.need_to_run_code = False
+        self._invalidate_children()
         return res
 
     def solve_residual_equation_exactly_newton(self, tol=1e-10, maxiter=10, iota=0., G=None, verbose=False):
@@ -1444,4 +1454,5 @@ class BoozerSurface(Optimizable):
 
         self.res = res
         self.need_to_run_code = False
+        self._invalidate_children()
         return res

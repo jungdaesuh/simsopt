@@ -223,11 +223,20 @@ def _real_spec():
 
 
 def _real_packet(directory):
-    """A public NCSX field plus one synthetic CWS banana coil, as a packet."""
+    """A public NCSX field (oriented to uniform TF current) plus one synthetic CWS banana coil."""
     _base_curves, base_currents, ma, nfp, ncsx = get_data(
         "ncsx", coil_order=8, points_per_period=6
     )
-    G0 = simsoptpp.MU0 * nfp * sum(abs(c.get_value()) for c in base_currents)
+    mean_tf_current = float(np.mean([abs(c.get_value()) for c in base_currents]))
+    tf_coils = []
+    for coil in ncsx.coils:
+        pts = coil.curve.gamma()
+        if coil.current.get_value() < 0.0:
+            pts = pts[::-1]
+        curve = CurveXYZFourier(pts.shape[0], 8)
+        curve.least_squares_fit(pts)
+        tf_coils.append(Coil(curve, Current(mean_tf_current)))
+    G0 = simsoptpp.MU0 * len(tf_coils) * mean_tf_current
     winding = SurfaceRZFourier(nfp=1, stellsym=True, mpol=1, ntor=0)
     winding.set_rc(0, 0, 3.0)
     winding.set_rc(1, 0, 0.6)
@@ -238,7 +247,7 @@ def _real_packet(directory):
         [0.0, 0.02, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.05, 0.0, 0.0, 0.0, 0.0, 0.0]
     )
     banana = Coil(banana_curve, Current(2.0e5))
-    field = BiotSavart(list(ncsx.coils) + [banana])
+    field = BiotSavart(tf_coils + [banana])
     field.fix_all()
     banana_curve.local_unfix_all()
     banana.current.local_unfix_all()
@@ -264,7 +273,7 @@ def _real_packet(directory):
     if not result["success"]:
         raise RuntimeError("the NCSX packet surface did not solve")
     fields = handoff.ResumePacketFields(
-        tf_current_A=1.0,
+        tf_current_A=mean_tf_current,
         major_radius_m=1.4714,
         toroidal_flux_s=0.5,
         banana_surf_radius_m=0.6,
@@ -272,7 +281,7 @@ def _real_packet(directory):
         banana_init_current_A=2.0e5,
         flip_banana=False,
         coil_groups=handoff.CoilGroups(
-            tf=(0, len(ncsx.coils)), banana=(len(ncsx.coils), 1)
+            tf=(0, len(tf_coils)), banana=(len(tf_coils), 1)
         ),
         winding_major_radius_m=3.0,
         winding_minor_radius_m=0.6,
@@ -506,7 +515,11 @@ class HandoffTests(unittest.TestCase):
             bs_path, surface_path, results_path, state_path = _copy_packet(
                 self.directory, directory
             )
+            off_spec_field = load(str(bs_path))
+            off_spec_field.coils[0].current.x = np.array([-1.0])
+            off_spec_field.save(str(bs_path))
             payload = _read(results_path)
+            payload["BS_SHA256"] = hashlib.sha256(bs_path.read_bytes()).hexdigest()
             payload["TF_CURRENT_A"] = -1.0
             payload["WOUT_CONVENTION"] = "positive_ccw"
             payload["WOUT_OFF_SPEC"] = True
@@ -736,8 +749,8 @@ class HandoffTests(unittest.TestCase):
         # second-target publish failure still restores target 1 cleanly and keeps
         # the original packet reloadable with matching hashes.
         changed_field, changed_boozer, changed_result = _base_objects()
-        changed_field.coils[0].current.set_dofs(
-            changed_field.coils[0].current.get_dofs() + 1.0
+        changed_field.coils[1].current.set_dofs(
+            changed_field.coils[1].current.get_dofs() + 0.05
         )
         publish_eio_calls = {"count": 0}
         rollback_started = {"active": False}
@@ -1016,6 +1029,150 @@ class HandoffTests(unittest.TestCase):
                 self.assertEqual(pickle.loads(pickle.dumps(value)), value)
                 self.assertEqual(copy.deepcopy(value), value)
                 dataclasses.asdict(value)
+
+    def test_tf_current_validation_on_write_and_load(self):
+        """Finding 2: check actual serialized TF currents on write and reload."""
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            boozer = load(str(self.packet.surface_path))
+
+            # 1. Declared +1 A while actual TF coil carries -1001 A (> 1000 A limit).
+            bad_field = load(str(self.packet.bs_path))
+            bad_field.coils[0].current.x = np.array([-1001.0])
+            bad_fields = dataclasses.replace(_fields(), tf_current_A=1.0)
+            with self.assertRaisesRegex(ValueError, "hard limit"):
+                handoff.write_resume_packet(
+                    root / "over_limit",
+                    biot_savart=bad_field,
+                    boozer_surface=boozer,
+                    iota=self.packet.iota,
+                    G=self.packet.G,
+                    fields=bad_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+
+            # 2. Declared +1 A while actual TF coil carries -50 A (within limit, mismatched metadata).
+            mismatch_field = load(str(self.packet.bs_path))
+            mismatch_field.coils[0].current.x = np.array([-50.0])
+            with self.assertRaisesRegex(ValueError, "declared TF_CURRENT_A"):
+                handoff.write_resume_packet(
+                    root / "mismatch_declared",
+                    biot_savart=mismatch_field,
+                    boozer_surface=boozer,
+                    iota=self.packet.iota,
+                    G=self.packet.G,
+                    fields=dataclasses.replace(_fields(), tf_current_A=1.0),
+                    stem="seed",
+                    device=_spec(),
+                )
+
+            # 3. Multi-TF group with one mismatched TF coil rejected on write and on load.
+            two_tf_coils = [
+                Coil(_curve(4.0, 0.0), Current(100.0)),
+                Coil(_curve(4.0, math.pi), Current(110.0)),
+                Coil(_curve(2.8, 0.5), Current(200.0)),
+            ]
+            two_tf_fields = dataclasses.replace(
+                _fields(),
+                coil_groups=handoff.CoilGroups(tf=(0, 2), banana=(2, 1)),
+                tf_current_A=100.0,
+            )
+            with self.assertRaisesRegex(ValueError, "declared TF_CURRENT_A"):
+                handoff.write_resume_packet(
+                    root / "multi_tf_write",
+                    biot_savart=BiotSavart(two_tf_coils),
+                    boozer_surface=boozer,
+                    iota=self.packet.iota,
+                    G=self.packet.G,
+                    fields=two_tf_fields,
+                    stem="seed",
+                    device=_spec(),
+                )
+
+            # Valid 2-TF packet, then corrupt second TF coil on disk with matching SHA.
+            two_tf_ok = [
+                Coil(_curve(4.0, 0.0), Current(100.0)),
+                Coil(_curve(4.0, math.pi), Current(100.0)),
+                Coil(_curve(2.8, 0.5), Current(200.0)),
+            ]
+            valid_dir = root / "multi_tf_valid"
+            valid_dir.mkdir()
+            valid_pkt = handoff.write_resume_packet(
+                valid_dir,
+                biot_savart=BiotSavart(two_tf_ok),
+                boozer_surface=boozer,
+                iota=self.packet.iota,
+                G=self.packet.G,
+                fields=two_tf_fields,
+                stem="seed",
+                device=_spec(),
+            )
+            # 4. Stricter DeviceSpec on reload must reject actual TF current.
+            with self.assertRaisesRegex(ValueError, "hard limit"):
+                handoff.load_resume_packet(
+                    valid_pkt.bs_path,
+                    valid_pkt.surface_path,
+                    allow_off_spec=True,
+                    device=_spec(tf_current_hard_limit_a=50.0),
+                )
+
+            # Tamper second TF coil to 110 A and rehash biot_savart_opt.json in results.json.
+            tampered_field = load(str(valid_pkt.bs_path))
+            tampered_field.coils[1].current.x = np.array([110.0])
+            tampered_field.save(str(valid_pkt.bs_path))
+            results_data = _read(valid_pkt.results_path)
+            results_data["BS_SHA256"] = hashlib.sha256(
+                valid_pkt.bs_path.read_bytes()
+            ).hexdigest()
+            _write_json(valid_pkt.results_path, results_data)
+            with self.assertRaisesRegex(ValueError, "declared TF_CURRENT_A"):
+                handoff.load_resume_packet(
+                    valid_pkt.bs_path,
+                    valid_pkt.surface_path,
+                    allow_off_spec=True,
+                    device=_spec(),
+                )
+
+    def test_write_resume_packet_eloop_aborts_before_touching_live_files(self):
+        """Round-7 advisory: real symlink loop (ELOOP) triggers Path.stat without mocks."""
+        with tempfile.TemporaryDirectory() as name:
+            target = Path(name) / "eloop_target"
+            target.mkdir()
+            field = load(str(self.packet.bs_path))
+            boozer = load(str(self.packet.surface_path))
+            first = handoff.write_resume_packet(
+                target,
+                biot_savart=field,
+                boozer_surface=boozer,
+                iota=self.packet.iota,
+                G=self.packet.G,
+                fields=_fields(),
+                stem="seed",
+                device=_spec(),
+            )
+            bs_before = first.bs_path.read_bytes()
+            loop_a = target / "seed_boozer_surface.json"
+            loop_b = target / "_loop_partner.json"
+            loop_a.unlink()
+            os.symlink(loop_b.name, loop_a)
+            os.symlink(loop_a.name, loop_b)
+            # On Python 3.11+, Path.exists() silently returns False on ELOOP,
+            # whereas Path.stat() raises OSError(errno.ELOOP).
+            self.assertFalse(loop_a.exists())
+            with self.assertRaises(OSError) as ctx:
+                handoff.write_resume_packet(
+                    target,
+                    biot_savart=field,
+                    boozer_surface=boozer,
+                    iota=self.packet.iota,
+                    G=self.packet.G,
+                    fields=_fields(),
+                    stem="seed",
+                    device=_spec(),
+                )
+            self.assertEqual(ctx.exception.errno, errno.ELOOP)
+            self.assertEqual(first.bs_path.read_bytes(), bs_before)
 
 
 if __name__ == "__main__":

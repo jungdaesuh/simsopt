@@ -27,38 +27,79 @@ from typing import Final, List, Union
 import numpy as np
 
 import constraint_table
-import simsopt_alm
-from simsopt_alm import (
-    ALMLoopState,
-    ALMOuterBoundary,
-    ALMOuterStepEvent,
-    ALMSettings,
-    augmented_inequality_objective,
-    normalize_alm_constraints,
-)
-from simsopt_alm.checkpoint import (
-    ALMFeasibleIncumbentSnapshot,
-    ALMTransitionSnapshot,
-    alm_checkpointing,
-    transition_snapshot,
-)
-from simsopt_alm.errors import UnusableEvaluation
-from simsopt_alm.history import ALMHistoryRecorder
-from simsopt_alm.measurement import alm_penalty_schedule_tolerances, measure_alm_state
-from simsopt_alm.policy import (
-    ALMContinue,
-    ALMConverge,
-    ALMDualUpdateStep,
-    ALMHold,
-    ALMInnerPlan,
-    ALMInnerPlanView,
-    ALMPostInnerView,
-    ALMPreInnerView,
-    ALMRaisePenalty,
-    ALMStalledTrialView,
-    ALMStepDecision,
-    DefaultContinuationPolicy,
-)
+try:
+    import simsopt_alm
+    from simsopt_alm import (
+        ALMLoopState,
+        ALMOuterBoundary,
+        ALMOuterStepEvent,
+        ALMSettings,
+        augmented_inequality_objective,
+        normalize_alm_constraints,
+    )
+    from simsopt_alm.checkpoint import (
+        ALMFeasibleIncumbentSnapshot,
+        ALMTransitionSnapshot,
+        alm_checkpointing,
+        transition_snapshot,
+    )
+    from simsopt_alm.errors import UnusableEvaluation
+    from simsopt_alm.history import ALMHistoryRecorder
+    from simsopt_alm.policy import (
+        ALMContinue,
+        ALMConverge,
+        ALMDualUpdateStep,
+        ALMHold,
+        ALMInnerPlan,
+        ALMInnerPlanView,
+        ALMPostInnerView,
+        ALMPreInnerView,
+        ALMRaisePenalty,
+        ALMStalledTrialView,
+        ALMStepDecision,
+        DefaultContinuationPolicy,
+    )
+
+    _ALM_CORE_AVAILABLE = True
+except ModuleNotFoundError:
+    simsopt_alm = None
+    ALMLoopState = None
+    ALMOuterBoundary = None
+    ALMOuterStepEvent = None
+    ALMSettings = None
+    augmented_inequality_objective = None
+    normalize_alm_constraints = None
+    ALMFeasibleIncumbentSnapshot = None
+    ALMTransitionSnapshot = None
+    alm_checkpointing = None
+    transition_snapshot = None
+    UnusableEvaluation = None
+    ALMHistoryRecorder = None
+    ALMContinue = None
+    ALMConverge = None
+    ALMDualUpdateStep = None
+    ALMHold = None
+    ALMInnerPlan = None
+    ALMInnerPlanView = None
+    ALMPostInnerView = None
+    ALMPreInnerView = None
+    ALMRaisePenalty = None
+    ALMStalledTrialView = None
+    ALMStepDecision = None
+    DefaultContinuationPolicy = None
+    _ALM_CORE_AVAILABLE = False
+
+try:
+    from simsopt_alm.measurement import (
+        alm_penalty_schedule_tolerances,
+        measure_alm_state,
+    )
+
+    _MEASUREMENT_AVAILABLE = True
+except ModuleNotFoundError:
+    alm_penalty_schedule_tolerances = None
+    measure_alm_state = None
+    _MEASUREMENT_AVAILABLE = False
 
 JSON = Union[None, bool, int, float, str, List["JSON"], Mapping[str, "JSON"]]
 
@@ -68,7 +109,25 @@ DEFAULT_LBFGSB_MAXCOR: Final[int] = 40
 
 # The library's accepted-iteration budget exception, exported unchanged for
 # drivers that must not import simsopt_alm themselves.
-ProcessBudgetExhausted = simsopt_alm.ALMProcessBudgetExhausted
+if _ALM_CORE_AVAILABLE:
+    ProcessBudgetExhausted = simsopt_alm.ALMProcessBudgetExhausted
+else:
+
+    class ProcessBudgetExhausted(Exception):
+        """Fallback budget-exhaustion marker when simsopt-alm is not installed."""
+
+
+def _require_alm_dependency(*, require_measurement: bool = True) -> None:
+    if not _ALM_CORE_AVAILABLE:
+        raise RuntimeError(
+            "ALM mode requires the optional simsopt-alm package "
+            "(install a compatible simsopt-alm revision)."
+        )
+    if require_measurement and not _MEASUREMENT_AVAILABLE:
+        raise RuntimeError(
+            "ALM mode requires simsopt-alm with simsopt_alm.measurement "
+            "(install a compatible simsopt-alm revision)."
+        )
 
 _POSITIVE_MIN: Final[float] = 1e-12
 _POSITIVE_MAX: Final[float] = 1e6
@@ -178,10 +237,12 @@ def require_positive_alm_threshold(name: str, value: object) -> float:
 
 
 def upper_bound_residual(m: float, b: float) -> float:
+    """Return the nonnegative upper-bound exceedance ``max(m - b, 0.0)``."""
     return float(max(float(m) - float(b), 0.0))
 
 
 def zero_gradient_like(x: object) -> np.ndarray:
+    """Return a float64 zero array with the same shape as ``x``."""
     return np.zeros_like(np.asarray(x, dtype=np.float64))
 
 
@@ -190,6 +251,7 @@ def zero_gradient_like(x: object) -> np.ndarray:
 
 @dataclasses.dataclass(frozen=True)
 class AlmControls:
+    """Validated stage-scoped ALM solver controls parsed from CLI flags."""
     max_outer_iterations: int
     penalty_init: float
     penalty_scale: float
@@ -268,7 +330,11 @@ _FIXED_CONTROLS: Final[Mapping[str, Mapping[str, int | float | bool]]] = types.M
     {
         "stage2": types.MappingProxyType(
             {
-                "penalty_sufficient_decrease_tau": ALMSettings().penalty_sufficient_decrease_tau,
+                "penalty_sufficient_decrease_tau": (
+                    ALMSettings().penalty_sufficient_decrease_tau
+                    if _ALM_CORE_AVAILABLE
+                    else 0.5
+                ),
                 "inner_chunk_maxiter": 0,
                 "dual_update_every_round": False,
                 "fresh_rejection_reference": False,
@@ -294,6 +360,7 @@ def _smoothing_key(flag: str) -> str:
 
 
 def add_alm_arguments(parser: argparse.ArgumentParser, *, stage: constraint_table.Stage) -> None:
+    """Register the ALM solver CLI flags applicable to ``stage`` on ``parser``."""
     stage = _checked_stage(stage)
     for flag in _FLAGS:
         default = _stage_default(flag, stage)
@@ -522,7 +589,7 @@ class _CampaignContinuationPolicy:
 
     inner_chunk_maxiter: int | None = None
     dual_update_every_round: bool = False
-    default: DefaultContinuationPolicy = DefaultContinuationPolicy()
+    default: object = dataclasses.field(default_factory=lambda: DefaultContinuationPolicy())
 
     def inner_plan(self, view: ALMInnerPlanView) -> ALMInnerPlan:
         if self.inner_chunk_maxiter is not None:
@@ -811,6 +878,7 @@ def augmented_terms(
     ``constraint_table.resolve_rows``. An explicit ``activity_tolerances``
     (physical units) replaces ``raw.activity_tolerances``; otherwise the raw
     evaluation's own mapping is used under the rule :class:`AlmProblem` states."""
+    _require_alm_dependency(require_measurement=False)
     effective_tolerances = activity_tolerances if activity_tolerances is not None else raw.activity_tolerances
     return _augmented(raw, _checked_stage(stage), multipliers, penalty, effective_tolerances)[0]
 
@@ -1066,9 +1134,16 @@ class _Evaluator:
     evaluations and the usable ones away from the run's start (the initial
     ``problem.x0`` or its bound projection)."""
 
-    def __init__(self, problem: AlmProblem, checked: _CheckedProblem) -> None:
+    def __init__(
+        self,
+        problem: AlmProblem,
+        checked: _CheckedProblem,
+        *,
+        fresh_rejection_reference: bool = False,
+    ) -> None:
         self._problem = problem
         self._checked = checked
+        self._fresh_rejection_reference = bool(fresh_rejection_reference)
         self._recent: OrderedDict[bytes, _Point] = OrderedDict()
         self._live_key: bytes | None = None
         self._reference_seeded: bool = False
@@ -1145,7 +1220,7 @@ class _Evaluator:
         self._live_key = x_owned.tobytes()
         if record and x_owned.tobytes() not in self._start_keys:
             self.usable_evaluations_away_from_x0 += 1
-        if not self._reference_seeded and self._reference_usable is None:
+        if (not self._reference_seeded and self._reference_usable is None) or self._fresh_rejection_reference:
             self._reference_seeded = True
             self._reference_usable = (raw, checked)
             self._reference_cache_key = None
@@ -1269,6 +1344,7 @@ class _Resume:
     projected_initial_x0: np.ndarray
     unusable_evaluations: int
     usable_evaluations_away_from_x0: int
+    history: tuple[dict[str, JSON], ...] = ()
 
 
 def _every_trial_rejected(
@@ -1295,6 +1371,7 @@ class _Run:
         controls: AlmControls,
         callbacks: AlmCallbacks,
     ) -> None:
+        _require_alm_dependency(require_measurement=True)
         self.problem = problem
         self.checked = checked
         self.callbacks = callbacks
@@ -1304,10 +1381,24 @@ class _Run:
             dual_update_every_round=controls.dual_update_every_round,
         )
         self.inner_options = _inner_options(controls)
-        self.evaluator = _Evaluator(problem, checked)
+        self.evaluator = _Evaluator(
+            problem,
+            checked,
+            fresh_rejection_reference=bool(controls.fresh_rejection_reference),
+        )
         self.recorder = ALMHistoryRecorder.from_settings(self.settings)
+        self.prior_history: tuple[dict[str, JSON], ...] = ()
         self.digest = constraint_table.scale_rules_digest(checked.stage)
         self.best_feasible_x: np.ndarray | None = None
+
+    def _combined_history(self) -> tuple[dict[str, JSON], ...]:
+        combined = tuple(
+            dict(entry) for entry in (*self.prior_history, *_history_entries(self.recorder))
+        )
+        cap = self.settings.history_max_entries
+        if cap is not None and len(combined) > int(cap):
+            combined = combined[-int(cap) :]
+        return combined
 
     def scales_at(self, x: np.ndarray, boundary: ALMOuterBoundary | None) -> list[float]:
         point = self.evaluator.point(x)
@@ -1338,7 +1429,7 @@ class _Run:
             "projected_initial_x0": list(self.evaluator.projected_initial_x0),
             "unusable_evaluations": self.evaluator.unusable_evaluations,
             "usable_evaluations_away_from_x0": self.evaluator.usable_evaluations_away_from_x0,
-            "history": [dict(entry) for entry in _history_entries(self.recorder)],
+            "history": [dict(entry) for entry in self._combined_history()],
             "best_feasible": None
             if best is None
             else {
@@ -1438,6 +1529,7 @@ class _Run:
                 self.initial_checkpoint()
             checkpointing = alm_checkpointing(self.inner_options)
         else:
+            self.prior_history = tuple(dict(entry) for entry in resume.history)
             self.evaluator.restore_run_counts(
                 resume.initial_x0,
                 resume.projected_initial_x0,
@@ -1512,7 +1604,7 @@ class _Run:
             penalty=float(result.penalty),
             restored_best_feasible=bool(result.restored_best_feasible),
             best_feasible_x=best_x,
-            history=_history_entries(self.recorder),
+            history=self._combined_history(),
         )
 
 
@@ -1556,6 +1648,26 @@ def _validate_resume_loop_limits(
 
     _check_multipliers(snapshot.multipliers, "resume ALM multipliers")
     _check_penalty(snapshot.penalty, "resume ALM penalty")
+    if settings.trust_radius_init is None:
+        if snapshot.trust_radius is not None:
+            raise ValueError(
+                "resume ALM trust_radius must be None when trust_radius_init is None"
+            )
+    else:
+        if snapshot.trust_radius is None:
+            raise ValueError(
+                "resume ALM trust_radius must be provided when trust_radius_init is set"
+            )
+        radius = float(snapshot.trust_radius)
+        if not math.isfinite(radius) or radius <= 0.0:
+            raise ValueError("resume ALM trust_radius must be finite and positive")
+        if settings.trust_radius_max is not None and radius > float(
+            settings.trust_radius_max
+        ):
+            raise ValueError(
+                f"resume ALM trust_radius ({radius}) exceeds trust_radius_max "
+                f"({settings.trust_radius_max})"
+            )
     if snapshot.best_feasible is not None:
         _check_multipliers(snapshot.best_feasible.multipliers, "resume best-feasible ALM multipliers")
         _check_penalty(snapshot.best_feasible.penalty, "resume best-feasible ALM penalty")
@@ -1629,6 +1741,8 @@ def run_alm(
             raise ValueError(f"callbacks.{name} must be callable or None; got {function!r}")
     run = _Run(problem, checked, controls, callbacks)
     parsed_resume = None if resume is None else _parsed_resume(resume, checked, run.inner_options)
+    if parsed_resume is not None:
+        _validate_resume_loop_limits(parsed_resume, checked, run.settings, run.inner_options)
     state_before = problem.snapshot_state()
     try:
         return run.execute(parsed_resume)
@@ -1794,10 +1908,13 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         )
     penalty = _typed("penalty", "float", resume["penalty"])
     trust_radius = _typed("trust_radius", "float_or_none", resume["trust_radius"])
+    if trust_radius is not None and (not math.isfinite(float(trust_radius)) or float(trust_radius) <= 0.0):
+        raise ValueError(f"resume trust_radius must be finite and positive or None; got {trust_radius!r}")
     if not isinstance(resume["history"], list) or not all(
         isinstance(entry, Mapping) for entry in resume["history"]
     ):
         raise ValueError("resume history must be a list of mappings")
+    prior_history = tuple(_owned_copy(dict(entry)) for entry in resume["history"])
     best_feasible = _parsed_best_feasible(resume["best_feasible"], m, n)
     stored_options = resume["inner_options"]
     if not isinstance(stored_options, Mapping):
@@ -1835,6 +1952,7 @@ def _parsed_resume(resume: object, checked: _CheckedProblem, inner_options: Mapp
         projected_initial_x0=projected_initial_x0,
         unusable_evaluations=unusable_evaluations,
         usable_evaluations_away_from_x0=usable_evaluations_away_from_x0,
+        history=prior_history,
     )
 
 

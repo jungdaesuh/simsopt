@@ -570,6 +570,42 @@ def _plain_boozer_payload(surface_path: Path) -> Mapping[str, object]:
     return payload
 
 
+def _validate_coil_group_currents(
+    biotsavart: BiotSavart,
+    groups: CoilGroups,
+    declared_tf_current_A: float,
+    device: constraint_table.DeviceSpec,
+) -> None:
+    """Validate every actual TF and banana coil current against metadata and limits."""
+    declared_lane = expected_wout_lane(declared_tf_current_A)
+    for coil in biotsavart.coils[groups.tf[0] : groups.tf[0] + groups.tf[1]]:
+        current = _real_value("TF coil current", coil.current.get_value())
+        if current == 0.0:
+            raise ValueError("a TF coil current must be nonzero")
+        if abs(current) > device.tf_current_hard_limit_a:
+            raise ValueError(
+                "a TF coil current exceeds the DeviceSpec TF current hard limit"
+            )
+        if expected_wout_lane(current) != declared_lane:
+            raise ValueError(
+                "a TF coil current sign disagrees with declared TF_CURRENT_A"
+            )
+        if not math.isclose(
+            current, float(declared_tf_current_A), rel_tol=1e-9, abs_tol=1e-9
+        ):
+            raise ValueError(
+                "a TF coil current disagrees with declared TF_CURRENT_A"
+            )
+    for coil in biotsavart.coils[
+        groups.banana[0] : groups.banana[0] + groups.banana[1]
+    ]:
+        current = _real_value("banana coil current", coil.current.get_value())
+        if abs(current) > device.banana_current_hard_limit_a:
+            raise ValueError(
+                "a banana coil current exceeds the DeviceSpec banana current hard limit"
+            )
+
+
 def load_resume_packet(
     bs_path,
     surface_path,
@@ -729,10 +765,7 @@ def load_resume_packet(
         raise ValueError(
             "COIL_GROUPS total must equal the number of coils in biot_savart_opt.json"
         )
-    for coil in biotsavart.coils[groups.banana[0] : groups.banana[0] + groups.banana[1]]:
-        current = _real_value("banana coil current", coil.current.get_value())
-        if abs(current) > device.banana_current_hard_limit_a:
-            raise ValueError("a banana coil current exceeds the DeviceSpec banana current hard limit")
+    _validate_coil_group_currents(biotsavart, groups, tf_current, device)
 
     return ResumePacket(
         schema_version=schema,
@@ -919,6 +952,9 @@ def write_resume_packet(
         raise ValueError(
             "banana_init_current_A exceeds the DeviceSpec banana current hard limit"
         )
+    _validate_coil_group_currents(
+        biot_savart, fields.coil_groups, fields.tf_current_A, device
+    )
     wout_path = _checked_file("fields.wout_path", fields.wout_path)
     convention = classify_wout(wout_path)
     wout_off_spec = convention.lane != expected_wout_lane(fields.tf_current_A)

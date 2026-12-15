@@ -2286,12 +2286,28 @@ def _fix_and_unfix_coils(biot_savart: BiotSavart, packet: handoff.ResumePacket, 
     biot_savart.fix_all()
     groups = packet.coil_groups
     banana = biot_savart.coils[groups.banana[0] : groups.banana[0] + groups.banana[1]]
+    unfixed_currents: set[int] = set()
     for coil in banana:
         _unfix_curve_chain(coil.curve)
         if not settings.hold_banana_current:
-            coil.current.local_unfix_all()
+            _unfix_current_chain(coil.current, unfixed_currents)
     surface = _first_winding_surface(banana)
     return {"banana": banana, "winding_surface": surface}
+
+
+def _unfix_current_chain(current, unfixed_ids: set[int]) -> None:
+    source = current
+    seen: set[int] = set()
+    while source is not None and id(source) not in seen:
+        seen.add(id(source))
+        if (
+            id(source) not in unfixed_ids
+            and hasattr(source, "local_unfix_all")
+            and len(source.local_full_dof_names) > 0
+        ):
+            source.local_unfix_all()
+            unfixed_ids.add(id(source))
+        source = getattr(source, "current_to_scale", None)
 
 
 def _unfix_curve_chain(curve) -> None:

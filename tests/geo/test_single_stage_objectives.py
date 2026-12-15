@@ -247,11 +247,20 @@ def _real_args(volume, **overrides):
 
 
 def _real_packet(directory, *, banana_symmetry=False):
-    """A public NCSX field plus synthetic CWS banana coil(s), as a packet."""
+    """A public NCSX field (oriented to uniform TF current) plus synthetic CWS banana coil(s)."""
     _base_curves, base_currents, ma, nfp, ncsx = get_data(
         "ncsx", coil_order=8, points_per_period=6
     )
-    G0 = simsoptpp.MU0 * nfp * sum(abs(c.get_value()) for c in base_currents)
+    mean_tf_current = float(np.mean([abs(c.get_value()) for c in base_currents]))
+    tf_coils = []
+    for coil in ncsx.coils:
+        pts = coil.curve.gamma()
+        if coil.current.get_value() < 0.0:
+            pts = pts[::-1]
+        curve = CurveXYZFourier(pts.shape[0], 8)
+        curve.least_squares_fit(pts)
+        tf_coils.append(Coil(curve, Current(mean_tf_current)))
+    G0 = simsoptpp.MU0 * len(tf_coils) * mean_tf_current
     winding = SurfaceRZFourier(nfp=1, stellsym=True, mpol=1, ntor=0)
     winding.set_rc(0, 0, 3.0)
     winding.set_rc(1, 0, 0.6)
@@ -267,7 +276,7 @@ def _real_packet(directory, *, banana_symmetry=False):
         )
     else:
         banana_coils = [Coil(master, Current(2.0e5))]
-    field = BiotSavart(list(ncsx.coils) + banana_coils)
+    field = BiotSavart(tf_coils + banana_coils)
     field.fix_all()
     master.local_unfix_all()
     banana_coils[0].current.local_unfix_all()
@@ -293,7 +302,7 @@ def _real_packet(directory, *, banana_symmetry=False):
     if not result["success"]:
         raise RuntimeError("the NCSX packet surface did not solve")
     fields = handoff.ResumePacketFields(
-        tf_current_A=1.0,
+        tf_current_A=mean_tf_current,
         major_radius_m=1.4714,
         toroidal_flux_s=0.5,
         banana_surf_radius_m=0.6,
@@ -301,8 +310,8 @@ def _real_packet(directory, *, banana_symmetry=False):
         banana_init_current_A=2.0e5,
         flip_banana=False,
         coil_groups=handoff.CoilGroups(
-            tf=(0, len(ncsx.coils)),
-            banana=(len(ncsx.coils), len(banana_coils)),
+            tf=(0, len(tf_coils)),
+            banana=(len(tf_coils), len(banana_coils)),
         ),
         winding_major_radius_m=3.0,
         winding_minor_radius_m=0.6,

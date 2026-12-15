@@ -25,15 +25,18 @@ from simsopt.geo.surfaceobjectives import (
     Area,
     BoozerResidual,
     Iotas,
+    MajorRadius,
+    MinorRadius,
     NonQuasiSymmetricRatio,
     Volume,
+    VolumeBoozer,
     _boozer_lsqgrad_vjp_from_residual_state,
     boozer_lsqgrad_dcoils_vjp,
     boozer_surface_dlsqgrad_dcoils_vjp,
     boozer_surface_residual,
     boozer_surface_residual_dB,
 )
-from .surface_test_helpers import get_surface
+from .surface_test_helpers import get_boozer_surface, get_surface
 
 
 def _make_giuliani_problem(*, optimize_G=True, weight_inv_modB=True, label_name="Volume",
@@ -834,6 +837,127 @@ print(json.dumps(h, sort_keys=True))
         for nthreads in ("2", "4", "8"):
             with self.subTest(OMP_NUM_THREADS=nthreads):
                 self.assertEqual(digests[nthreads], digests["1"])
+
+    def test_failed_boozer_rollback_never_caches_stale_objectives_and_recovers(self):
+        """Finding 5: failed Boozer solve never caches partial J() and recovery invalidates caches."""
+        bs, s, booz, orig_res = _make_giuliani_problem(optimize_G=True)
+        objs = [
+            Iotas(booz),
+            VolumeBoozer(booz),
+            MinorRadius(booz),
+            MajorRadius(booz),
+            NonQuasiSymmetricRatio(booz, bs),
+            BoozerResidual(booz, bs),
+        ]
+        # Warm caches at the original converged state.
+        _ = [obj.J() for obj in objs]
+
+        # Perturb coils and trigger a 1-step Newton rollback (PLU cleared).
+        bs.x = bs.x + 1e-3 * np.random.default_rng(8).standard_normal(bs.x.shape)
+        bad_res = booz.minimize_boozer_penalty_constraints_newton(
+            constraint_weight=1.0, tol=1e-11, maxiter=1, iota=orig_res["iota"], G=orig_res["G"]
+        )
+        self.assertFalse(bad_res["success"])
+        self.assertIsNone(bad_res["PLU"])
+
+        # Repeated J() calls on every objective must fail every time (no stale cache).
+        for obj in objs:
+            with self.subTest(objective=type(obj).__name__, phase="rollback"):
+                with self.assertRaises(TypeError):
+                    obj.J()
+                with self.assertRaises(TypeError):
+                    obj.J()
+
+        # Recover with a converged solve at the SAME perturbed coils (bs.x unchanged).
+        booz.need_to_run_code = True
+        ok_res = booz.run_code(orig_res["iota"], G=orig_res["G"])
+        self.assertTrue(ok_res["success"])
+        fresh_objs = [
+            Iotas(booz),
+            VolumeBoozer(booz),
+            MinorRadius(booz),
+            MajorRadius(booz),
+            NonQuasiSymmetricRatio(booz, bs),
+            BoozerResidual(booz, bs),
+        ]
+        for existing, fresh in zip(objs, fresh_objs):
+            with self.subTest(objective=type(existing).__name__, phase="recovered"):
+                self.assertEqual(existing.J(), fresh.J())
+                np.testing.assert_allclose(existing.dJ(), fresh.dJ(), rtol=1e-14, atol=1e-15)
+
+    def test_boozer_exact_volume_and_minor_radius_adjoint_stellsym_true_and_false(self):
+        """Finding 6: VolumeBoozer and MinorRadius adjoints match FD for stellsym=True and False."""
+        rng = np.random.default_rng(20261215)
+        vals_by_sym: dict[tuple[str, bool], tuple[float, float]] = {}
+        for label_kind in ("Volume", "Area"):
+            for stellsym in (True, False):
+                with self.subTest(label=label_kind, stellsym=stellsym):
+                    bs, booz = get_boozer_surface(
+                        boozer_type="exact", stellsym=stellsym, converge=False
+                    )
+                    if label_kind == "Area":
+                        area = Area(booz.surface)
+                        booz = BoozerSurface(
+                            bs,
+                            booz.surface,
+                            area,
+                            area.J(),
+                            options={"newton_tol": 1e-12, "verbose": False},
+                        )
+                    else:
+                        booz.options["newton_tol"] = 1e-12
+                        booz.options["verbose"] = False
+                    G0 = (
+                        None
+                        if all(c.current.dofs.all_fixed() for c in bs.coils)
+                        else sum(abs(c.current.get_value()) for c in bs.coils) * constants.mu_0
+                    )
+                    res = booz.run_code(-0.406, G=G0)
+                    self.assertTrue(res["success"], res)
+                    vb = VolumeBoozer(booz)
+                    mr = MinorRadius(booz)
+                    v0, dv0 = float(vb.J()), np.array(vb.dJ(), dtype=float)
+                    r0, dr0 = float(mr.J()), np.array(mr.dJ(), dtype=float)
+                    self.assertTrue(np.isfinite(v0) and np.all(np.isfinite(dv0)))
+                    self.assertTrue(np.isfinite(r0) and np.all(np.isfinite(dr0)))
+                    vals_by_sym[(label_kind, stellsym)] = (v0, r0)
+
+                    # Centered finite difference along one random coil perturbation direction.
+                    x_base = bs.x.copy()
+                    direction = rng.standard_normal(x_base.shape)
+                    direction /= np.linalg.norm(direction)
+                    eps = 1e-6
+                    bs.x = x_base + eps * direction
+                    booz.need_to_run_code = True
+                    rp = booz.run_code(res["iota"], G=res["G"])
+                    self.assertTrue(rp["success"])
+                    vp, mrp = float(vb.J()), float(mr.J())
+
+                    bs.x = x_base - eps * direction
+                    booz.need_to_run_code = True
+                    rm = booz.run_code(res["iota"], G=res["G"])
+                    self.assertTrue(rm["success"])
+                    vm, mrm = float(vb.J()), float(mr.J())
+                    bs.x = x_base
+
+                    fd_v = (vp - vm) / (2.0 * eps)
+                    fd_r = (mrp - mrm) / (2.0 * eps)
+                    np.testing.assert_allclose(
+                        float(dv0 @ direction), fd_v, rtol=1e-4, atol=1e-6
+                    )
+                    np.testing.assert_allclose(
+                        float(dr0 @ direction), fd_r, rtol=1e-4, atol=1e-6
+                    )
+            np.testing.assert_allclose(
+                vals_by_sym[(label_kind, True)][0],
+                vals_by_sym[(label_kind, False)][0],
+                rtol=1e-9,
+            )
+            np.testing.assert_allclose(
+                vals_by_sym[(label_kind, True)][1],
+                vals_by_sym[(label_kind, False)][1],
+                rtol=1e-9,
+            )
 
 
 if __name__ == "__main__":

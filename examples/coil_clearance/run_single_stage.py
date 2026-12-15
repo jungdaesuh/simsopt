@@ -119,9 +119,12 @@ _SOLVER_CHECKPOINT_COMMON_KEYS: Final[tuple[str, ...]] = (
     "requested_maxiter",
     "runtime_maxiter",
     "remaining_maxiter",
+    "runtime_inner_maxiter",
+    "remaining_inner_maxiter",
     "accepted_iterations",
     "accepted_boozer_stage",
     "accepted_incumbent",
+    "best_feasible",
     "run_counters",
     "out_dir_iter",
     "scale_rules_digest",
@@ -598,6 +601,29 @@ def _hard_row_checks(
         )
     feasible = all(checks.values()) and all(optional_checks.values())
     return checks, optional_checks, feasible
+
+
+def _all_active_hard_rows_feasible(
+    hard_values: Mapping[str, float],
+    active_row_names: Sequence[str],
+) -> tuple[dict[str, bool], dict[str, bool], bool, bool]:
+    """Evaluate hardware checks and full active-row feasibility including LCFS rows.
+
+    Returns ``(checks, optional_checks, hardware_ok, all_rows_ok)``.
+    ``hardware_ok`` preserves the hardware-only diagnostic; ``all_rows_ok``
+    additionally requires every active row in ``active_row_names`` (including
+    every active ``lcfs_*`` boundary row) to be present, finite, and ``<= 0``.
+    """
+    checks, optional_checks, hardware_ok = _hard_row_checks(hard_values)
+    if not hardware_ok:
+        return checks, optional_checks, False, False
+    for row in active_row_names:
+        if row not in hard_values:
+            return checks, optional_checks, True, False
+        value = float(hard_values[row])
+        if not math.isfinite(value) or value > 0.0:
+            return checks, optional_checks, True, False
+    return checks, optional_checks, True, True
 
 
 def _alm_search_hardware_ok(
@@ -2971,6 +2997,12 @@ def _validate_resume_checkpoint_payload(
     remaining_maxiter = _int_value(
         "remaining_maxiter", payload["remaining_maxiter"], 0, None
     )
+    runtime_inner_maxiter = _int_value(
+        "runtime_inner_maxiter", payload["runtime_inner_maxiter"], 0, None
+    )
+    remaining_inner_maxiter = _int_value(
+        "remaining_inner_maxiter", payload["remaining_inner_maxiter"], 0, None
+    )
     accepted_iterations = _int_value(
         "accepted_iterations", payload["accepted_iterations"], 0, None
     )
@@ -3012,6 +3044,74 @@ def _validate_resume_checkpoint_payload(
     if accepted_x.ndim != 1 or accepted_x.size == 0 or not np.all(np.isfinite(accepted_x)):
         raise ValueError("accepted_incumbent.x must be a finite non-empty vector")
     accepted_J = _real_value("accepted_incumbent.J", incumbent["J"])
+    best_feasible_raw = payload["best_feasible"]
+    best_feasible_validated: dict[str, object] | None
+    if best_feasible_raw is None:
+        best_feasible_validated = None
+    else:
+        if not isinstance(best_feasible_raw, Mapping):
+            raise ValueError("best_feasible must be null or a mapping")
+        expected_bf_keys = {
+            "x",
+            "objective_J",
+            "metric",
+            "accepted_iteration",
+            "row_values",
+            "hard_values",
+        }
+        if set(best_feasible_raw) != expected_bf_keys:
+            raise ValueError(
+                f"best_feasible keys must be {sorted(expected_bf_keys)}; "
+                f"got {sorted(best_feasible_raw)}"
+            )
+        bf_x_raw = best_feasible_raw["x"]
+        if not isinstance(bf_x_raw, list):
+            raise ValueError("best_feasible.x must be a list of floats")
+        if any(isinstance(item, (bool, np.bool_)) for item in bf_x_raw):
+            raise ValueError("best_feasible.x must hold real numbers, not booleans")
+        bf_x_arr = np.asarray(bf_x_raw)
+        if bf_x_arr.dtype.kind not in "fiu":
+            raise ValueError(
+                f"best_feasible.x must hold real numbers; got dtype {bf_x_arr.dtype}"
+            )
+        bf_x = np.asarray(bf_x_arr, dtype=np.float64)
+        if bf_x.ndim != 1 or bf_x.size != accepted_x.size or not np.all(np.isfinite(bf_x)):
+            raise ValueError(
+                "best_feasible.x must be a finite vector matching accepted_incumbent.x"
+            )
+        bf_obj = _real_value("best_feasible.objective_J", best_feasible_raw["objective_J"])
+        bf_metric = _real_value("best_feasible.metric", best_feasible_raw["metric"])
+        bf_iter = _int_value(
+            "best_feasible.accepted_iteration",
+            best_feasible_raw["accepted_iteration"],
+            0,
+            None,
+        )
+        bf_rows_raw = best_feasible_raw["row_values"]
+        if bf_rows_raw is None:
+            bf_rows_clean = None
+        else:
+            if not isinstance(bf_rows_raw, Mapping):
+                raise ValueError("best_feasible.row_values must be null or a mapping")
+            bf_rows_clean = {
+                str(k): _real_value(f"best_feasible.row_values[{k!r}]", v)
+                for k, v in bf_rows_raw.items()
+            }
+        bf_hard_raw = best_feasible_raw["hard_values"]
+        if not isinstance(bf_hard_raw, Mapping):
+            raise ValueError("best_feasible.hard_values must be a mapping")
+        bf_hard_clean = {
+            str(k): _real_value(f"best_feasible.hard_values[{k!r}]", v)
+            for k, v in bf_hard_raw.items()
+        }
+        best_feasible_validated = {
+            "x": bf_x.tolist(),
+            "objective_J": bf_obj,
+            "metric": bf_metric,
+            "accepted_iteration": bf_iter,
+            "row_values": bf_rows_clean,
+            "hard_values": bf_hard_clean,
+        }
     counters = _validate_run_counters(payload["run_counters"])
     if int(counters["accepted_iterations"]) != accepted_iterations:
         raise ValueError(
@@ -3036,9 +3136,12 @@ def _validate_resume_checkpoint_payload(
         "requested_maxiter": requested_maxiter,
         "runtime_maxiter": runtime_maxiter,
         "remaining_maxiter": remaining_maxiter,
+        "runtime_inner_maxiter": runtime_inner_maxiter,
+        "remaining_inner_maxiter": remaining_inner_maxiter,
         "accepted_iterations": accepted_iterations,
         "accepted_boozer_stage": accepted_boozer_stage,
         "accepted_incumbent": {"x": accepted_x, "J": accepted_J},
+        "best_feasible": best_feasible_validated,
         "run_counters": counters,
         "out_dir_iter": out_dir_iter,
         "scale_rules_digest": scale_rules_digest,
@@ -3235,6 +3338,8 @@ class _RunContext:
     requested_maxiter: int
     runtime_maxiter: int
     process_budget: int
+    runtime_inner_maxiter: int
+    alm_inner_process_budget: int
     accepted_x: np.ndarray
     accepted_snapshot: object
     accepted_J: float
@@ -3310,6 +3415,33 @@ class _RunContext:
         method = str(self.prepared.args.constraint_method)
         if method == "alm" and self.latest_alm_payload is None:
             return
+        spent_inner = (
+            int(self.latest_alm_payload["resume_policy"]["total_inner_iterations"])
+            if method == "alm" and isinstance(self.latest_alm_payload, Mapping)
+            else int(self.counters["accepted_iterations"])
+        )
+        best_payload: dict[str, object] | None
+        if self.best_feasible is None:
+            best_payload = None
+        else:
+            best_payload = {
+                "x": [float(v) for v in self.best_feasible.x],
+                "objective_J": float(self.best_feasible.objective_J),
+                "metric": float(self.best_feasible.metric),
+                "accepted_iteration": int(self.best_feasible.accepted_iteration),
+                "row_values": (
+                    None
+                    if self.best_feasible.row_values is None
+                    else {
+                        str(k): float(v)
+                        for k, v in sorted(self.best_feasible.row_values.items())
+                    }
+                ),
+                "hard_values": {
+                    str(k): float(v)
+                    for k, v in sorted(self.best_feasible.hard_values.items())
+                },
+            }
         payload: dict[str, object] = {
             "schema_version": _SOLVER_CHECKPOINT_SCHEMA_VERSION,
             "constraint_method": method,
@@ -3320,12 +3452,18 @@ class _RunContext:
                 int(self.runtime_maxiter) - int(self.counters["accepted_iterations"]),
                 0,
             ),
+            "runtime_inner_maxiter": int(self.runtime_inner_maxiter),
+            "remaining_inner_maxiter": max(
+                int(self.runtime_inner_maxiter) - spent_inner,
+                0,
+            ),
             "accepted_iterations": int(self.counters["accepted_iterations"]),
             "accepted_boozer_stage": str(self.prepared.settings.boozer_stage),
             "accepted_incumbent": {
                 "x": [float(value) for value in self.accepted_x],
                 "J": float(self.accepted_J),
             },
+            "best_feasible": best_payload,
             "run_counters": _copy_run_counters(self.counters),
             "out_dir_iter": _output_dir_label(self.output_root),
             "scale_rules_digest": constraint_table.scale_rules_digest("single_stage"),
@@ -3389,7 +3527,9 @@ def _record_acceptance(
     context.accepted_scales = _scales_from_thresholds(
         context.problem, context.accepted_thresholds
     )
-    checks, optional_checks, feasible = _hard_row_checks(hard_values)
+    checks, optional_checks, _hardware_ok, feasible = _all_active_hard_rows_feasible(
+        hard_values, context.problem.alm_row_names()
+    )
     if feasible:
         candidate_metric = float(context.accepted_J if metric is None else metric)
         if (
@@ -3642,13 +3782,23 @@ def _initial_context(
                     "alm.x exceeds the runaway trial step limit relative to "
                     "accepted_incumbent.x"
                 )
-            validation_controls = (
-                dataclasses.replace(
-                    prepared.controls,
-                    maxiter=int(args.resume_solver_continuation_maxiter),
-                )
+            preflight_inner_budget = (
+                int(args.resume_solver_continuation_maxiter)
                 if args.resume_solver_continuation_maxiter is not None
-                else prepared.controls
+                else int(resume_checkpoint["remaining_inner_maxiter"])
+            )
+            validation_controls = dataclasses.replace(
+                prepared.controls,
+                maxiter=max(preflight_inner_budget, 1),
+            )
+            validation_dof_scale = (
+                np.array(
+                    _build_problem_dof_scaling(problem, initial_x.copy()).scale,
+                    dtype=np.float64,
+                    copy=True,
+                )
+                if float(prepared.controls.max_step_displacement_mm) > 0.0
+                else None
             )
             validation_problem = alm_adapter.AlmProblem(
                 stage="single_stage",
@@ -3659,7 +3809,7 @@ def _initial_context(
                 snapshot_state=problem.snapshot,
                 restore_state=problem.restore,
                 base_bounds=None,
-                dof_scale=None,
+                dof_scale=validation_dof_scale,
             )
             alm_adapter.validate_resume(
                 validation_problem,
@@ -3673,7 +3823,7 @@ def _initial_context(
                     raise ValueError(
                         "alm.x does not evaluate cleanly for the resumed problem"
                     )
-                _preflight_rows, preflight_hard = _row_dicts_from_raw(preflight_raw)
+                preflight_rows, preflight_hard = _row_dicts_from_raw(preflight_raw)
                 preflight_thresholds = {
                     str(name): float(val)
                     for name, val in preflight_raw.thresholds.items()
@@ -3692,11 +3842,16 @@ def _initial_context(
                     raise ValueError(
                         "alm.x violates the active hardware-search policy for the resumed run"
                     )
+                preflight_solved_snap = problem.snapshot()
             finally:
                 problem.restore(preflight_snap)
-            resumed_snapshot = problem.snapshot()
-            resumed_rows = None
-            accepted_thresholds = {}
+            resumed_snapshot = (
+                preflight_solved_snap
+                if resume_x0_override.tobytes() == resumed_accepted_x.tobytes()
+                else problem.snapshot()
+            )
+            resumed_rows = (preflight_rows, preflight_hard)
+            accepted_thresholds = preflight_thresholds
             accepted_scales = dict(stored_scale_values)
             resumed_dJ = np.zeros(len(problem.dof_names), dtype=np.float64)
         else:
@@ -3776,23 +3931,77 @@ def _initial_context(
         }
         accepted_scales = _scales_from_thresholds(problem, accepted_thresholds)
 
+    resumed_best_feasible: _BestFeasibleIncumbent | None = None
+    if resume_checkpoint is not None and resume_checkpoint.get("best_feasible") is not None:
+        bf_payload = resume_checkpoint["best_feasible"]
+        bf_x = _checked_dof_vector(
+            "best_feasible.x",
+            np.asarray(bf_payload["x"], dtype=np.float64),
+            len(problem.dof_names),
+        )
+        bf_row_names = tuple(problem.alm_row_names())
+        bf_before_snap = problem.snapshot()
+        try:
+            bf_raw = problem.evaluate_alm_raw(bf_x)
+            if bf_raw.rejected:
+                raise ValueError(
+                    "checkpoint best_feasible.x does not evaluate cleanly for the resumed problem"
+                )
+            bf_live_rows, bf_live_hard = _row_dicts_from_raw(bf_raw)
+            bf_checks, bf_opt_checks, _bf_hw_ok, bf_all_ok = (
+                _all_active_hard_rows_feasible(bf_live_hard, bf_row_names)
+            )
+            if not bf_all_ok:
+                raise ValueError(
+                    "checkpoint best_feasible.x violates an active hard constraint "
+                    "for the resumed problem"
+                )
+            bf_live_snap = problem.snapshot()
+        finally:
+            problem.restore(bf_before_snap)
+        resumed_best_feasible = _BestFeasibleIncumbent(
+            x=bf_x.copy(),
+            objective_J=float(bf_payload["objective_J"]),
+            metric=float(bf_payload["metric"]),
+            snapshot=bf_live_snap,
+            row_values=(
+                bf_live_rows
+                if str(resume_checkpoint["constraint_method"]) == "alm"
+                else None
+            ),
+            hard_values=bf_live_hard,
+            checks=dict(bf_checks),
+            optional_checks=dict(bf_opt_checks),
+            accepted_iteration=int(bf_payload["accepted_iteration"]),
+        )
+
     accepted_iterations = int(counters["accepted_iterations"])
     if resume_checkpoint is None:
         requested_maxiter = int(args.maxiter)
         runtime_maxiter = int(args.maxiter)
         process_budget = int(args.maxiter)
+        runtime_inner_maxiter = int(args.maxiter)
+        alm_inner_process_budget = int(args.maxiter)
         trace_start_index = 0
         resume_existing = False
     else:
         requested_maxiter = int(args.maxiter)
         continuation = args.resume_solver_continuation_maxiter
+        prior_inner = (
+            int(resume_checkpoint["alm"]["resume_policy"]["total_inner_iterations"])
+            if str(resume_checkpoint["constraint_method"]) == "alm"
+            else accepted_iterations
+        )
         if continuation is not None:
             process_budget = _int_value(
                 "--resume-solver-continuation-maxiter", continuation, 1, None
             )
+            alm_inner_process_budget = process_budget
         else:
             process_budget = int(resume_checkpoint["remaining_maxiter"])
+            alm_inner_process_budget = int(resume_checkpoint["remaining_inner_maxiter"])
         runtime_maxiter = accepted_iterations + process_budget
+        runtime_inner_maxiter = prior_inner + alm_inner_process_budget
         trace_start_index = int(resume_checkpoint["trace_next_index"])
         resume_existing = True
 
@@ -3818,6 +4027,8 @@ def _initial_context(
         requested_maxiter=requested_maxiter,
         runtime_maxiter=runtime_maxiter,
         process_budget=process_budget,
+        runtime_inner_maxiter=runtime_inner_maxiter,
+        alm_inner_process_budget=alm_inner_process_budget,
         accepted_x=resumed_accepted_x.copy(),
         accepted_snapshot=resumed_snapshot,
         accepted_J=float(resumed_J),
@@ -3827,7 +4038,7 @@ def _initial_context(
         accepted_scales=accepted_scales,
         initial_objective_J=float(initial_J),
         initial_volume=float(initial_volume),
-        best_feasible=None,
+        best_feasible=resumed_best_feasible,
         latest_alm_payload=(
             None
             if resume_checkpoint is None or resume_checkpoint.get("alm") is None
@@ -3942,7 +4153,9 @@ def _finalize_results(
     if context.accepted_rows is None:
         context.accepted_rows = (None, {})
     _row_values, hard_values = context.accepted_rows
-    checks, optional_checks, hardware_ok = _hard_row_checks(hard_values)
+    checks, optional_checks, hardware_ok, all_rows_ok = _all_active_hard_rows_feasible(
+        hard_values, context.problem.alm_row_names()
+    )
     final_result = context.problem.boozer_surface.res or {}
     final_iota = float(final_result["iota"])
     final_volume = float(context.problem.boozer_surface.surface.volume())
@@ -3979,7 +4192,7 @@ def _finalize_results(
         "OFFGRID_FLUX_SURFACE_MAX_BN_OVER_B": (
             float(gate_value) if math.isfinite(float(gate_value)) else None
         ),
-        "FINAL_FEASIBILITY_OK": bool(hardware_ok and gate.passed),
+        "FINAL_FEASIBILITY_OK": bool(all_rows_ok and gate.passed),
         "BEST_FEASIBLE_AVAILABLE": bool(context.best_feasible is not None),
         "BOOZER_CHORD_NEWTON_WARMSTART": bool(
             prepared.settings.chord_newton_warmstart
@@ -4224,11 +4437,8 @@ def _alm_controls_for_resume(
     controls: alm_adapter.AlmControls,
     context: _RunContext,
 ) -> alm_adapter.AlmControls:
-    """Return controls using the continuation inner budget only when explicitly set."""
-    continuation = context.prepared.args.resume_solver_continuation_maxiter
-    if continuation is not None:
-        return dataclasses.replace(controls, maxiter=int(continuation))
-    return controls
+    """Return controls carrying this process's unspent (or extended) inner budget."""
+    return dataclasses.replace(controls, maxiter=int(context.alm_inner_process_budget))
 
 
 def _run_alm(
@@ -4395,6 +4605,60 @@ def _run_alm(
             dJ=search.accepted_dJ,
         )
 
+    if context.alm_inner_process_budget <= 0 or context.process_budget <= 0:
+        context.problem.restore(context.accepted_snapshot)
+        _verify_trace_and_counters(
+            trace=trace,
+            counters=counters,
+            restored_counters=context.restored_counters,
+            boozer_surface=problem.boozer_surface,
+            stats_start=context.stats_start,
+        )
+        zero_budget_extra: dict[str, object] = {
+            "ALM_SCHEMA_VERSION": alm_adapter.ALM_SCHEMA_VERSION,
+            "ALM_SCALE_RULES_DIGEST": constraint_table.scale_rules_digest("single_stage"),
+            "ALM_SUCCESS": False,
+            "ALM_CONVERGED_TO_TOLERANCES": False,
+            "ALM_TERMINATION_REASON": "process_budget_exhausted",
+            "ALM_SOLVER_TERMINATION_REASON": "process_budget_exhausted",
+            "ALM_RESTORED_BEST_FEASIBLE": False,
+        }
+        payload = context.latest_alm_payload
+        if isinstance(payload, Mapping):
+            rp = payload.get("resume_policy")
+            if isinstance(rp, Mapping):
+                zero_budget_extra["ALM_OUTER_ITERATIONS"] = int(
+                    rp.get("completed_outer_iterations", 0)
+                )
+                zero_budget_extra["ALM_NIT"] = int(rp.get("total_inner_iterations", 0))
+            zero_budget_extra["ALM_UNUSABLE_EVALUATIONS"] = int(
+                payload.get("unusable_evaluations", 0)
+            )
+            zero_budget_extra["ALM_USABLE_EVALUATIONS_AWAY_FROM_X0"] = int(
+                payload.get("usable_evaluations_away_from_x0", 0)
+            )
+            history_list = payload.get("history")
+            zero_budget_extra["ALM_HISTORY_LENGTH"] = (
+                len(history_list) if isinstance(history_list, list) else 0
+            )
+            for src_key, dst_key in (
+                ("constraint_names", "ALM_CONSTRAINT_NAMES"),
+                ("constraint_scales", "ALM_CONSTRAINT_SCALES"),
+                ("constraint_scale_sources", "ALM_CONSTRAINT_SCALE_SOURCES"),
+                ("multipliers", "ALM_MULTIPLIERS"),
+                ("penalty", "ALM_PENALTY"),
+            ):
+                if src_key in payload:
+                    zero_budget_extra[dst_key] = _jsonable(payload[src_key])
+        _finalize_results(
+            context,
+            optimizer_success=False,
+            termination_message="process_budget_exhausted",
+            optimizer_status=0,
+            extra_results=zero_budget_extra,
+            write_artifacts=True,
+        )
+        return 0
     controls = _alm_controls_for_resume(prepared.controls, context)
     alm_problem = alm_adapter.AlmProblem(
         stage="single_stage",
@@ -4441,8 +4705,10 @@ def _run_alm(
         best_array = np.asarray(best_feasible_x, dtype=np.float64)
         candidate = lookup_point(best_array.tobytes())
         if candidate is not None and not candidate.raw.rejected:
-            checks, optional_checks, feasible = _hard_row_checks(
-                candidate.hard_values
+            checks, optional_checks, _hardware_ok, feasible = (
+                _all_active_hard_rows_feasible(
+                    candidate.hard_values, problem.alm_row_names()
+                )
             )
             if feasible:
                 context.best_feasible = _BestFeasibleIncumbent(

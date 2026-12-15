@@ -2850,6 +2850,93 @@ class KeepoutWiringTests(SharedProblemsTestCase):
                             self.fail(f"clearance key without PROXY: {key}")
                     _assert_no_absolute_path(self, results)
 
+    def test_stage2_seed_rejects_tf_current_above_device_limit(self):
+        """Finding 2: --stage2-bs-path rejects imported TF coils above tf_current_hard_limit_a."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            seed_dir = root / "seed"
+            seed_spec = _write_spec(root, "seed_spec.json")
+            self.assertEqual(
+                run_stage2.main(
+                    _base_argv(seed_spec, seed_dir, "--filament-only", "--init-only")
+                ),
+                0,
+            )
+            seed_bs = seed_dir / "biot_savart_opt.json"
+            strict_spec = _write_spec(
+                root,
+                "strict_spec.json",
+                tf_current_hard_limit_a=900.0,
+                tf_current_default_a=-900.0,
+            )
+            with self.assertRaisesRegex(ValueError, "hard limit"):
+                run_stage2.main(
+                    _base_argv(
+                        strict_spec,
+                        root / "strict_out",
+                        "--stage2-bs-path",
+                        str(seed_bs),
+                        "--filament-only",
+                        "--init-only",
+                    )
+                )
+
+    def test_stage2_penalty_warm_start_preserves_opposite_sign_banana_current(self):
+        """Finding 4: penalty warm start keeps loaded negative current under positive default."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root, "warm_spec.json")
+            for mode_flag in ("--filament-only", "--finite-build"):
+                with self.subTest(mode_flag=mode_flag):
+                    seed_dir = root / f"seed_{mode_flag.strip('-')}"
+                    self.assertEqual(
+                        run_stage2.main(
+                            _base_argv(
+                                spec,
+                                seed_dir,
+                                mode_flag,
+                                "--init-only",
+                                "--banana-init-current-A",
+                                "-700.0",
+                            )
+                        ),
+                        0,
+                    )
+                    seed_bs = seed_dir / "biot_savart_opt.json"
+                    out_dir = root / f"warm_{mode_flag.strip('-')}"
+                    observed_currents: list[float] = []
+                    original_eval = stage2_objectives.Stage2Problem.value_and_grad
+
+                    def spy_eval(problem_self, x):
+                        val, grad = original_eval(problem_self, x)
+                        observed_currents.append(
+                            float(problem_self._banana_current_optimizable.get_value())
+                        )
+                        return val, grad
+
+                    with mock.patch.object(
+                        stage2_objectives.Stage2Problem,
+                        "value_and_grad",
+                        autospec=True,
+                        side_effect=spy_eval,
+                    ):
+                        code = run_stage2.main(
+                            _base_argv(
+                                spec,
+                                out_dir,
+                                mode_flag,
+                                "--stage2-bs-path",
+                                str(seed_bs),
+                                "--maxiter",
+                                "1",
+                            )
+                        )
+                    self.assertEqual(code, 0)
+                    self.assertTrue(observed_currents)
+                    self.assertAlmostEqual(observed_currents[0], -700.0, places=6)
+                    res_data = json.loads((out_dir / "results.json").read_text(encoding="utf-8"))
+                    self.assertLess(float(res_data["BANANA_CURRENT_A"]), -600.0)
+
 
 if __name__ == "__main__":
     unittest.main()
