@@ -23,6 +23,7 @@ import coil_terms
 import constraint_table
 import handoff
 import keepout
+import stage2_objectives
 from simsopt._core import Optimizable
 from simsopt._core.derivative import Derivative, derivative_dec
 from simsopt._core.optimizable import load
@@ -83,7 +84,8 @@ class WindingSurfaceFreedom:
 
     ``mpol`` and ``ntor`` free the shape modes in that window (the size modes
     are governed by ``r0`` and ``minor``); ``r0`` frees ``rc(0,0)`` and
-    ``minor`` frees ``rc(1,0)`` and ``zs(1,0)``.
+    ``minor`` frees ``rc(1,0)`` and ``zs(1,0)``. The device's radius
+    limits apply to each freed size coefficient in metres.
     """
 
     mpol: int
@@ -1051,6 +1053,9 @@ class SingleStageProblem:
         self._settings = settings
         self._biot_savart = biot_savart
         self._boozer_surface = boozer_surface
+        # BiotSavart orders free bounds and x by the same DOF lineage.
+        self._lower_bounds, self._upper_bounds = biot_savart.bounds
+        initial_x = self._checked_x(biot_savart.x)
         self._last_report = SurfaceSolveReport(False, 0, float("nan"), None, 0, 0, {})
         self._last_term_values = {name: 0.0 for name in _TERM_NAMES}
         self._last_value = float("nan")
@@ -1083,7 +1088,7 @@ class SingleStageProblem:
                 "weight_inv_modB": True,
             }
         boozer_surface.need_to_run_code = True
-        evaluation = self._evaluate(self._biot_savart.x.copy(), with_rows=False)
+        evaluation = self._evaluate(initial_x, with_rows=False)
         if evaluation is None or not evaluation.report.success:
             raise ValueError("the packet surface does not solve for the packet coils")
         self._set_qs_seed_scale()
@@ -1284,6 +1289,25 @@ class SingleStageProblem:
     def x(self) -> np.ndarray:
         """Current free DOFs (an owned copy)."""
         return np.array(self._biot_savart.x, dtype=float, copy=True)
+
+    def optimizer_bounds(
+        self, box: tuple[np.ndarray, np.ndarray] | None = None,
+    ) -> tuple[tuple[float | None, float | None], ...] | None:
+        """Inclusive limits in free DOF order, intersected with an optional step box.
+
+        Both box vectors have shape ``(n_dof,)`` in raw coordinates. An unbounded
+        side is None, as is the whole result when all coordinates are unbounded.
+        """
+        lower, upper = self._lower_bounds, self._upper_bounds
+        if box is not None:
+            lower = np.maximum(lower, box[0])
+            upper = np.minimum(upper, box[1])
+        if np.all(lower == -np.inf) and np.all(upper == np.inf):
+            return None
+        return tuple(
+            (None if lo == -np.inf else float(lo), None if hi == np.inf else float(hi))
+            for lo, hi in zip(lower, upper)
+        )
 
     @property
     def boozer_surface(self) -> BoozerSurface:
@@ -1540,7 +1564,7 @@ class SingleStageProblem:
         """Restore a snapshot's DOFs and Boozer solve state (copied arrays)."""
         if not isinstance(snapshot, _SingleStageSnapshot):
             raise ValueError("snapshot must come from SingleStageProblem.snapshot")
-        self._biot_savart.x = np.array(snapshot.x, dtype=float, copy=True)
+        self._biot_savart.x = self._checked_x(snapshot.x)
         self._restore_solve_state(snapshot.solve)
 
     # -- evaluation ---------------------------------------------------------
@@ -1556,6 +1580,13 @@ class SingleStageProblem:
             )
         if not np.all(np.isfinite(array)):
             raise ValueError("x must be finite")
+        valid = (self._lower_bounds <= array) & (array <= self._upper_bounds)
+        if not np.all(valid):
+            index = int(np.flatnonzero(~valid)[0])
+            raise ValueError(
+                f"{self.dof_names[index]}={array[index]} is outside the DOF bounds "
+                f"[{self._lower_bounds[index]}, {self._upper_bounds[index]}]"
+            )
         return array
 
     def _snapshot_solve_state(self) -> _SolveState:
@@ -2203,7 +2234,10 @@ def build_single_stage_problem(
         "weight_inv_modB": True,
     }
     boozer_surface.need_to_run_code = True
-    _apply_winding_freedom(created["winding_surface"], settings.winding_surface_free)
+    _apply_winding_freedom(
+        created["winding_surface"], settings.winding_surface_free, settings.device
+    )
+    stage2_objectives.validate_winding_frame(created["banana"])
     return SingleStageProblem(
         packet=packet,
         settings=settings,
@@ -2378,14 +2412,15 @@ def _first_winding_surface(curves):
     return None
 
 
-def _apply_winding_freedom(surface, freedom: WindingSurfaceFreedom) -> None:
+def _apply_winding_freedom(
+    surface, freedom: WindingSurfaceFreedom, device: constraint_table.DeviceSpec
+) -> None:
     if surface is None:
         if any((freedom.mpol, freedom.ntor, freedom.r0, freedom.minor)):
             raise ValueError(
                 "winding-surface freedom requires a CurveCWSFourierCPP winding surface"
             )
         return
-    surface.local_fix_all()
     names = list(surface.local_full_dof_names)
     if freedom.mpol > int(surface.mpol) or freedom.ntor > int(surface.ntor):
         raise ValueError(
@@ -2393,17 +2428,17 @@ def _apply_winding_freedom(surface, freedom: WindingSurfaceFreedom) -> None:
             f"(mpol={surface.mpol}, ntor={surface.ntor}); got "
             f"mpol={freedom.mpol}, ntor={freedom.ntor}"
         )
-    if freedom.r0:
-        if "rc(0,0)" not in names:
-            raise ValueError("winding surface has no rc(0,0) DOF for --winding-surface-free-r0")
-        surface.unfix("rc(0,0)")
+    if freedom.r0 and "rc(0,0)" not in names:
+        raise ValueError("winding surface has no rc(0,0) DOF for --winding-surface-free-r0")
     if freedom.minor:
         for name in ("rc(1,0)", "zs(1,0)"):
             if name not in names:
                 raise ValueError(
                     f"winding surface has no {name} DOF for --winding-surface-free-minor"
                 )
-            surface.unfix(name)
+    stage2_objectives._configure_winding_surface_shape_dofs(
+        surface, free_r0=freedom.r0, free_minor=freedom.minor, device=device
+    )
     size_modes = {"rc(0,0)", "rc(1,0)", "zs(1,0)"}
     for name in names:
         if name in size_modes:

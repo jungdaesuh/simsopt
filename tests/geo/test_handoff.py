@@ -939,6 +939,33 @@ class HandoffTests(unittest.TestCase):
                 self.assertFalse(solved.success)
                 self.assertEqual(solved.reason, "nonfinite_state")
 
+    def test_solve_packet_surface_rejects_crossing_late_in_field_period(self):
+        """A toroidal sine mode folds the section at 3/4 period but leaves zero clean."""
+        surface = SurfaceXYZTensorFourier(
+            nfp=3, stellsym=False, mpol=2, ntor=1,
+            quadpoints_theta=np.arange(32) / 32,
+        )
+        # Z = 0.1 sin(theta) + a sin(2 theta) crosses itself for a > 0.05.
+        surface.set("z(4,0)", 0.026)
+        self.assertFalse(handoff.surface_self_intersecting(surface))
+        surface.set("z(4,2)", -0.026)
+        self.assertFalse(surface.is_self_intersecting(angle=0.0))
+        self.assertTrue(surface.is_self_intersecting(angle=0.75 / surface.nfp))
+
+        field = load(str(self.packet.bs_path))
+        volume = Volume(surface)
+        boozer = BoozerSurface(field, surface, volume, volume.J(), constraint_weight=1.0)
+        with tempfile.TemporaryDirectory() as name:
+            _, path, _, _ = _copy_packet(self.directory, name)
+            boozer.save(str(path))
+            with mock.patch.object(
+                BoozerSurface, "run_code",
+                return_value={"success": True, "iota": self.packet.iota, "G": self.packet.G},
+            ):
+                stopped = handoff.solve_packet_surface(path, field, tf_coils=[field.coils[0]])
+        self.assertFalse(stopped.success)
+        self.assertEqual(stopped.reason, "self_intersecting")
+
     def test_solve_packet_surface_self_intersection_is_fail_closed(self):
         field = load(str(self.packet.bs_path))
         with mock.patch.object(

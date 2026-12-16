@@ -1,0 +1,8 @@
+{
+    "schema_version": 1,
+    "frame": "machine_metres_zup",
+    "units": "m",
+    "spacing_m": 0.1,
+    "recommended_min_distance_m": 0.323606797749979,
+    "groups": [{"label": "sensor", "points": [[1.8, 1.0, 0.0]]}]
+}

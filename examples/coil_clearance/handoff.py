@@ -1070,14 +1070,19 @@ _SURFACE_GOES_BACK_ERROR_FRAGMENT: Final[str] = "surface 'goes back' on itself"
 
 
 def surface_self_intersecting(surface) -> bool:
-    """Fail-closed self-intersection status of a solved surface.
+    """Screen a solved surface for crossings over one field period.
 
-    Only upstream's ``surface 'goes back' on itself`` error means the surface
-    doubles back. Every other failure (a missing optional dependency, a
-    programming error) propagates, so an unverifiable surface never reads clean.
+    A crossing or a section that doubles back rejects the surface. Other
+    errors propagate. Clean samples cannot exclude folds between sections.
     """
+    # Four sections per shortest toroidal wavelength, one for axisymmetry.
+    # is_self_intersecting forwards angle to cross_section in turns.
+    sections = max(1, 4 * surface.ntor)
     try:
-        return bool(surface.is_self_intersecting())
+        return any(
+            surface.is_self_intersecting(angle=i / (sections * surface.nfp))
+            for i in range(sections)
+        )
     except Exception as error:
         if _SURFACE_GOES_BACK_ERROR_FRAGMENT not in str(error):
             raise

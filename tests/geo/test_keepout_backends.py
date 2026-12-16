@@ -1028,6 +1028,94 @@ class TestShortestDistanceFunction(unittest.TestCase):
             self.assertLess(per_group["sphere"], 0.15)
             self.assertGreater(row[3], 0.0)
 
+    def test_sdf_hardware_inside_channel(self):
+        """A small off-centre sphere activates both solvers on dense and sparse grids."""
+        # At station zero the channel is centred at (3, 0, 0.1) m and its
+        # width, depth and tangent are x, z and y. Only the centre node of
+        # this sphere is negative. Its nearest channel face is x = 3.1 m.
+        sphere = _sdf_shape("sphere", (3.05, 0.0, 0.14), (0.005,) * 3)
+        device = _spec(channel_width_binormal_m=0.2)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _sdf_export(Path(tmp), {"g": sphere}, safety=0.005, error=0.005)
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            group = manifest["groups"][0]
+            with np.load(path.parent / manifest["data_file"]) as payload:
+                grid = payload[group.pop("field_key")]
+            for sparse in (False, True):
+                with self.subTest(sparse=sparse):
+                    if sparse:
+                        indices = np.argwhere(grid < group["narrow_band_m"])
+                        data = path.parent / manifest["data_file"]
+                        np.savez_compressed(data, idx=indices, vals=grid[tuple(indices.T)])
+                        group.update(
+                            storage_kind="sparse_narrow_band_shell",
+                            storage_layout="per_group_sparse_narrow_band_shell_v1",
+                            stored_cell_count=len(indices), sparse_indices_key="idx",
+                            sparse_values_key="vals", sparse_default_value_m=group["narrow_band_m"],
+                        )
+                        manifest["data_sha256"] = schema.sha256_file(data)
+                        path.write_text(json.dumps(manifest), encoding="utf-8")
+                    loaded, term = _loaded_term(path, backend="sdf", device=device)
+                    minima, row = self._assert_one_function(loaded, term)
+                    self.assertAlmostEqual(minima["g"], -0.05, places=12)
+                    self.assertAlmostEqual(row[0], 6.0, places=12)
+                    # The only active hinge is (0.01 + 0.05) / 0.01.
+                    samples = len(term.screen(0)[0]) * len(term.curves[0].gamma())
+                    self.assertAlmostEqual(term.J() * samples, 36.0, places=11)
+                    direction = np.zeros_like(term.x)
+                    direction[0] = 1.0
+                    start = term.x.copy()
+                    for value, derivative in (
+                        (term.J, term.dJ()[0]), (lambda: term.row_values()[0], row[1][0])
+                    ):
+                        term.x = start + 1e-6 * direction
+                        plus = value()
+                        term.x = start - 1e-6 * direction
+                        minus = value()
+                        term.x = start
+                        self.assertGreater(derivative, 0.0)
+                        self.assertAlmostEqual((plus - minus) / 2e-6, derivative, delta=1e-6)
+                    # Crossing the upper face at z = 0.14 m must not add
+                    # or drop a positive hinge abruptly.
+                    across = []
+                    for dz in (-0.06 - 1e-8, -0.06 + 1e-8):
+                        trial = start.copy()
+                        trial[6] += dz
+                        term.x = trial
+                        across.append((term.J() * samples, *term.row_values()))
+                    np.testing.assert_allclose(*across, rtol=0.0, atol=1e-4)
+                    term.x = start - 0.2 * direction
+                    self.assertGreater(term.proxy_min_clearance_m(), 0.01)
+                    self.assertEqual(term.J(), 0.0)
+                    np.testing.assert_array_equal(term.dJ(), 0.0)
+
+    def test_sdf_patch_overrides_enclosed_node_sign(self):
+        """A finer patch can add or remove the only interior hardware node."""
+        sphere = _sdf_shape("sphere", (3.05, 0.0, 0.14), (0.005,) * 3)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _sdf_export(Path(tmp), {"g": sphere}, safety=0.005, error=0.005)
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            group = manifest["groups"][0]
+            data = path.parent / manifest["data_file"]
+            with np.load(data) as payload:
+                grid = payload[group["field_key"]]
+            group["patches"] = [dict(
+                field_key="fine", origin_m=[3.046, -0.004, 0.136], spacing_m=0.004,
+                shape=[3, 3, 3],
+            )]
+            for patch_inside in (False, True):
+                with self.subTest(patch_inside=patch_inside):
+                    patch = np.full((3, 3, 3), 0.04)
+                    patch[1, 1, 1] = -0.005 if patch_inside else 0.04
+                    base = np.abs(grid) if patch_inside else grid
+                    np.savez_compressed(data, fine=patch, **{group["field_key"]: base})
+                    manifest["data_sha256"] = schema.sha256_file(data)
+                    path.write_text(json.dumps(manifest), encoding="utf-8")
+                    _, term = _loaded_term(path, backend="sdf", device=_spec(channel_width_binormal_m=0.2))
+                    self.assertEqual(term.proxy_min_clearance_m() < 0.0, patch_inside)
+                    self.assertEqual(term.J() > 0.0, patch_inside)
+                    self.assertEqual(term.row_values()[0] > 0.0, patch_inside)
+
     def test_patch_point_cloud_distance_shifts_every_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

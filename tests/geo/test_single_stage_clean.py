@@ -30,6 +30,7 @@ import handoff  # noqa: E402
 import run_single_stage as rss  # noqa: E402
 import schema  # noqa: E402
 import single_stage_objectives as sso  # noqa: E402
+from simsopt._core.optimizable import load  # noqa: E402
 from simsopt.field import BiotSavart, Coil, Current  # noqa: E402
 from simsopt.field.coil import CurrentSum, ScaledCurrent  # noqa: E402
 from simsopt.geo import SurfaceRZFourier, SurfaceXYZTensorFourier, Volume  # noqa: E402
@@ -295,17 +296,46 @@ class SingleStageDriverTests(unittest.TestCase):
     def tearDownClass(cls):
         cls._temp.cleanup()
 
+    def _winding_packet(self, root):
+        self.problem.restore(self.baseline_snapshot)
+        cws_surf = SurfaceRZFourier(nfp=1, stellsym=True, mpol=1, ntor=0)
+        cws_surf.set_rc(0, 0, 4.0)
+        cws_surf.set_rc(1, 0, 1.0)
+        cws_surf.set_zs(1, 0, 1.0)
+        cws_curve = CurveCWSFourierCPP(16, 1, cws_surf, G=0, H=1)
+        cws_tf = self.problem.biot_savart.coils[0]
+        cws_banana = Coil(cws_curve, Current(0.1))
+        cws_bs = BiotSavart([cws_tf, cws_banana])
+        cws_fields = dataclasses.replace(
+            rss._packet_fields_for_write(self.prepared, self.problem),
+            winding_r0_coefficient_m=4.0,
+            winding_major_radius_m=float(cws_surf.major_radius()),
+            winding_minor_radius_m=float(cws_surf.minor_radius()),
+            banana_surf_radius_m=float(cws_surf.minor_radius()),
+        )
+        return handoff.write_resume_packet(
+            root / "cws_pkt",
+            biot_savart=cws_bs,
+            boozer_surface=self.problem.boozer_surface,
+            iota=self.prepared.packet.iota,
+            G=self.prepared.packet.G,
+            fields=cws_fields,
+            stem="cws",
+            device=self.device,
+        )
+
     @classmethod
-    def _build_argv(cls, output_root, extra=()):
+    def _build_argv(cls, output_root, extra=(), *, packet=None, device_path=None):
+        packet = cls.packet if packet is None else packet
         return [
             "--device-spec",
-            str(cls.device_path),
+            str(cls.device_path if device_path is None else device_path),
             "--equilibrium-path",
             str(cls.wout_path),
             "--resume-bs-path",
-            str(cls.packet.bs_path),
+            str(packet.bs_path),
             "--resume-surface-path",
-            str(cls.packet.surface_path),
+            str(packet.surface_path),
             "--nphi",
             "9",
             "--ntheta",
@@ -970,6 +1000,83 @@ class SingleStageDriverTests(unittest.TestCase):
         self.assertEqual(len(accepted_inserted), len(accepted_baseline))
 
     # --- Optimizer entry and interception seam ----------------------------------
+
+    def test_winding_limits_in_both_optimizers(self):
+        """A tight device corridor must survive every displacement box and export."""
+        root = self._temp_dir()
+        packet = self._winding_packet(root)
+        spec = dict(
+            self.spec_values, winding_surface_major_radius_min_m=3.999999,
+            winding_minor_radius_min_m=0.999999, winding_minor_radius_max_m=1.0,
+        )
+        device_path = _write_json_file(root / "tight.json", spec)
+        limits = {
+            "rc(0,0)": (3.999999, 5.0),
+            "rc(1,0)": (0.999999, 1.0),
+            "zs(1,0)": (0.999999, 1.0),
+        }
+        flags = [
+            "--allow-off-spec", "--hardware-search-mode", "warn", "--maxiter", "2",
+            "--winding-surface-free-r0", "--winding-surface-free-minor",
+        ]
+
+        def run(mode, extra=()):
+            return rss.main(self._build_argv(
+                root / mode, [*flags, *extra], packet=packet, device_path=device_path
+            ))
+
+        for mode, extra in (
+            ("penalty", []),
+            ("boxed", ["--penalty-max-step-displacement-mm", "1"]),
+            ("alm", ["--constraint-method", "alm", "--length-weight", "0"]),
+        ):
+            with self.subTest(mode=mode):
+                if mode == "alm" and not alm_adapter.alm_available():
+                    self.skipTest("requires optional simsopt-alm")
+                with (
+                    mock.patch.object(rss, "minimize", wraps=scipy_minimize) as penalty,
+                    mock.patch.object(alm_adapter, "run_alm", wraps=alm_adapter.run_alm) as alm,
+                ):
+                    self.assertEqual(run(mode, extra), 0)
+                if mode == "alm":
+                    optimizer = alm.call_args.args[0]
+                    boxes = [optimizer.base_bounds]
+                else:
+                    optimizer = penalty.call_args.args[0].__self__
+                    boxes = [call.kwargs["bounds"] for call in penalty.call_args_list]
+                names = [name.rsplit(":", 1)[-1] for name in optimizer.dof_names]
+                self.assertTrue(limits.keys() <= set(names))
+                for bounds in boxes:
+                    self.assertIsNotNone(bounds)
+                    self.assertEqual(len(bounds), len(names))
+                    for name, pair in zip(names, bounds):
+                        if mode != "boxed":
+                            self.assertEqual(pair, limits.get(name, (None, None)))
+                        elif name in limits:
+                            self.assertEqual(pair[0], limits[name][0])
+                            self.assertLessEqual(pair[1], limits[name][1])
+                    if mode == "boxed":
+                        self.assertLess(bounds[names.index("rc(0,0)")][1], 5.0)
+                field = load(str(root / mode / "final_packet" / "biot_savart_opt.json"))
+                surface = field.coils[1].curve.surf
+                for name, (lower, upper) in limits.items():
+                    self.assertGreaterEqual(surface.get(name), lower)
+                    self.assertLessEqual(surface.get(name), upper)
+
+                if mode == "penalty":
+                    checkpoint = json.loads((root / mode / "solver_state_checkpoint.json").read_text())
+                    bad_x = checkpoint["accepted_incumbent"]["x"]
+                    bad_x[names.index("zs(1,0)")] = np.nextafter(1.0, 2.0)
+                    bad = _write_json_file(root / "bad.json", checkpoint)
+                    with self.assertRaisesRegex(ValueError, "outside.*bounds"):
+                        run("resume", ["--resume-solver-checkpoint", str(bad)])
+                    self.assertFalse((root / "resume").exists())
+
+        spec["winding_surface_major_radius_min_m"] = np.nextafter(4.0, 5.0)
+        _write_json_file(device_path, spec)
+        with self.assertRaisesRegex(ValueError, "outside.*bounds"):
+            run("seed")
+        self.assertFalse((root / "seed").exists())
 
     def test_penalty_entry_exposes_search_attributes_through_minimize(self):
         record = {}
@@ -3045,6 +3152,7 @@ class SingleStageDriverTests(unittest.TestCase):
     # --- Step cap ----------------------------------------------------------------
 
     def test_penalty_step_cap_boxes_and_recentres_trials(self):
+        """Each displacement box must follow the latest accepted raw coordinates."""
         initial = np.array([0.0, 0.0], dtype=np.float64)
         target = np.array([0.02, 0.02], dtype=np.float64)
         radius_mm = 0.4
@@ -3063,7 +3171,9 @@ class SingleStageDriverTests(unittest.TestCase):
                 self.accepted_snapshot = None
                 self.accepted_J = 0.0
                 self.accepted_dJ = np.zeros(2)
-                self.problem = SimpleNamespace(restore=lambda snapshot: None)
+                self.problem = SimpleNamespace(
+                    restore=lambda snapshot: None, optimizer_bounds=lambda box: list(zip(*box))
+                )
                 self._last_trial_success = True
                 self._last_successful_trial = None
 
@@ -5482,67 +5592,10 @@ class SingleStageDriverTests(unittest.TestCase):
 
             # 2b. R11 Minor P72: verify scale recomputation on a CWS fixture whose constraint
             #     scales actually vary between alm.x and accepted_incumbent.x (--winding-surface-free-r0).
-            cws_surf = SurfaceRZFourier(nfp=1, stellsym=True, mpol=1, ntor=0)
-            cws_surf.set_rc(0, 0, 4.0)
-            cws_surf.set_rc(1, 0, 1.0)
-            cws_surf.set_zs(1, 0, 1.0)
-            cws_curve = CurveCWSFourierCPP(16, 1, cws_surf, G=0, H=1)
-            cws_tf = self.problem.biot_savart.coils[0]
-            cws_banana = Coil(cws_curve, Current(0.1))
-            cws_bs = BiotSavart([cws_tf, cws_banana])
-            cws_pkt_dir = root / "cws_pkt"
-            cws_pkt_dir.mkdir()
-            cws_fields = dataclasses.replace(
-                rss._packet_fields_for_write(self.prepared, self.problem),
-                winding_r0_coefficient_m=4.0,
-                winding_major_radius_m=float(cws_surf.major_radius()),
-                winding_minor_radius_m=float(cws_surf.minor_radius()),
-                banana_surf_radius_m=float(cws_surf.minor_radius()),
-            )
-            cws_pkt = handoff.write_resume_packet(
-                cws_pkt_dir,
-                biot_savart=cws_bs,
-                boozer_surface=self.problem.boozer_surface,
-                iota=self.prepared.packet.iota,
-                G=self.prepared.packet.G,
-                fields=cws_fields,
-                stem="cws",
-                device=self.device,
-            )
+            cws_pkt = self._winding_packet(root)
 
             def _cws_argv(out_dir: Path, extra: list[str]) -> list[str]:
-                return [
-                    "--device-spec",
-                    str(self.device_path),
-                    "--equilibrium-path",
-                    str(self.wout_path),
-                    "--resume-bs-path",
-                    str(cws_pkt.bs_path),
-                    "--resume-surface-path",
-                    str(cws_pkt.surface_path),
-                    "--nphi",
-                    "9",
-                    "--ntheta",
-                    "9",
-                    "--mpol",
-                    "2",
-                    "--ntor",
-                    "0",
-                    "--vol-target",
-                    repr(float(self.packet_volume)),
-                    "--constraint-weight",
-                    "100",
-                    "--offgrid-flux-surface-max-bn-over-b",
-                    "1.0",
-                    "--single-stage-qs-weight",
-                    "0",
-                    "--vessel-keepout-weight",
-                    "0",
-                    "--allow-off-spec",
-                    *extra,
-                    "--output-root",
-                    str(out_dir),
-                ]
+                return self._build_argv(out_dir, ["--allow-off-spec", *extra], packet=cws_pkt)
 
             free_extra = [
                 "--constraint-method",
@@ -5583,6 +5636,14 @@ class SingleStageDriverTests(unittest.TestCase):
             r0_idx = next(
                 idx for idx, name in enumerate(free_probe.dof_names) if "rc(0,0)" in name
             )
+            bad_boundary = copy.deepcopy(free_ckpt)
+            bad_boundary["alm"]["x"][r0_idx] = np.nextafter(5.0, 6.0)
+            bad_path = _write_json_file(root / "bad_boundary.json", bad_boundary)
+            with self.assertRaisesRegex(ValueError, "outside base_bounds"):
+                rss.main(_cws_argv(
+                    root / "bad_boundary", free_extra + ["--resume-solver-checkpoint", str(bad_path)]
+                ))
+            self.assertFalse((root / "bad_boundary").exists())
             free_ckpt["accepted_incumbent"]["x"][r0_idx] = (
                 float(free_ckpt["accepted_incumbent"]["x"][r0_idx]) + 0.05
             )

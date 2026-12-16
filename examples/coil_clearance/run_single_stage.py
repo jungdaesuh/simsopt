@@ -2293,7 +2293,8 @@ def _run_capped_penalty_minimize(
 
     Each chunk starts at the latest accepted raw DOF vector and runs at most one
     L-BFGS-B iteration inside the box ``centre - radius_mm * scale <= x <=
-    centre + radius_mm * scale``. The module-level ``minimize`` seam receives
+    centre + radius_mm * scale`` intersected with the device limits.
+    The module-level ``minimize`` seam receives
     the search's bound ``value_and_grad`` method directly, so the caller's
     callback sees raw iterates and its ``__self__`` exposes ``dof_names`` and
     ``term_values()``.
@@ -2332,7 +2333,7 @@ def _run_capped_penalty_minimize(
             centre,
             jac=True,
             method="L-BFGS-B",
-            bounds=list(zip(lower.tolist(), upper.tolist())),
+            bounds=search.problem.optimizer_bounds((lower, upper)),
             callback=callback,
             options=chunk_options,
         )
@@ -2341,6 +2342,7 @@ def _run_capped_penalty_minimize(
         total_iterations += chunk_iterations
         remaining -= chunk_iterations
         end = np.asarray(getattr(result, "x", centre), dtype=np.float64)
+        # Recentring can relax a displacement limit, never a device limit.
         on_box_face = bool(np.any((end <= lower) | (end >= upper)))
         displacement_mm = scaling.first_order_displacement_bound_mm(end - centre)
         chunk = {
@@ -2395,7 +2397,7 @@ def _run_penalty_minimize(
             x0,
             jac=True,
             method="L-BFGS-B",
-            bounds=None,
+            bounds=search.problem.optimizer_bounds(),
             callback=callback,
             options=options,
         )
@@ -4295,7 +4297,7 @@ def _initial_context(
                 evaluate=problem.evaluate_alm_raw,
                 snapshot_state=problem.snapshot,
                 restore_state=problem.restore,
-                base_bounds=None,
+                base_bounds=problem.optimizer_bounds(),
                 dof_scale=validation_dof_scale,
             )
             alm_adapter.validate_resume(
@@ -5323,7 +5325,7 @@ def _run_alm(
         evaluate=evaluate_alm,
         snapshot_state=problem.snapshot,
         restore_state=restore_alm_state,
-        base_bounds=None,
+        base_bounds=problem.optimizer_bounds(),
         dof_scale=dof_scale,
     )
     resume_payload = (

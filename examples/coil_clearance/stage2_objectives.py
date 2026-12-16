@@ -694,29 +694,51 @@ def _build_finite_build_banana_coils(
     return list(coils), net_current
 
 
-def _resolve_master_cws_curve(curve):
-    """Walk symmetry/filament wrappers to the underlying CurveCWSFourierCPP."""
+def _curve_component(curve, kind):
+    """Find a component under symmetry and filament wrappers."""
     source = curve
     seen = set()
     while source is not None and id(source) not in seen:
         seen.add(id(source))
-        if isinstance(source, CurveCWSFourierCPP):
+        if isinstance(source, kind):
             return source
         source = getattr(source, "curve", None)
+    return None
+
+
+def _resolve_master_cws_curve(curve):
+    master = _curve_component(curve, CurveCWSFourierCPP)
+    if master is not None:
+        return master
     raise ValueError(
         f"banana coil curve lineage has no CurveCWSFourierCPP master: {type(curve).__name__}"
     )
 
 
-def _is_pack_curve(curve) -> bool:
-    source = curve
-    seen = set()
-    while source is not None and id(source) not in seen:
-        seen.add(id(source))
-        if isinstance(source, CurveFilament):
-            return True
-        source = getattr(source, "curve", None)
-    return False
+def validate_winding_frame(banana_coils: Sequence[Coil]) -> None:
+    """Require a fixed winding major radius matching the surface-tangent frame.
+
+    The frame stores the axis radius in metres at construction. Inspect the
+    actual coils after configuring freedoms. A saved pack can already have
+    a stale axis even if the current run fixes the radius.
+    """
+    for coil in banana_coils:
+        filament = _curve_component(coil.curve, CurveFilament)
+        if filament is None or not isinstance(filament.framedcurve, FramedCurveSurfaceTangent):
+            continue
+        master = _curve_component(filament.curve, CurveCWSFourierCPP)
+        if master is None:
+            continue
+        if not master.surf.is_fixed("rc(0,0)"):
+            raise ValueError(
+                "The surface_tangent filament frame requires a fixed winding major radius. "
+                "Remove --winding-surface-free-r0 or use a centroid or frenet pack."
+            )
+        if filament.framedcurve.major_radius != master.surf.get_rc(0, 0):
+            raise ValueError(
+                "The saved surface_tangent frame radius does not match the winding major radius. "
+                "Rebuild the pack from its centreline with a fixed major radius."
+            )
 
 
 def _net_banana_current(coil: Coil) -> Current:
@@ -814,7 +836,7 @@ def _loaded_pack_settings(
     banana_coils: Sequence[Coil], master_curve: CurveCWSFourierCPP, seed_path
 ) -> _FiniteBuildSettings | None:
     """Reconstruct the finite-build pack settings of a loaded seed."""
-    if not _is_pack_curve(banana_coils[0].curve):
+    if _curve_component(banana_coils[0].curve, CurveFilament) is None:
         return None
     metadata: Mapping[str, object] = {}
     results_path = Path(seed_path).with_name("results.json")
@@ -1343,6 +1365,7 @@ class Stage2Problem:
             self._load_seed_coils(settings)
         else:
             self._build_fresh_coils(settings)
+        validate_winding_frame(self._banana_coils)
         self._banana_curve_name = self._banana_curve.name
         self._objective_curves = tuple(self._objective_curves)
         self._winding_surface = self._banana_curve.surf

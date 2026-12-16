@@ -2487,6 +2487,38 @@ class DriverAndResultsTests(SharedProblemsTestCase):
             run_stage2._write_json_atomic(target, {"a": 1})
             self.assertEqual(json.loads(target.read_text()), {"a": 1})
 
+    def test_surface_tangent_pack_requires_fixed_major_radius(self):
+        """Fresh and reloaded packs must use a frame consistent with the optimized coil."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root)
+            parser = run_stage2.build_parser()
+            fixed, _ = _problem(parser, spec, root / "fixed", "--winding-surface-free-minor")
+            seed = root / "field.json"
+            fixed.biot_savart.save(str(seed))
+            reload_args = ("--stage2-bs-path", str(seed), "--winding-surface-free-minor")
+            matching, _ = _problem(parser, spec, root / "matching", *reload_args)
+            self.assertTrue(matching.winding_surface.is_fixed("rc(0,0)"))
+            for source in ((), ("--stage2-bs-path", str(seed), "--filament-only")):
+                with self.subTest(source=source):
+                    with self.assertRaisesRegex(ValueError, "surface_tangent.*--winding-surface-free-r0"):
+                        _problem(parser, spec, root / "free", "--winding-surface-free-r0", *source)
+
+            # Older runs could move the surface without moving the frame axis.
+            surface = fixed.winding_surface
+            surface.unfix("rc(0,0)")
+            surface.set_rc(0, 0, surface.get_rc(0, 0) + 0.01)
+            fixed.biot_savart.save(str(seed))
+            with self.assertRaisesRegex(ValueError, "surface_tangent.*does not match"):
+                _problem(parser, spec, root / "stale", *reload_args)
+
+            for frame in ("centroid", "frenet"):
+                with self.subTest(frame=frame):
+                    problem, _ = _problem(
+                        parser, spec, root / frame, "--finitebuild-frame", frame, "--winding-surface-free-r0"
+                    )
+                    self.assertFalse(problem.winding_surface.is_fixed("rc(0,0)"))
+
     def test_finite_build_frames_and_self_envelope_modes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

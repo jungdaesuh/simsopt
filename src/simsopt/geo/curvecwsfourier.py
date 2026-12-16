@@ -65,6 +65,9 @@ def surfrz_gamma_lin_jax(quadpoints_phi, quadpoints_theta, mpol, ntor, surf_dofs
     in jax so that it can be differentiated with respect to the angles and the dofs.
     The dof order is the one of ``SurfaceRZFourier``: rc, then rs and zc if not
     stellarator symmetric, then zs.
+
+    Returns:
+        Cartesian points in metres, shape ``(len(quadpoints_phi), 3)``.
     """
     npts = quadpoints_phi.size
     theta = quadpoints_theta * 2.0 * jnp.pi
@@ -104,7 +107,7 @@ def surfrz_gamma_lin_jax(quadpoints_phi, quadpoints_theta, mpol, ntor, surf_dofs
 
 
 def gamma_curve_on_surfrz_surface(curve_dofs, qpts, order, G, H, surf_dofs, mpol, ntor, nfp, stellsym):
-    """Cartesian points of the curve: its surface angles mapped through the winding surface."""
+    """Map curve angles in turns to Cartesian points in metres, shape ``(len(qpts), 3)``."""
     gamma2d = gamma_2d(curve_dofs, qpts, order, G, H)
     return surfrz_gamma_lin_jax(
         gamma2d[:, 0], gamma2d[:, 1], mpol, ntor, surf_dofs, nfp, stellsym
@@ -124,6 +127,16 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
     surface evaluated at those angles. The dofs are the Fourier coefficients of the
     two angles; the winding surface is a dependency, so derivatives with respect to
     its dofs are returned as well.
+
+    In the method shapes below, ``N`` is the number of curve quadrature
+    points, ``C = 4 * order + 2`` counts the curve coefficients in turns,
+    and ``S = len(surf.get_dofs())`` counts the surface coefficients in metres.
+    Both counts include fixed coefficients. The curve coefficient order is
+    ``phic``, ``phis``, ``thetac``, ``thetas``, omitting the two sine constants.
+    Each dash denotes a derivative with respect to the dimensionless
+    parameter ``t``, so it leaves the physical units unchanged.
+    A vector-Jacobian product contracts the point and coordinate axes
+    against weights ``v`` and preserves the coefficient axis.
 
     Args:
         quadpoints: number of quadrature points, or a 1-D array of curve parameters in
@@ -263,16 +276,24 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
 
 
     def set_dofs(self, dofs):
+        """Set all ``C`` curve coefficients from a vector of shape ``(C,)`` in turns.
+
+        This setter requires all curve coefficients to be free. If some are
+        fixed, assign the free coefficients in turns to ``local_x`` instead.
+        """
         self.local_x = dofs
         sopp.Curve.set_dofs(self, dofs)
 
     def num_dofs(self):
+        """Return the number ``C`` of Fourier coefficients of the two angles."""
         return 2*(self.order+1) + 2*self.order
 
     def get_dofs(self):
+        """Return all curve coefficients in turns as a vector of shape ``(C,)``."""
         return np.concatenate(self.modes)
 
     def set_dofs_impl(self, dofs):
+        """Split ``dofs``, shape ``(C,)`` in turns, into the four Fourier blocks."""
         self.modes[0] = dofs[0:self.order+1]
         self.modes[1] = dofs[self.order+1:2*self.order+1]
         self.modes[2] = dofs[2*self.order+1:3*self.order+2]
@@ -293,144 +314,196 @@ class CurveCWSFourierCPP( Curve, sopp.Curve ):
         return dofs_name
 
     def gamma_2d(self):
+        """Return toroidal and poloidal angles ``(phi, theta)`` in turns, shape ``(N, 2)``."""
         cdofs = self.get_dofs()
         return self.gamma_2d_jax(cdofs)
 
     def gamma_2d_impl(self, g2, quadpoints):
+        """Fill ``g2`` of shape ``(len(quadpoints), 2)`` with ``(phi, theta)`` in turns."""
         cdofs = self.get_dofs()
         g2[:,:] =  self.gamma_2d_pure(cdofs, quadpoints)
 
     def gamma(self):
+        """Return Cartesian points in metres, shape ``(N, 3)``, in ``(x, y, z)`` order."""
         return np.asarray(self.gamma_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def gamma_impl(self, gamma, quadpoints):
+        """Fill ``gamma`` of shape ``(len(quadpoints), 3)`` with Cartesian points in metres."""
         gamma[:, :] = np.asarray(
             self.gamma_impl_jax(self.get_dofs(), self.surf.get_dofs(), quadpoints)
         )
 
     def dgamma_2d_by_dcoeff(self):
+        """Return the ``(phi, theta)`` Jacobian in turns per turn, shape ``(N, 2, C)``."""
         cdofs = self.get_dofs()
         return self.dgamma_2d_by_dcoeff_jax(cdofs)
 
     def dgamma_by_dcoeff(self):
+        """Return the position Jacobian for curve coefficients in metres per turn, shape ``(N, 3, C)``."""
         return np.asarray(self.dgamma_by_dcoeff_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def dgamma_by_dsurf(self):
+        """Return the position Jacobian for surface coefficients in metres per metre, shape ``(N, 3, S)``."""
         return np.asarray(self.dgamma_by_dsurf_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def dgamma_by_dcoeff_impl(self, v):
+        """Fill ``v`` of shape ``(N, 3, C)`` with the position Jacobian in metres per turn."""
         v[:,:,:] = self.dgamma_by_dcoeff()
 
     def dgamma_by_dcoeff_vjp(self, v):
+        """Pull back ``(N, 3)`` Cartesian position weights to a ``Derivative``.
+
+        For dimensionless ``v``, the curve block has shape ``(C,)`` in metres
+        per turn and the surface block has shape ``(S,)`` in metres per metre.
+        """
         return Derivative({
             self: self.dgamma_by_dcoeff_vjp_impl(v),
             self.surf: self.dgamma_by_dsurf_vjp_impl(v),
         })
 
     def dgamma_by_dcoeff_vjp_impl(self, v):
+        """Contract ``(N, 3)`` weights with the position Jacobian for the ``(C,)`` curve block (metres per turn)."""
         return np.asarray(
             self.dgamma_by_dcoeff_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
         )
 
     def dgamma_by_dsurf_vjp_impl(self, v):
+        """Contract ``(N, 3)`` weights with the position Jacobian for the ``(S,)`` surface block (metres per metre)."""
         return np.asarray(
             self.dgamma_by_dsurf_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
         )
 
     def gammadash_2d(self):
+        """Return the first parameter derivative of ``(phi, theta)`` in turns, shape ``(N, 2)``."""
         cdofs = self.get_dofs()
         return self.gammadash_2d_jax(cdofs)
 
     def gammadash_2d_impl(self, g2, quadpoints):
+        """Fill ``g2`` of shape ``(len(quadpoints), 2)`` with the first angle derivative in turns."""
         cdofs = self.get_dofs()
         g2[:,:] =  self.gammadash_2d_pure(cdofs, quadpoints)
 
     def dgammadash_2d_by_dcoeff(self):
+        """Return the Jacobian of the angle derivatives in turns per turn, shape ``(N, 2, C)``."""
         cdofs = self.get_dofs()
         return self.dgammadash_2d_by_dcoeff_jax(cdofs)
 
     def gammadash(self):
+        """Return the first parameter derivative of position in metres, shape ``(N, 3)``."""
         return np.asarray(self.gammadash_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def gammadash_impl(self, gammadash):
+        """Fill ``gammadash`` of shape ``(N, 3)`` with the first parameter derivative in metres."""
         gammadash[:,:] = self.gammadash()
 
     def dgammadash_by_dcoeff(self):
+        """Return the tangent Jacobian for curve coefficients in metres per turn, shape ``(N, 3, C)``."""
         return np.asarray(self.dgammadash_by_dcoeff_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def dgammadash_by_dsurf(self):
+        """Return the tangent Jacobian for surface coefficients in metres per metre, shape ``(N, 3, S)``."""
         return np.asarray(self.dgammadash_by_dsurf_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def dgammadash_by_dcoeff_impl(self, v):
+        """Fill ``v`` of shape ``(N, 3, C)`` with the tangent Jacobian in metres per turn."""
         v[:,:,:] = self.dgammadash_by_dcoeff()
 
     def dgammadash_by_dcoeff_vjp(self, v):
+        """Pull back ``(N, 3)`` Cartesian tangent weights to a ``Derivative``.
+
+        For dimensionless ``v``, the curve block has shape ``(C,)`` in metres
+        per turn and the surface block has shape ``(S,)`` in metres per metre.
+        """
         return Derivative({
             self: self.dgammadash_by_dcoeff_vjp_impl(v),
             self.surf: self.dgammadash_by_dsurf_vjp_impl(v),
         })
 
     def dgammadash_by_dcoeff_vjp_impl(self, v):
+        """Contract ``(N, 3)`` weights with the tangent Jacobian for the ``(C,)`` curve block (metres per turn)."""
         return np.asarray(
             self.dgammadash_by_dcoeff_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
         )
 
     def dgammadash_by_dsurf_vjp_impl(self, v):
+        """Contract ``(N, 3)`` weights with the tangent Jacobian for the ``(S,)`` surface block (metres per metre)."""
         return np.asarray(
             self.dgammadash_by_dsurf_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
         )
 
 
     def gammadashdash_2d(self):
+        """Return the second parameter derivative of ``(phi, theta)`` in turns, shape ``(N, 2)``."""
         cdofs = self.get_dofs()
         return self.gammadashdash_2d_jax(cdofs)
 
     def gammadashdash_2d_impl(self, g2, quadpoints):
+        """Fill ``g2`` of shape ``(len(quadpoints), 2)`` with the second angle derivative in turns."""
         cdofs = self.get_dofs()
         g2[:,:] =  self.gammadashdash_2d_pure(cdofs, quadpoints)
 
     def gammadashdash(self):
+        """Return the second parameter derivative of position in metres, shape ``(N, 3)``."""
         return np.asarray(self.gammadashdash_jax(self.get_dofs(), self.surf.get_dofs()))
 
 
     def gammadashdash_impl(self, gammadashdash):
+        """Fill ``gammadashdash`` of shape ``(N, 3)`` with the second parameter derivative in metres."""
         gammadashdash[:,:] = self.gammadashdash()
 
     def dgammadashdash_by_dcoeff(self):
+        """Return the second derivative Jacobian for curve coefficients in metres per turn, shape ``(N, 3, C)``."""
         return np.asarray(self.dgammadashdash_by_dcoeff_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def dgammadashdash_by_dsurf(self):
+        """Return the second derivative Jacobian for surface coefficients in metres per metre, shape ``(N, 3, S)``."""
         return np.asarray(self.dgammadashdash_by_dsurf_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def dgammadashdash_by_dcoeff_impl(self, v):
+        """Fill ``v`` of shape ``(N, 3, C)`` with the second derivative Jacobian in metres per turn."""
         v[:,:,:] = self.dgammadashdash_by_dcoeff()
 
     def dgammadashdash_by_dcoeff_vjp(self, v):
+        """Pull back ``(N, 3)`` Cartesian second derivative weights to a ``Derivative``.
+
+        For dimensionless ``v``, the curve block has shape ``(C,)`` in metres
+        per turn and the surface block has shape ``(S,)`` in metres per metre.
+        """
         return Derivative({
             self: self.dgammadashdash_by_dcoeff_vjp_impl(v),
             self.surf: self.dgammadashdash_by_dsurf_vjp_impl(v),
         })
 
     def dgammadashdash_by_dcoeff_vjp_impl(self, v):
+        """Contract ``(N, 3)`` weights with the second derivative Jacobian for the ``(C,)`` curve block (metres per turn)."""
         return np.asarray(
             self.dgammadashdash_by_dcoeff_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
         )
 
     def dgammadashdash_by_dsurf_vjp_impl(self, v):
+        """Contract ``(N, 3)`` weights with the second derivative Jacobian for the ``(S,)`` surface block (metres per metre)."""
         return np.asarray(
             self.dgammadashdash_by_dsurf_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)
         )
 
     def gammadashdashdash(self):
+        """Return the third parameter derivative of position in metres, shape ``(N, 3)``."""
         return np.asarray(self.gammadashdashdash_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def gammadashdashdash_impl(self, gammadashdashdash):
+        """Fill ``gammadashdashdash`` of shape ``(N, 3)`` with the third parameter derivative in metres."""
         gammadashdashdash[:, :] = self.gammadashdashdash()
 
     def dgammadashdashdash_by_dcoeff_impl(self, v):
+        """Fill ``v`` of shape ``(N, 3, C)`` with the third derivative Jacobian in metres per turn."""
         v[:, :, :] = np.asarray(self.dgammadashdashdash_by_dcoeff_jax(self.get_dofs(), self.surf.get_dofs()))
 
     def dgammadashdashdash_by_dcoeff_vjp(self, v):
+        """Pull back ``(N, 3)`` Cartesian third derivative weights to a ``Derivative``.
+
+        For dimensionless ``v``, the curve block has shape ``(C,)`` in metres
+        per turn and the surface block has shape ``(S,)`` in metres per metre.
+        """
         return Derivative({
             self: np.asarray(self.dgammadashdashdash_by_dcoeff_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)),
             self.surf: np.asarray(self.dgammadashdashdash_by_dsurf_vjp_jax(self.get_dofs(), self.surf.get_dofs(), v)),
