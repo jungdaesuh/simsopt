@@ -282,10 +282,6 @@ def _normalize(vectors: jnp.ndarray) -> jnp.ndarray:
     return vectors / jnp.linalg.norm(vectors, axis=-1, keepdims=True).clip(1e-30)
 
 
-def _normalize_numpy(vectors: np.ndarray) -> np.ndarray:
-    return vectors / np.clip(np.linalg.norm(vectors, axis=-1, keepdims=True), 1e-30, None)
-
-
 def _bracket_frame(gammac: jnp.ndarray, winding_r0: float):
     """Per-quadpoint U-channel frame ``(tangent, tangential, radial, half_seg)``.
 
@@ -307,25 +303,14 @@ def _bracket_frame(gammac: jnp.ndarray, winding_r0: float):
     return tangent, tangential, radial, half_seg
 
 
-def _bracket_frame_numpy(
+def _bracket_frame_arrays(
     gammac: np.ndarray, winding_r0: float
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """NumPy float64 equivalent of :func:`_bracket_frame` without JAX dispatch."""
-    g = np.asarray(gammac, dtype=np.float64)
-    nxt = np.roll(g, -1, axis=0)
-    prv = np.roll(g, 1, axis=0)
-    diff = nxt - prv
-    diff_norm = np.linalg.norm(diff, axis=1)
-    tangent = diff / np.clip(diff_norm[:, None], 1e-30, None)
-    phi = np.arctan2(g[:, 1], g[:, 0])
-    axis = np.column_stack(
-        (winding_r0 * np.cos(phi), winding_r0 * np.sin(phi), np.zeros_like(phi))
+    """NumPy float64 arrays from the canonical JAX :func:`_bracket_frame`."""
+    return tuple(
+        np.asarray(part, dtype=np.float64)
+        for part in _bracket_frame(jnp.asarray(gammac, dtype=np.float64), winding_r0)
     )
-    radial0 = _normalize_numpy(g - axis)
-    tangential = _normalize_numpy(np.cross(tangent, radial0))
-    radial = _normalize_numpy(np.cross(tangential, tangent))
-    half_seg = 0.25 * diff_norm
-    return tangent, tangential, radial, half_seg
 
 
 def _swept_station_points_numpy(
@@ -737,7 +722,7 @@ def _point_cloud_signed_distance_numpy(
     frame: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     tangent, tangential, radial, half_seg = (
-        _bracket_frame_numpy(gammac, winding_r0) if frame is None else frame
+        _bracket_frame_arrays(gammac, winding_r0) if frame is None else frame
     )
     dx = points[None, :, 0] - gammac[:, None, 0]
     dy = points[None, :, 1] - gammac[:, None, 1]
@@ -778,7 +763,7 @@ def _point_cloud_minimum_over_points(
     in-reach set never materializes a full station-by-point matrix.
     """
     best = np.inf
-    resolved_frame = _bracket_frame_numpy(gammac, winding_r0) if frame is None else frame
+    resolved_frame = _bracket_frame_arrays(gammac, winding_r0) if frame is None else frame
     for start in range(0, points.shape[0], _DIAGNOSTIC_BLOCK_ROWS):
         block = points[start : start + _DIAGNOSTIC_BLOCK_ROWS]
         distances = _point_cloud_signed_distance_numpy(
@@ -820,7 +805,7 @@ def _point_cloud_shortest_distances(
     curve_data = []
     for curve in curves:
         gammac = np.asarray(curve.gamma(), dtype=np.float64)
-        frame = _bracket_frame_numpy(gammac, winding_r0)
+        frame = _bracket_frame_arrays(gammac, winding_r0)
         curve_data.append((gammac, frame, float(frame[3].max())))
     minima = np.full(labels, np.inf)
     for group, (start, end) in enumerate(zip(group_index.starts, group_index.ends)):
@@ -2423,7 +2408,7 @@ def _sdf_group_min_distances(
     for idx, (curve, (coefficients, screens)) in enumerate(zip(curves, samples_by_curve)):
         gammac = np.asarray(curve.gamma(), dtype=np.float64)
         frame = (
-            _bracket_frame_numpy(gammac, winding_r0)
+            _bracket_frame_arrays(gammac, winding_r0)
             if frames_by_curve is None
             else frames_by_curve[idx]
         )
@@ -3271,7 +3256,7 @@ class CurveHardwareSdfKeepout(Optimizable):
             self._screens_winding_r0 = winding
         if index not in self._screens:
             gamma = np.asarray(self.curves[index].gamma(), dtype=np.float64)
-            frame = _bracket_frame_numpy(gamma, winding)
+            frame = _bracket_frame_arrays(gamma, winding)
             counts = _swept_surface_sample_counts(
                 self.covering_radius_m, self.half_w, self.half_d, frame[3].max()
             )

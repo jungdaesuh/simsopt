@@ -3136,6 +3136,45 @@ class TestValidInputExtras(unittest.TestCase):
                         finally:
                             self.curve.x = x0
 
+    def test_sdf_station_frame_and_overlap_match_canonical_jax_frame_bit_exact(self):
+        """Station frames and sweep-overlap blends must match canonical JAX _bracket_frame bit-for-bit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdf_path = _sdf_export(root, error=0.009)
+            loaded = keepout.load_keepout(_config(sdf_path, backend="sdf"), device=_spec())
+            curve = CurveXYZFourier(64, 2)
+            curve.set("xc(0)", 3.013)
+            curve.set("xc(1)", 0.241)
+            curve.set("yc(1)", 0.037)
+            curve.set("ys(1)", -0.053)
+            curve.set("zs(1)", 0.257)
+            curve.set("xc(2)", -0.019)
+            curve.set("zs(2)", 0.011)
+            term = keepout.build_keepout_term(
+                loaded, [curve], half_w=HALF_W, half_d=HALF_D, winding_r0=lambda: 3.0
+            )
+            gamma = np.asarray(curve.gamma(), dtype=np.float64)
+            jax_frame = tuple(
+                np.asarray(part, dtype=np.float64)
+                for part in keepout._bracket_frame(jnp.asarray(gamma, dtype=np.float64), 3.0)
+            )
+            term._station_samples(0)
+            for actual, expected in zip(term._frames[0], jax_frame):
+                self.assertTrue(np.array_equal(actual, expected))
+            counts = keepout._swept_surface_sample_counts(
+                term.covering_radius_m, term.half_w, term.half_d, jax_frame[3].max()
+            )
+            expected_overlap = keepout._sdf_sweep_overlap(
+                counts, jax_frame, term.covering_radius_m
+            )
+            self.assertGreater(expected_overlap.weight, 0.0)
+            self.assertIsNotNone(expected_overlap.gradient)
+            self.assertTrue(np.any(expected_overlap.gradient != 0.0))
+            self.assertEqual(term._overlaps[0].weight, expected_overlap.weight)
+            self.assertTrue(
+                np.array_equal(term._overlaps[0].gradient, expected_overlap.gradient)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
