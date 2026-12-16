@@ -1908,8 +1908,7 @@ class SingleStageProblem:
             term = self._terms[term_name]
             if term.objective is None:
                 continue
-            _signed, hard_value = term.objective.row_values()
-            hard[name] = float(hard_value)
+            hard[name] = float(term.objective.hard_row_value())
 
         hard.update(self._lcfs_signed_values(thresholds))
         return np.array([hard[name] for name in self._row_names], dtype=float)

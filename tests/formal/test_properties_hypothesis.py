@@ -44,12 +44,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples" / "coil_
 
 import alm_adapter  # noqa: E402
 import constraint_table  # noqa: E402
+import keepout  # noqa: E402
+import stage2_objectives  # noqa: E402
 try:
     from simsopt_alm.errors import UnusableEvaluation  # noqa: E402
 except ModuleNotFoundError:  # pragma: no cover - optional simsopt-alm dependency
     UnusableEvaluation = None  # type: ignore[assignment]
 from simsopt.configs.zoo import get_data  # noqa: E402
-from simsopt.geo import SurfaceXYZTensorFourier, Volume  # noqa: E402
+from simsopt.geo import SurfaceRZFourier, SurfaceXYZTensorFourier, Volume  # noqa: E402
 from simsopt.geo.boozersurface import BoozerSurface  # noqa: E402
 from simsopt.geo.curvexyzfourier import CurveXYZFourier  # noqa: E402
 from simsopt.geo.signed_constraints import (  # noqa: E402
@@ -487,3 +489,179 @@ def test_checkpoint_atomic_write_crash_and_resume_contract_replay(tmp_path, monk
         make_problem(saved_x), resume_controls, resume=resumable_payload
     )
     assert resumed_outcome.outer_iterations >= start_outer + 1
+
+
+@h_settings(max_examples=40, deadline=None)
+@given(
+    seed=st.integers(min_value=0, max_value=10_000),
+    grid_shift=st.floats(min_value=-0.02, max_value=0.04, allow_nan=False, allow_infinity=False),
+    margin=st.floats(min_value=0.002, max_value=0.015, allow_nan=False, allow_infinity=False),
+    with_patch=st.booleans(),
+)
+def test_sdf_block_min_and_screened_scan_exact_on_random_grids(seed, grid_shift, margin, with_patch):
+    """Exactness property: screened + block-min SDF scan equals unscreened full scan bit-for-bit."""
+    rng = np.random.default_rng(seed)
+    base_grid = np.ascontiguousarray(
+        grid_shift + rng.uniform(-0.01, 0.03, size=(11, 11, 11)), dtype=np.float64
+    )
+    band = 0.05
+    base_origin = np.array([0.5, -0.5, -0.5], dtype=np.float64)
+    base_spacing = 0.1
+    patches = ()
+    if with_patch:
+        patch_grid = np.ascontiguousarray(
+            grid_shift + rng.uniform(-0.015, 0.03, size=(5, 5, 5)), dtype=np.float64
+        )
+        patches = (
+            keepout._HardwareSdfPatch(
+                label="p0",
+                grid=patch_grid,
+                origin_m=np.array([0.85, -0.15, -0.15], dtype=np.float64),
+                spacing_m=0.05,
+                narrow_band_m=band,
+                effective_margin_m=margin,
+                sign_method="analytic_signed_distance",
+            ),
+        )
+    group = keepout._HardwareSdfGroup(
+        label="rand",
+        grid=base_grid,
+        origin_m=base_origin,
+        spacing_m=base_spacing,
+        narrow_band_m=band,
+        effective_margin_m=margin,
+        sign_method="analytic_signed_distance",
+        patches=patches,
+    )
+    sdf_data = keepout._HardwareSdfData(
+        manifest_sha256="0" * 64,
+        data_sha256="0" * 64,
+        groups=(group,),
+        safety_margin_m=0.5 * margin,
+        error_budget_m={
+            "e_sweep_sample_m": 0.01,
+            "e_grid_m": 0.0,
+            "e_sign_m": 0.0,
+            "e_mesh_m": 0.0,
+            "e_oracle_mapping_m": 0.0,
+            "e_total_m": 0.0,
+        },
+        documented_gate_only={},
+        covered_by_other_in_loop={},
+    )
+    curve = _circle(1.0, z_shift=0.0, n_quad=12)
+    term = keepout.CurveHardwareSdfKeepout(
+        [curve], sdf_data, half_w=0.02, half_d=0.02, winding_r0=1.0
+    )
+    fast_val = term.per_group_proxy_min_clearance_m()["rand"]
+    samples = [term._station_samples(0)]
+    brute_val = float(
+        keepout._sdf_group_min_distances(
+            term.curves,
+            term.live_winding_r0(),
+            [t["numpy_fields"] for t in term.group_fields],
+            [t["band"] for t in term.group_fields],
+            term.half_w,
+            term.half_d,
+            samples,
+        )[0]
+    )
+    assert fast_val == brute_val
+
+
+@h_settings(max_examples=80, deadline=None)
+@given(
+    dev_lo=st.floats(min_value=1.0, max_value=3.0, allow_nan=False, allow_infinity=False),
+    dev_span=st.floats(min_value=0.05, max_value=1.0, allow_nan=False, allow_infinity=False),
+    val_offset=st.floats(min_value=-0.3, max_value=1.3, allow_nan=False, allow_infinity=False),
+    old_lo_off=st.floats(min_value=-0.5, max_value=1.5, allow_nan=False, allow_infinity=False),
+    old_hi_off=st.floats(min_value=-0.5, max_value=1.5, allow_nan=False, allow_infinity=False),
+    is_fixed=st.booleans(),
+)
+def test_reconcile_inherited_winding_bounds_algebra_invariants(
+    dev_lo, dev_span, val_offset, old_lo_off, old_hi_off, is_fixed
+):
+    """Interval reconciliation invariants for inherited Stage-2 winding size modes."""
+    dev_hi = dev_lo + dev_span
+    val = dev_lo + val_offset * dev_span
+    old_lo = dev_lo + old_lo_off * dev_span
+    old_hi = dev_lo + old_hi_off * dev_span
+    device = constraint_table.DeviceSpec(
+        tf_current_hard_limit_a=1000.0,
+        banana_current_hard_limit_a=1000.0,
+        coil_length_target_m=2.0,
+        coil_length_hard_limit_m=3.0,
+        coil_length_min_fraction=0.5,
+        coil_coil_min_dist_m=0.05,
+        coil_plasma_min_dist_m=0.05,
+        channel_width_binormal_m=0.04,
+        channel_depth_normal_m=0.04,
+        channel_inner_radius_margin_m=0.01,
+        single_filament_min_bend_radius_m=0.02,
+        finite_build_numfilaments_n=2,
+        finite_build_numfilaments_b=2,
+        finite_build_gapsize_n_m=0.01,
+        finite_build_gapsize_b_m=0.01,
+        width_min_m=0.05,
+        width_max_m=0.5,
+        poloidal_extent_half_width_rad=1.0,
+        hardware_keepout_safety_margin_m=0.005,
+        vacuum_vessel_major_radius_m=dev_lo + 0.5 * dev_span,
+        vacuum_vessel_minor_radius_m=0.4,
+        tf_coil_count=4,
+        tf_coil_major_radius_m=dev_lo + 0.5 * dev_span,
+        tf_coil_minor_radius_m=0.8,
+        winding_surface_major_radius_m=dev_lo + 0.5 * dev_span,
+        winding_minor_radius_m=0.3,
+        winding_surface_major_radius_min_m=dev_lo,
+        winding_surface_major_radius_max_m=dev_hi,
+        winding_minor_radius_min_m=0.2,
+        winding_minor_radius_max_m=0.5,
+        target_lcfs_search_min_major_radius_m=dev_lo,
+        target_lcfs_search_step_m=0.01,
+        tf_current_default_a=-500.0,
+        banana_current_default_a=500.0,
+        volume_target_m3=0.1,
+        toroidal_flux_s=0.5,
+        pack_width_binormal_m=0.02,
+        pack_depth_normal_m=0.02,
+    )
+    surf = SurfaceRZFourier(mpol=1, ntor=0, nfp=2, stellsym=True)
+    surf.set_rc(0, 0, val)
+    surf.set_rc(1, 0, 0.3)
+    surf.set_zs(1, 0, 0.3)
+    surf.fix_all()
+    if not is_fixed:
+        surf.unfix("rc(0,0)")
+        surf.set_lower_bound("rc(0,0)", old_lo)
+        surf.set_upper_bound("rc(0,0)", old_hi)
+
+    in_dev = dev_lo <= val <= dev_hi
+    should_reject = (not in_dev) or (
+        (not is_fixed) and (old_lo > old_hi or max(old_lo, dev_lo) > min(old_hi, dev_hi))
+    )
+    if should_reject:
+        with pytest.raises(ValueError):
+            stage2_objectives._reconcile_inherited_winding_surface_bounds(surf, device)
+        return
+
+    free_names, superseded = stage2_objectives._reconcile_inherited_winding_surface_bounds(
+        surf, device
+    )
+    assert surf.get_rc(0, 0) == val
+    assert surf.is_fixed("rc(0,0)") is is_fixed
+    if is_fixed:
+        assert "rc(0,0)" not in free_names
+        assert superseded == {}
+    else:
+        assert "rc(0,0)" in free_names
+        idx = list(surf.local_full_dof_names).index("rc(0,0)")
+        lo = float(surf.local_full_lower_bounds[idx])
+        hi = float(surf.local_full_upper_bounds[idx])
+        assert dev_lo <= lo <= val <= hi <= dev_hi
+        if old_lo <= val <= old_hi:
+            assert lo == max(old_lo, dev_lo)
+            assert hi == min(old_hi, dev_hi)
+            assert "rc(0,0)" not in superseded
+        else:
+            assert "rc(0,0)" in superseded

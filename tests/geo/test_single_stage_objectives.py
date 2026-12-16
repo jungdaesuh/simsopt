@@ -1879,6 +1879,81 @@ class KeepoutWiringTests(unittest.TestCase):
             self.assertEqual(plain_value, value)
             self.assertTrue(np.array_equal(plain_gradient, gradient))
 
+    def test_single_stage_alm_and_hard_only_single_keepout_scan(self):
+        """Single-stage ALM runs one keep-out scan per eval; hard-only skips smooth work."""
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            packet, volume = _real_packet(directory, banana_symmetry=True)
+            for backend in ("point_cloud", "sdf"):
+                with self.subTest(backend=backend):
+                    sub = directory / backend
+                    sub.mkdir()
+                    args, _ = (
+                        self._point_cloud_config(sub)
+                        if backend == "point_cloud"
+                        else self._sdf_config(sub)
+                    )
+                    args = argparse.Namespace(
+                        **{
+                            **vars(args),
+                            "nphi": 12,
+                            "ntheta": 12,
+                            "mpol": 3,
+                            "ntor": 3,
+                            "vol_target": volume,
+                        }
+                    )
+                    spec = _real_spec()
+                    config = keepout.keepout_config_from_args(
+                        args, stage="single_stage", device=spec
+                    )
+                    loaded = keepout.load_keepout(config, device=spec)
+                    settings = sso.single_stage_settings_from_args(
+                        args, packet, loaded, device=spec
+                    )
+                    problem = sso.build_single_stage_problem(packet, WOUT, settings)
+                    hw = problem.hardware_keepout_objective()
+                    self.assertIsNotNone(hw)
+                    fn_name = (
+                        "_point_cloud_shortest_distances"
+                        if backend == "point_cloud"
+                        else "_sdf_group_min_distances"
+                    )
+                    orig_scan = getattr(keepout, fn_name)
+                    calls = [0]
+
+                    def counted(*a, _orig=orig_scan, _calls=calls, **kw):
+                        _calls[0] += 1
+                        return _orig(*a, **kw)
+
+                    x0 = problem.x.copy()
+                    # ALM path: exactly 1 scan across _row_values + _diagnostics, smooth row active.
+                    with mock.patch.object(keepout, fn_name, side_effect=counted):
+                        raw = problem.evaluate_alm_raw(x0)
+                    self.assertFalse(raw.rejected)
+                    self.assertEqual(calls[0], 1)
+                    self.assertIn(
+                        "hardware_keepout_proxy_min_clearance_by_group_m", raw.diagnostics
+                    )
+
+                    # Hard-only path: 1 scan and zero smooth row work.
+                    calls[0] = 0
+                    x1 = x0.copy()
+                    x1[0] += 1.0e-5
+                    with (
+                        mock.patch.object(keepout, fn_name, side_effect=counted),
+                        mock.patch.object(
+                            hw,
+                            "_smooth_row_value",
+                            side_effect=AssertionError(
+                                "hard-only path must not compute smooth row"
+                            ),
+                        ),
+                    ):
+                        val, _grad = problem.value_and_grad(x1, with_hard_rows=True)
+                    self.assertTrue(math.isfinite(val))
+                    self.assertEqual(calls[0], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

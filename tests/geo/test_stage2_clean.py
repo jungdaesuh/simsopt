@@ -20,8 +20,11 @@ import alm_adapter  # noqa: E402
 import coil_terms  # noqa: E402
 import constraint_table  # noqa: E402
 import handoff  # noqa: E402
+import keepout  # noqa: E402
+import run_single_stage  # noqa: E402
 import run_stage2  # noqa: E402
 import schema  # noqa: E402
+import single_stage_objectives  # noqa: E402
 import stage2_objectives  # noqa: E402
 from simsopt._core.optimizable import load as simsopt_load  # noqa: E402
 from simsopt.field.biotsavart import BiotSavart  # noqa: E402
@@ -3098,6 +3101,407 @@ class KeepoutWiringTests(SharedProblemsTestCase):
                         "--init-only",
                     )
                 )
+
+    def test_inherited_winding_bounds_contract_penalty_alm_explicit_and_reload(self):
+        """Inherited free size modes follow DeviceSpec, avoid projecting valid seeds, and reload cleanly."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(
+                root,
+                "inherited_spec.json",
+                winding_surface_major_radius_m=2.8,
+                winding_surface_major_radius_min_m=2.6,
+                winding_surface_major_radius_max_m=3.0,
+                winding_minor_radius_m=0.8,
+                winding_minor_radius_min_m=0.5,
+                winding_minor_radius_max_m=1.5,
+            )
+            device = constraint_table.load_device_spec(spec)
+            surface_path, _sidecar, boozer = _write_plasma_surface(root)
+
+            # Build a seed with mpol=1, ntor=1 (all 9 winding DOFs free), then inject
+            # stale seed-excluding rc(0,0) bounds [2.75, 3.30] around a DeviceSpec-valid
+            # seed rc(0,0)=2.60 and tighter valid bounds [0.80, 1.50] on rc(1,0)/zs(1,0).
+            seed_problem, _ = _problem(
+                self.parser,
+                spec,
+                root / "seed_build",
+                "--filament-only",
+                "--init-only",
+                "--winding-surface-free-mpol",
+                "1",
+                "--winding-surface-free-ntor",
+                "1",
+                "--winding-surface-free-r0",
+                "--winding-surface-free-minor",
+            )
+            surf = seed_problem.winding_surface
+            surf.set_rc(0, 0, 2.6)
+            surf.set_lower_bound("rc(0,0)", 2.75)
+            surf.set_upper_bound("rc(0,0)", 3.30)
+            surf.set_lower_bound("rc(1,0)", 0.80)
+            surf.set_upper_bound("rc(1,0)", 1.50)
+            surf.set_lower_bound("zs(1,0)", 0.80)
+            surf.set_upper_bound("zs(1,0)", 1.50)
+            seed_bs = root / "stale_seed.json"
+            seed_problem.biot_savart.save(str(seed_bs))
+            expected_free_count = len(surf.local_full_dof_names)
+            self.assertEqual(expected_free_count, 9)
+
+            expected_G = float(simsoptpp.MU0) * sum(
+                float(coil.current.get_value()) for coil in seed_problem._tf_coils
+            )
+            solved = handoff.PacketSurface(
+                boozer_surface=boozer, iota=0.1, G=expected_G, success=True, reason=None
+            )
+
+            cases = [
+                ("inherited_penalty", ["--constraint-method", "penalty"], expected_free_count, True),
+                (
+                    "explicit_penalty",
+                    [
+                        "--constraint-method",
+                        "penalty",
+                        "--winding-surface-free-r0",
+                        "--winding-surface-free-minor",
+                    ],
+                    3,
+                    False,
+                ),
+            ]
+            if alm_adapter.alm_available():
+                cases.append(
+                    (
+                        "inherited_alm",
+                        [
+                            "--constraint-method",
+                            "alm",
+                            "--alm-max-outer-iters",
+                            "1",
+                            "--alm-max-inner-attempts",
+                            "1",
+                            "--alm-max-subproblem-continuations",
+                            "0",
+                        ],
+                        expected_free_count,
+                        True,
+                    )
+                )
+
+            for label, extra, want_free_count, want_superseded in cases:
+                with self.subTest(case=label):
+                    out = root / label
+                    observed_r0: list[float] = []
+                    orig_vg = stage2_objectives.Stage2Problem.value_and_grad
+                    orig_alm = stage2_objectives.Stage2Problem.evaluate_alm_raw
+
+                    def spy_vg(problem_self, x, _orig=orig_vg, _obs=observed_r0):
+                        res_vg = _orig(problem_self, x)
+                        _obs.append(float(problem_self._winding_surface.get_rc(0, 0)))
+                        return res_vg
+
+                    def spy_alm(problem_self, x, _orig=orig_alm, _obs=observed_r0):
+                        res_alm = _orig(problem_self, x)
+                        _obs.append(float(problem_self._winding_surface.get_rc(0, 0)))
+                        return res_alm
+
+                    argv = _base_argv(
+                        spec,
+                        out,
+                        "--filament-only",
+                        "--stage2-bs-path",
+                        str(seed_bs),
+                        "--stage2-plasma-surface-path",
+                        str(surface_path),
+                        "--maxiter",
+                        "1",
+                        *extra,
+                    )
+                    with (
+                        mock.patch.object(handoff, "solve_packet_surface", return_value=solved),
+                        mock.patch.object(
+                            stage2_objectives.Stage2Problem,
+                            "value_and_grad",
+                            autospec=True,
+                            side_effect=spy_vg,
+                        ),
+                        mock.patch.object(
+                            stage2_objectives.Stage2Problem,
+                            "evaluate_alm_raw",
+                            autospec=True,
+                            side_effect=spy_alm,
+                        ),
+                    ):
+                        self.assertEqual(run_stage2.main(argv), 0)
+
+                    self.assertTrue(observed_r0)
+                    # Valid 2.6 m seed must NOT be projected to stale 2.75 m.
+                    self.assertAlmostEqual(observed_r0[0], 2.6, places=12)
+                    for r0_val in observed_r0:
+                        self.assertGreaterEqual(r0_val, 2.6)
+                        self.assertLessEqual(r0_val, 3.0)
+
+                    payload = json.loads((out / "results.json").read_text(encoding="utf-8"))
+                    self.assertEqual(payload["WINDING_SURFACE_FREE_DOF_COUNT"], want_free_count)
+                    self.assertTrue(payload["WINDING_SURFACE_FREE_R0"])
+                    self.assertTrue(payload["WINDING_SURFACE_FREE_MINOR"])
+                    self.assertTrue(payload["WINDING_SURFACE_SHAPE_DOF_ENABLED"])
+                    self.assertTrue(payload["RESUME_PACKET_WRITTEN"])
+                    if want_superseded:
+                        self.assertIn("rc(0,0)", payload["WINDING_SURFACE_SUPERSEDED_BOUNDS"])
+                    else:
+                        self.assertEqual(payload["WINDING_SURFACE_SUPERSEDED_BOUNDS"], {})
+
+                    exported = simsopt_load(str(out / "biot_savart_opt.json"))
+                    self.assertFalse(np.any(np.isnan(exported.lower_bounds)))
+                    self.assertFalse(np.any(np.isnan(exported.upper_bounds)))
+                    _, exp_banana = stage2_objectives._partition_loaded_coils(
+                        exported, out / "biot_savart_opt.json"
+                    )
+                    exp_surf = stage2_objectives._resolve_master_cws_curve(
+                        exp_banana[0].curve
+                    ).surf
+                    names = list(exp_surf.local_full_dof_names)
+                    lo = exp_surf.local_full_lower_bounds
+                    hi = exp_surf.local_full_upper_bounds
+                    self.assertEqual(
+                        (lo[names.index("rc(0,0)")], hi[names.index("rc(0,0)")]),
+                        (2.6, 3.0),
+                    )
+                    if want_superseded:
+                        # Tighter valid restriction [0.80, 1.50] must be retained.
+                        self.assertEqual(
+                            (lo[names.index("rc(1,0)")], hi[names.index("rc(1,0)")]),
+                            (0.80, 1.50),
+                        )
+                        self.assertEqual(
+                            (lo[names.index("zs(1,0)")], hi[names.index("zs(1,0)")]),
+                            (0.80, 1.50),
+                        )
+
+                    # Native single-stage reader must accept the exported resume packet.
+                    pkt_dir = out / "resume_packet"
+                    pkt = handoff.load_resume_packet(
+                        pkt_dir / "biot_savart_opt.json",
+                        pkt_dir / "stage2_boozer_surface.json",
+                        allow_off_spec=True,
+                        device=device,
+                    )
+                    ss_args = run_single_stage.build_parser().parse_args(
+                        [
+                            "--resume-bs-path",
+                            str(pkt_dir / "biot_savart_opt.json"),
+                            "--resume-surface-path",
+                            str(pkt_dir / "stage2_boozer_surface.json"),
+                            "--equilibrium-path",
+                            str(WOUT),
+                            "--device-spec",
+                            str(spec),
+                            "--allow-off-spec",
+                            "--winding-surface-free-r0",
+                            "--winding-surface-free-minor",
+                            "--output-root",
+                            str(out / "ss_check"),
+                        ]
+                    )
+                    ss_settings = single_stage_objectives.single_stage_settings_from_args(
+                        ss_args, pkt, None, device=device
+                    )
+                    fake_eval = SimpleNamespace(
+                        report=single_stage_objectives.SurfaceSolveReport(
+                            True, 1, 1e-12, False, 0, 0, {}
+                        )
+                    )
+                    with (
+                        mock.patch.object(
+                            single_stage_objectives.SingleStageProblem,
+                            "_evaluate",
+                            return_value=fake_eval,
+                        ),
+                        mock.patch.object(
+                            single_stage_objectives.SingleStageProblem,
+                            "_set_qs_seed_scale",
+                            return_value=None,
+                        ),
+                    ):
+                        ss_prob = single_stage_objectives.build_single_stage_problem(
+                            pkt, WOUT, ss_settings
+                        )
+                    self.assertGreater(len(ss_prob.dof_names), 0)
+
+                    # Reloading the exported Stage-2 field must preserve freedoms with zero superseded bounds.
+                    reload_out = out / "reload"
+                    self.assertEqual(
+                        run_stage2.main(
+                            _base_argv(
+                                spec,
+                                reload_out,
+                                "--filament-only",
+                                "--stage2-bs-path",
+                                str(out / "biot_savart_opt.json"),
+                                "--init-only",
+                            )
+                        ),
+                        0,
+                    )
+                    reload_res = json.loads(
+                        (reload_out / "results.json").read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(
+                        reload_res["WINDING_SURFACE_FREE_DOF_COUNT"], want_free_count
+                    )
+                    self.assertEqual(reload_res["WINDING_SURFACE_SUPERSEDED_BOUNDS"], {})
+
+    def test_inherited_winding_bounds_rejects_inconsistent_invalid_and_bad_export(self):
+        """Reject inverted/disjoint bounds, out-of-spec free/fixed seeds, and invalid exports."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root, "reject_spec.json")
+            base_prob, _ = _problem(
+                self.parser,
+                spec,
+                root / "base",
+                "--filament-only",
+                "--init-only",
+                "--winding-surface-free-mpol",
+                "1",
+                "--winding-surface-free-ntor",
+                "1",
+                "--winding-surface-free-r0",
+                "--winding-surface-free-minor",
+            )
+
+            def write_mutated(tag, mutate):
+                bs_copy = root / f"{tag}_seed.json"
+                base_prob.biot_savart.save(str(bs_copy))
+                loaded = simsopt_load(str(bs_copy))
+                _, ban = stage2_objectives._partition_loaded_coils(loaded, bs_copy)
+                surf = stage2_objectives._resolve_master_cws_curve(ban[0].curve).surf
+                mutate(surf)
+                loaded.save(str(bs_copy))
+                return bs_copy
+
+            bad_cases = [
+                (
+                    "inverted",
+                    lambda s: (s.set_lower_bound("rc(0,0)", 2.9), s.set_upper_bound("rc(0,0)", 2.7)),
+                    "inconsistent bounds",
+                    [],
+                ),
+                (
+                    "disjoint",
+                    lambda s: (s.set_lower_bound("rc(0,0)", 3.2), s.set_upper_bound("rc(0,0)", 3.5)),
+                    "do not intersect DeviceSpec",
+                    [],
+                ),
+                (
+                    "out_of_spec_free",
+                    lambda s: s.set_rc(0, 0, 3.15),
+                    "outside DeviceSpec bounds",
+                    [],
+                ),
+                (
+                    "out_of_spec_explicit",
+                    lambda s: s.set_rc(0, 0, 3.15),
+                    "outside DeviceSpec bounds",
+                    ["--winding-surface-free-r0"],
+                ),
+                (
+                    "invalid_fixed",
+                    lambda s: (s.fix("rc(0,0)"), s.set_rc(0, 0, 3.15)),
+                    "fixed winding surface DOF.*outside DeviceSpec",
+                    [],
+                ),
+                (
+                    "non_size_outside_bounds",
+                    lambda s: (
+                        s.set("rc(0,1)", 0.05),
+                        s.set_lower_bound("rc(0,1)", -0.01),
+                        s.set_upper_bound("rc(0,1)", 0.01),
+                    ),
+                    "outside its stored bounds",
+                    [],
+                ),
+            ]
+            for tag, mutate, pattern, extra in bad_cases:
+                with self.subTest(case=tag):
+                    seed_path = write_mutated(tag, mutate)
+                    with self.assertRaisesRegex(ValueError, pattern):
+                        run_stage2.main(
+                            _base_argv(
+                                spec,
+                                root / f"out_{tag}",
+                                "--filament-only",
+                                "--stage2-bs-path",
+                                str(seed_path),
+                                "--init-only",
+                                *extra,
+                            )
+                        )
+
+            # Revalidation on export must block writing out-of-spec winding geometry.
+            export_prob, _ = _problem(
+                self.parser,
+                spec,
+                root / "export_check",
+                "--filament-only",
+                "--init-only",
+                "--winding-surface-free-r0",
+            )
+            export_prob.winding_surface.set_rc(0, 0, 3.25)
+            with self.assertRaisesRegex(ValueError, "exported Stage-2.*outside DeviceSpec"):
+                export_prob.validate_export_winding_bounds()
+
+    def test_stage2_alm_single_hardware_scan_and_no_unused_smooth(self):
+        """Stage-2 ALM raw evaluation runs one per-group clearance scan and zero smooth calls."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root, "scan_spec.json")
+            cloud_path = root / "cloud.json"
+            cloud_payload = {
+                "schema_version": 1,
+                "frame": "machine_metres_zup",
+                "units": "m",
+                "spacing_m": 0.05,
+                "recommended_min_distance_m": math.hypot(0.2, 0.1) + 0.05,
+                "provenance": {},
+                "groups": [{"label": "panel", "points": [[2.8, 0.0, 0.9]]}],
+            }
+            cloud_path.write_text(json.dumps(cloud_payload), encoding="utf-8")
+            problem, _ = _problem(
+                self.parser,
+                spec,
+                root / "out",
+                "--filament-only",
+                "--init-only",
+                "--hardware-keepout-backend",
+                "point_cloud",
+                "--hardware-keepout-json",
+                str(cloud_path),
+            )
+            hw = problem._hardware_term
+            self.assertIsNotNone(hw)
+            orig_scan = keepout._point_cloud_shortest_distances
+            calls = [0]
+
+            def counted(*args, **kwargs):
+                calls[0] += 1
+                return orig_scan(*args, **kwargs)
+
+            with (
+                mock.patch.object(
+                    keepout, "_point_cloud_shortest_distances", side_effect=counted
+                ),
+                mock.patch.object(
+                    hw,
+                    "_smooth_row_value",
+                    side_effect=AssertionError("Stage 2 ALM must not compute unused smooth row"),
+                ),
+            ):
+                ev = problem.evaluate_alm_raw(problem.x.copy())
+            self.assertEqual(calls[0], 1)
+            self.assertIn("hardware_keepout", ev.row_names)
+            self.assertIn("hardware_keepout_proxy_min_clearance_by_group_m", ev.diagnostics)
 
 
 if __name__ == "__main__":

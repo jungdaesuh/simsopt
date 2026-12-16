@@ -565,6 +565,185 @@ def _load_plasma_surface(path, *, expected_nfp: int):
     return surface
 
 
+_WINDING_SIZE_MODES = ("rc(0,0)", "rc(1,0)", "zs(1,0)")
+
+
+def _device_winding_size_bounds(
+    device: constraint_table.DeviceSpec,
+) -> dict[str, tuple[float, float]]:
+    major = (
+        float(device.winding_surface_major_radius_min_m),
+        float(device.winding_surface_major_radius_max_m),
+    )
+    minor = (
+        float(device.winding_minor_radius_min_m),
+        float(device.winding_minor_radius_max_m),
+    )
+    return {
+        "rc(0,0)": major,
+        "rc(1,0)": minor,
+        "zs(1,0)": minor,
+    }
+
+
+def _winding_mode_indices(name: str) -> tuple[int, int] | None:
+    if "(" not in name or ")" not in name:
+        return None
+    body = name[name.index("(") + 1 : name.index(")")]
+    parts = body.split(",")
+    if len(parts) != 2:
+        return None
+    try:
+        return int(parts[0]), int(parts[1])
+    except ValueError:
+        return None
+
+
+def _actual_winding_free_dof_names(surf_coils: SurfaceRZFourier) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name in surf_coils.local_full_dof_names
+        if not surf_coils.is_fixed(name)
+    )
+
+
+def _checked_bound_pair(name: str, lo: float, hi: float, *, context: str) -> tuple[float, float]:
+    lo_f = float(lo)
+    hi_f = float(hi)
+    if math.isnan(lo_f) or math.isnan(hi_f):
+        raise ValueError(f"{context} DOF {name!r} has NaN bounds [{lo_f!r}, {hi_f!r}]")
+    if lo_f > hi_f:
+        raise ValueError(
+            f"{context} DOF {name!r} has inconsistent bounds [{lo_f}, {hi_f}]"
+        )
+    return lo_f, hi_f
+
+
+def _validate_winding_size_geometry(
+    surf_coils: SurfaceRZFourier,
+    device: constraint_table.DeviceSpec,
+    *,
+    context: str,
+    require_free_bounds: bool = True,
+) -> None:
+    """Ensure all winding-surface size modes satisfy the DeviceSpec corridor."""
+    available = tuple(surf_coils.local_full_dof_names)
+    lowers = np.asarray(surf_coils.local_full_lower_bounds, dtype=float)
+    uppers = np.asarray(surf_coils.local_full_upper_bounds, dtype=float)
+    size_bounds = _device_winding_size_bounds(device)
+    for name in _WINDING_SIZE_MODES:
+        if name not in available:
+            continue
+        idx = available.index(name)
+        value = _real_value(f"{context} winding surface DOF {name!r}", surf_coils.get(name))
+        dev_lo, dev_hi = size_bounds[name]
+        is_fixed = bool(surf_coils.is_fixed(name))
+        if not (dev_lo <= value <= dev_hi):
+            kind = "fixed" if is_fixed else "free"
+            raise ValueError(
+                f"{context} {kind} winding surface DOF {name!r}={value} m is outside "
+                f"DeviceSpec bounds [{dev_lo}, {dev_hi}] m"
+            )
+        if require_free_bounds and not is_fixed:
+            lo, hi = _checked_bound_pair(name, lowers[idx], uppers[idx], context=context)
+            if not (math.isfinite(lo) and math.isfinite(hi)):
+                raise ValueError(
+                    f"{context} free winding surface DOF {name!r} must have finite "
+                    f"bounds within DeviceSpec [{dev_lo}, {dev_hi}] m; got [{lo}, {hi}]"
+                )
+            if lo < dev_lo or hi > dev_hi:
+                raise ValueError(
+                    f"{context} free winding surface DOF {name!r} bounds [{lo}, {hi}] m "
+                    f"exceed DeviceSpec bounds [{dev_lo}, {dev_hi}] m"
+                )
+            if not (lo <= value <= hi):
+                raise ValueError(
+                    f"{context} free winding surface DOF {name!r}={value} m is outside "
+                    f"its bounds [{lo}, {hi}] m"
+                )
+
+
+def _reconcile_inherited_winding_surface_bounds(
+    surf_coils: SurfaceRZFourier,
+    device: constraint_table.DeviceSpec,
+) -> tuple[tuple[str, ...], dict[str, dict[str, object]]]:
+    """Apply the DeviceSpec contract to inherited winding DOFs without altering the mask.
+
+    Retains legitimate tighter stored bounds that contain the saved seed value,
+    explicitly supersedes stale stored bound sides that exclude a DeviceSpec-valid
+    saved seed (avoiding silent projection of the seed), and rejects inverted or
+    disjoint intervals, out-of-spec fixed or free geometry, and non-size free DOFs
+    outside their stored bounds.
+    """
+    available = tuple(surf_coils.local_full_dof_names)
+    lowers = np.asarray(surf_coils.local_full_lower_bounds, dtype=float)
+    uppers = np.asarray(surf_coils.local_full_upper_bounds, dtype=float)
+    size_bounds = _device_winding_size_bounds(device)
+    superseded: dict[str, dict[str, object]] = {}
+
+    for idx, name in enumerate(available):
+        is_fixed = bool(surf_coils.is_fixed(name))
+        if not is_fixed:
+            value = _real_value(
+                f"loaded Stage-2 winding surface DOF {name!r}", surf_coils.get(name)
+            )
+            old_lo, old_hi = _checked_bound_pair(
+                name, lowers[idx], uppers[idx], context="loaded Stage-2 winding surface"
+            )
+            if name not in size_bounds:
+                if not (old_lo <= value <= old_hi):
+                    raise ValueError(
+                        f"loaded Stage-2 winding surface DOF {name!r}={value} is outside "
+                        f"its stored bounds [{old_lo}, {old_hi}]"
+                    )
+                continue
+            dev_lo, dev_hi = size_bounds[name]
+            if not (dev_lo <= value <= dev_hi):
+                raise ValueError(
+                    f"loaded Stage-2 free winding surface DOF {name!r}={value} m is outside "
+                    f"DeviceSpec bounds [{dev_lo}, {dev_hi}] m"
+                )
+            inter_lo = max(old_lo, dev_lo)
+            inter_hi = min(old_hi, dev_hi)
+            if inter_lo > inter_hi:
+                raise ValueError(
+                    f"loaded Stage-2 winding surface DOF {name!r} stored bounds "
+                    f"[{old_lo}, {old_hi}] m do not intersect DeviceSpec bounds "
+                    f"[{dev_lo}, {dev_hi}] m"
+                )
+            new_lo, new_hi = inter_lo, inter_hi
+            if value < old_lo or value > old_hi:
+                if value < new_lo:
+                    new_lo = dev_lo
+                if value > new_hi:
+                    new_hi = dev_hi
+                superseded[name] = {
+                    "value_m": float(value),
+                    "stored_bounds_m": [
+                        None if not math.isfinite(old_lo) else float(old_lo),
+                        None if not math.isfinite(old_hi) else float(old_hi),
+                    ],
+                    "applied_bounds_m": [float(new_lo), float(new_hi)],
+                }
+            surf_coils.set_lower_bound(name, float(new_lo))
+            surf_coils.set_upper_bound(name, float(new_hi))
+        elif name in size_bounds:
+            value = _real_value(
+                f"loaded Stage-2 fixed winding surface DOF {name!r}", surf_coils.get(name)
+            )
+            dev_lo, dev_hi = size_bounds[name]
+            if not (dev_lo <= value <= dev_hi):
+                raise ValueError(
+                    f"loaded Stage-2 fixed winding surface DOF {name!r}={value} m is outside "
+                    f"DeviceSpec bounds [{dev_lo}, {dev_hi}] m"
+                )
+
+    _validate_winding_size_geometry(
+        surf_coils, device, context="loaded Stage-2 seed", require_free_bounds=True
+    )
+    return _actual_winding_free_dof_names(surf_coils), superseded
+
+
 def _configure_winding_surface_shape_dofs(
     surf_coils: SurfaceRZFourier,
     *,
@@ -579,27 +758,19 @@ def _configure_winding_surface_shape_dofs(
     free_ntor = _int_value("free_ntor", free_ntor, 0, 16)
     free_r0 = _bool_value("free_r0", free_r0)
     free_minor = _bool_value("free_minor", free_minor)
+    size_bounds = _device_winding_size_bounds(device)
     requested_size_bounds = []
     if free_r0:
-        requested_size_bounds.append(
-            (
-                "rc(0,0)",
-                (
-                    float(device.winding_surface_major_radius_min_m),
-                    float(device.winding_surface_major_radius_max_m),
-                ),
-            )
-        )
+        requested_size_bounds.append(("rc(0,0)", size_bounds["rc(0,0)"]))
     if free_minor:
-        minor_bounds = (
-            float(device.winding_minor_radius_min_m),
-            float(device.winding_minor_radius_max_m),
-        )
-        requested_size_bounds.append(("rc(1,0)", minor_bounds))
-        requested_size_bounds.append(("zs(1,0)", minor_bounds))
+        requested_size_bounds.append(("rc(1,0)", size_bounds["rc(1,0)"]))
+        requested_size_bounds.append(("zs(1,0)", size_bounds["zs(1,0)"]))
     requested_size_names = frozenset(name for name, _ in requested_size_bounds)
     surf_coils.fix_all()
     available_names = tuple(surf_coils.local_full_dof_names)
+    for name, _ in requested_size_bounds:
+        if name not in available_names:
+            raise ValueError(f"winding surface has no {name} DOF")
     if free_mpol > 0 or free_ntor > 0:
         if free_mpol > int(surf_coils.mpol):
             raise ValueError(
@@ -616,18 +787,14 @@ def _configure_winding_surface_shape_dofs(
             nmax=free_ntor,
             fixed=False,
         )
-        for name in ("rc(0,0)", "rc(1,0)", "zs(1,0)"):
+        for name in _WINDING_SIZE_MODES:
             if name in available_names and name not in requested_size_names:
                 surf_coils.fix(name)
     for name, (lower, upper) in requested_size_bounds:
         surf_coils.unfix(name)
         surf_coils.set_lower_bound(name, lower)
         surf_coils.set_upper_bound(name, upper)
-    return tuple(
-        name
-        for name in available_names
-        if not surf_coils.is_fixed(name)
-    )
+    return _actual_winding_free_dof_names(surf_coils)
 
 
 def _build_tf_coils(
@@ -1386,6 +1553,7 @@ class Stage2Problem:
         self._winding_surface = (
             self._reference_surfaces.coil_winding_surface
         )
+        self._winding_surface_superseded_bounds: dict[str, dict[str, object]] = {}
         self._winding_surface_free_dof_names = (
             _configure_winding_surface_shape_dofs(
                 self._winding_surface,
@@ -1530,19 +1698,35 @@ class Stage2Problem:
             self._objective_curves = tuple(
                 coil.curve for coil in self._banana_coils
             )
-        self._winding_surface_free_dof_names = ()
-        if bool(settings.winding_surface_free_r0) or bool(
-            settings.winding_surface_free_minor
+        self._winding_surface_superseded_bounds = {}
+        if (
+            bool(settings.winding_surface_free_r0)
+            or bool(settings.winding_surface_free_minor)
+            or int(settings.winding_surface_free_mpol) > 0
+            or int(settings.winding_surface_free_ntor) > 0
         ):
             self._winding_surface_free_dof_names = (
                 _configure_winding_surface_shape_dofs(
                     self._winding_surface,
-                    free_mpol=0,
-                    free_ntor=0,
+                    free_mpol=int(settings.winding_surface_free_mpol),
+                    free_ntor=int(settings.winding_surface_free_ntor),
                     free_r0=bool(settings.winding_surface_free_r0),
                     free_minor=bool(settings.winding_surface_free_minor),
                     device=self._device,
                 )
+            )
+            _validate_winding_size_geometry(
+                self._winding_surface,
+                self._device,
+                context="loaded Stage-2 seed",
+                require_free_bounds=True,
+            )
+        else:
+            (
+                self._winding_surface_free_dof_names,
+                self._winding_surface_superseded_bounds,
+            ) = _reconcile_inherited_winding_surface_bounds(
+                self._winding_surface, self._device
             )
         self._initial_banana_current_A = float(
             self._banana_current_optimizable.get_value()
@@ -2279,7 +2463,7 @@ class Stage2Problem:
 
         if hardware_hinge is not None:
             # A squared hinge loses negative slack and can mask small breaches.
-            _, shortfall = self._hardware_term.row_values()
+            shortfall = self._hardware_term.hard_row_value()
             put("hardware_keepout", *hardware_hinge, shortfall, shortfall)
 
         current_abs, current_sign = _current_magnitude_and_cotangent(
@@ -2355,17 +2539,66 @@ class Stage2Problem:
             self._checked_x(x), dtype=float, copy=True
         )
 
+    def validate_export_winding_bounds(self) -> None:
+        """Revalidate winding-surface size modes and free bounds before export."""
+        _validate_winding_size_geometry(
+            self._winding_surface,
+            self._device,
+            context="exported Stage-2 winding surface",
+            require_free_bounds=True,
+        )
+
+    @property
+    def winding_surface_superseded_bounds(self) -> Mapping[str, Mapping[str, object]]:
+        return dict(self._winding_surface_superseded_bounds)
+
+    @property
+    def actual_winding_surface_free_r0(self) -> bool:
+        return "rc(0,0)" in self._winding_surface_free_dof_names
+
+    @property
+    def actual_winding_surface_free_minor(self) -> bool:
+        return any(
+            name in self._winding_surface_free_dof_names
+            for name in ("rc(1,0)", "zs(1,0)")
+        )
+
+    @property
+    def actual_winding_surface_free_mpol(self) -> int:
+        actual = 0
+        for name in self._winding_surface_free_dof_names:
+            if name in _WINDING_SIZE_MODES:
+                continue
+            indices = _winding_mode_indices(name)
+            if indices is not None:
+                actual = max(actual, int(indices[0]))
+        return max(actual, int(self._settings.winding_surface_free_mpol))
+
+    @property
+    def actual_winding_surface_free_ntor(self) -> int:
+        actual = 0
+        for name in self._winding_surface_free_dof_names:
+            if name in _WINDING_SIZE_MODES:
+                continue
+            indices = _winding_mode_indices(name)
+            if indices is not None:
+                actual = max(actual, abs(int(indices[1])))
+        return max(actual, int(self._settings.winding_surface_free_ntor))
+
     def _alm_base_bounds(self):
         lower = np.asarray(self._biot_savart.lower_bounds, dtype=float)
         upper = np.asarray(self._biot_savart.upper_bounds, dtype=float)
         if lower.size != len(self._dof_names) or upper.size != len(self._dof_names):
             return None
         pairs = []
-        for lo, hi in zip(lower, upper):
+        for name, lo, hi in zip(self._dof_names, lower, upper):
+            lo_f, hi_f = _checked_bound_pair(
+                name, float(lo), float(hi), context="Stage-2 ALM"
+            )
             pairs.append(
                 (
-                    None if not math.isfinite(float(lo)) else float(lo),
-                    None if not math.isfinite(float(hi)) else float(hi),
+                    None if not math.isfinite(lo_f) else lo_f,
+                    None if not math.isfinite(hi_f) else hi_f,
                 )
             )
         return tuple(pairs)
@@ -2409,11 +2642,14 @@ class Stage2Problem:
                     lower[match] = max(float(lower[match]), -limit)
                     upper[match] = min(float(upper[match]), 0.0)
         bounds = []
-        for lo, hi in zip(lower, upper):
+        for name, lo, hi in zip(self._dof_names, lower, upper):
+            lo_f, hi_f = _checked_bound_pair(
+                name, float(lo), float(hi), context="Stage-2 penalty"
+            )
             bounds.append(
                 (
-                    None if not math.isfinite(float(lo)) else float(lo),
-                    None if not math.isfinite(float(hi)) else float(hi),
+                    None if not math.isfinite(lo_f) else lo_f,
+                    None if not math.isfinite(hi_f) else hi_f,
                 )
             )
         return bounds

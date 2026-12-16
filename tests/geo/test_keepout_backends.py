@@ -2991,6 +2991,151 @@ class TestValidInputExtras(unittest.TestCase):
             with self.assertRaises(ValueError):
                 keepout.load_keepout(_config(manifest, backend="sdf"), device=_spec())
 
+    def test_sdf_screened_scan_matches_unscreened_including_positive_and_clear_cells(self):
+        """Exact parity vs unscreened scan on positive-margin, clear-slack, and patched grids."""
+        # Test three constant-grid values against a 2 mm margin / 4 mm threshold:
+        # 0.3 mm (positive yet violated), 8 mm (clear beyond threshold), 12 mm (farther clear).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = _spec(
+                hardware_keepout_safety_margin_m=0.002,
+                channel_width_binormal_m=0.04,
+                channel_depth_normal_m=0.04,
+            )
+            curve = CurveXYZFourier(16, 1)
+            curve.set("xc(0)", 3.0)
+            curve.set("xc(1)", 0.25)
+            curve.set("zs(1)", 0.25)
+            for label, fill_val, expected_shortfall in (
+                ("pos_violated", 0.0003, (0.002 - 0.0003) / 0.002),
+                ("clear_8mm", 0.008, (0.002 - 0.008) / 0.002),
+                ("clear_12mm", 0.012, (0.002 - 0.012) / 0.002),
+            ):
+                with self.subTest(case=label):
+                    sub = root / label
+                    sub.mkdir()
+                    grid = np.full((12, 12, 12), fill_val, dtype=np.float64)
+                    data_path = sub / "hardware_sdf.npz"
+                    np.savez(data_path, g=grid)
+                    manifest = {
+                        "schema_version": 1,
+                        "kind": "hardware_sdf",
+                        "frame": "machine_metres_zup",
+                        "units": "m",
+                        "data_file": "hardware_sdf.npz",
+                        "data_sha256": schema.sha256_file(data_path),
+                        "safety_margin_m": 0.001,
+                        "effective_margin_m": 0.002,
+                        "narrow_band_m": 0.035,
+                        "error_budget_m": {
+                            "e_sweep_sample_m": 0.001,
+                            "e_grid_m": 0.0,
+                            "e_sign_m": 0.0,
+                            "e_mesh_m": 0.0,
+                            "e_oracle_mapping_m": 0.0,
+                            "e_total_m": 0.001,
+                        },
+                        "static_hardware_keys": ["g"],
+                        "groups": [
+                            {
+                                "label": "g",
+                                "field_key": "g",
+                                "origin_m": [2.5, -0.5, -0.5],
+                                "spacing_m": 0.1,
+                                "shape": [12, 12, 12],
+                                "sign_method": "analytic_signed_distance",
+                            }
+                        ],
+                    }
+                    manifest_path = sub / "hardware_sdf.json"
+                    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                    loaded = keepout.load_keepout(
+                        _config(manifest_path, backend="sdf"), device=device
+                    )
+                    term = keepout.build_keepout_term(
+                        loaded,
+                        [curve],
+                        half_w=0.02,
+                        half_d=0.02,
+                        winding_r0=lambda: 3.0,
+                    )
+                    fast_min = term.per_group_proxy_min_clearance_m()["g"]
+                    samples = [term._station_samples(i) for i in range(len(term.curves))]
+                    unscreened = keepout._sdf_group_min_distances(
+                        term.curves,
+                        term.live_winding_r0(),
+                        [t["numpy_fields"] for t in term.group_fields],
+                        [t["band"] for t in term.group_fields],
+                        term.half_w,
+                        term.half_d,
+                        samples,
+                    )
+                    self.assertEqual(fast_min, float(unscreened[0]))
+                    self.assertAlmostEqual(fast_min, fill_val, places=12)
+                    with mock.patch.object(
+                        term,
+                        "_smooth_row_value",
+                        side_effect=AssertionError("hard_row_value must not invoke smooth row"),
+                    ):
+                        hard = term.hard_row_value()
+                    self.assertAlmostEqual(hard, expected_shortfall, places=12)
+                    self.assertEqual(hard, term.row_values()[1])
+
+    def test_per_group_clearance_cache_and_invalidation(self):
+        """Cached per-group scans reuse one pass per state and invalidate on DOF or patch."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pc_path = _point_cloud(root)
+            sdf_path = _sdf_export(root)
+            loaded_pc = keepout.load_keepout(_config(pc_path), device=_spec())
+            loaded_sdf = keepout.load_keepout(_config(sdf_path, backend="sdf"), device=_spec())
+            pc_term = keepout.build_keepout_term(
+                loaded_pc, [self.curve], half_w=HALF_W, half_d=HALF_D, winding_r0=lambda: 3.0
+            )
+            sdf_term = keepout.build_keepout_term(
+                loaded_sdf, [self.curve], half_w=HALF_W, half_d=HALF_D, winding_r0=lambda: 3.0
+            )
+            vessel_term = keepout.build_vessel_band_term(
+                [self.curve],
+                half_w=HALF_W,
+                half_d=HALF_D,
+                minimum_clearance_m=0.05,
+                winding_r0=lambda: 3.0,
+                vessel_r0=3.0,
+                vessel_minor_radius=0.5,
+            )
+            for label, term, fn_name in (
+                ("point_cloud", pc_term, "_point_cloud_shortest_distances"),
+                ("sdf", sdf_term, "_sdf_group_min_distances"),
+                ("vessel", vessel_term, "_vessel_group_min_distances"),
+            ):
+                with self.subTest(kind=label):
+                    orig = getattr(keepout, fn_name)
+                    calls = [0]
+
+                    def counted(*args, _orig=orig, _calls=calls, **kwargs):
+                        _calls[0] += 1
+                        return _orig(*args, **kwargs)
+
+                    with mock.patch.object(keepout, fn_name, side_effect=counted):
+                        h1 = term.hard_row_value()
+                        d1 = term.per_group_proxy_min_clearance_m()
+                        p1 = term.proxy_min_clearance_m()
+                        r1 = term.row_values()
+                        a1 = term.alm_row()
+                        self.assertEqual(calls[0], 1)
+                        self.assertEqual(h1, r1[1])
+                        self.assertEqual(h1, a1[2])
+                        self.assertEqual(p1, min(d1.values()))
+                        # Mutating a curve DOF must invalidate the cache.
+                        x0 = self.curve.x.copy()
+                        try:
+                            self.curve.x = x0 + 1.0e-3
+                            _ = term.per_group_proxy_min_clearance_m()
+                            self.assertEqual(calls[0], 2)
+                        finally:
+                            self.curve.x = x0
+
 
 if __name__ == "__main__":
     unittest.main()
