@@ -1,4 +1,5 @@
 import numpy as np
+from scipy import constants
 
 import simsoptpp as sopp
 from .._core.optimizable import Optimizable
@@ -10,8 +11,179 @@ from ..objectives.utilities import forward_backward
 
 __all__ = ['Area', 'Volume', 'ToroidalFlux', 'PrincipalCurvature',
            'QfmResidual', 'boozer_surface_residual', 'Iotas',
-           'MajorRadius', 'NonQuasiSymmetricRatio', 'BoozerResidual',
+           'MajorRadius', 'VolumeBoozer', 'MinorRadius', 'NonQuasiSymmetricRatio', 'BoozerResidual',
            'AspectRatio']
+
+
+def _boozer_residual_dJ_by_dB(r, r_dB, sqrt_num_components):
+    """Partial derivative of J = 0.5 |r / sqrt(n)|^2 with respect to B at each quadrature point.
+
+    Args:
+        r: residual vector of length n.
+        r_dB: derivative of each residual component with respect to the B at its point, shape (n, 3).
+        sqrt_num_components: square root of n.
+
+    Returns:
+        Array of shape (n/3, 3).
+    """
+    scaled_r = r / sqrt_num_components
+    scaled_r_dB = r_dB / sqrt_num_components
+    return np.sum((scaled_r[:, None] * scaled_r_dB).reshape((-1, 3, 3)), axis=1)
+
+
+def _boozer_residual_inputs(surface, iota, G, biotsavart):
+    """Evaluate B on the surface quadrature points and the pieces of the Boozer residual.
+
+    If G is None, G is taken from Ampere's law, G = mu0 * sum |I|, and the
+    caller treats it as fixed.
+    """
+    user_provided_G = G is not None
+    if not user_provided_G:
+        G = 2. * np.pi * np.sum(np.abs([c.current.get_value() for c in biotsavart.coils])) * (sopp.MU0 / (2 * np.pi))
+
+    x = surface.gamma()
+    xphi = surface.gammadash1()
+    xtheta = surface.gammadash2()
+    nphi = x.shape[0]
+    ntheta = x.shape[1]
+
+    biotsavart.set_points(x.reshape((x.size//3, 3)).copy())
+
+    B = biotsavart.B().reshape((nphi, ntheta, 3))
+    tang = xphi + iota * xtheta
+    B2 = np.sum(B**2, axis=2)
+    return user_provided_G, G, xphi, xtheta, nphi, ntheta, B, tang, B2
+
+
+def _boozer_surface_unweighted_dresidual_dB(G, tang, B):
+    # d/dB [G B - |B|^2 t] = G I - 2 t B^T at each quadrature point.
+    GI = np.eye(3, 3) * G
+    return GI[None, None, :, :] - 2. * tang[:, :, :, None] * B[:, :, None, :]
+
+
+def boozer_lsqgrad_dcoils_vjp(lm, surface, iota, G, biotsavart, weight_inv_modB=True, field_ready=False):
+    r"""
+    Matrix-free vector-Jacobian product :math:`\lambda^T \partial(\nabla_s J)/\partial(\text{coils})`
+    of the gradient of the BoozerLS objective :math:`J = \frac{1}{2n}\|\mathbf r\|^2` with respect to
+    the surface variables :math:`s` = (surface dofs, iota[, G]).
+
+    The adjoint vector is contracted with the surface-coefficient derivatives first, so the work
+    stays in arrays of shape (nphi, ntheta, 3) and (nphi, ntheta, 3, 3); the mixed derivative
+    tensors of shape (n, 3, nsurfdofs) and (n, 3, 3, nsurfdofs) are never formed.
+
+    Args:
+        lm: adjoint vector, of length nsurfdofs + 2 when G is given and nsurfdofs + 1 otherwise.
+        surface: the Boozer surface.
+        iota: rotational transform on the surface.
+        G: Boozer G on the surface, or None to use Ampere's law with fixed currents.
+        biotsavart: the Biot-Savart field.
+        weight_inv_modB: whether the residual is weighted by :math:`1/\|\mathbf B\|`.
+        field_ready: if True, ``biotsavart`` is already evaluated on the surface quadrature points.
+
+    Returns:
+        A :obj:`~simsopt._core.derivative.Derivative` with respect to the coil dofs.
+    """
+    user_provided_G = G is not None
+    if not user_provided_G:
+        G = 2. * np.pi * np.sum(np.abs([c.current.get_value() for c in biotsavart.coils])) * (sopp.MU0 / (2 * np.pi))
+
+    dx_dc = surface.dgamma_by_dcoeff()
+    dxphi_dc = surface.dgammadash1_by_dcoeff()
+    dxtheta_dc = surface.dgammadash2_by_dcoeff()
+    nsurfdofs = dx_dc.shape[-1]
+
+    lm = np.asarray(lm, dtype=float)
+    expected_len = nsurfdofs + (2 if user_provided_G else 1)
+    if lm.ndim != 1 or lm.shape[0] != expected_len:
+        raise ValueError(f"lm must be a 1D array of length {expected_len}, got shape {lm.shape}")
+
+    x = surface.gamma()
+    xphi = surface.gammadash1()
+    xtheta = surface.gammadash2()
+    nphi = x.shape[0]
+    ntheta = x.shape[1]
+    num_points = 3 * nphi * ntheta
+
+    if not field_ready:
+        biotsavart.set_points(x.reshape((x.size // 3, 3)).copy())
+    B = biotsavart.B().reshape((nphi, ntheta, 3))
+    dB_by_dX = biotsavart.dB_by_dX().reshape((nphi, ntheta, 3, 3))
+
+    lm_c = lm[:nsurfdofs]
+    lm_iota = lm[nsurfdofs]
+    lm_G = lm[nsurfdofs + 1] if user_provided_G else 0.
+
+    tang = xphi + iota * xtheta
+    B2 = np.sum(B**2, axis=2)
+    residual = G * B - B2[..., None] * tang
+    dresidual_dB = _boozer_surface_unweighted_dresidual_dB(G, tang, B)
+
+    # Directional derivatives along lm: d(.)/ds lm.
+    dx_lm = dx_dc @ lm_c
+    dtang_lm = dxphi_dc @ lm_c + iota * (dxtheta_dc @ lm_c)
+    dB_lm = np.einsum("ijkl,ijk->ijl", dB_by_dX, dx_lm)
+    dB2_lm = 2. * np.sum(B * dB_lm, axis=2)
+
+    dres_lm = G * dB_lm - dB2_lm[..., None] * tang - B2[..., None] * dtang_lm - (B2[..., None] * xtheta) * lm_iota
+    d2res_lm_dB = -2. * tang[..., :, None] * dB_lm[..., None, :] \
+        - 2. * (dtang_lm + lm_iota * xtheta)[..., :, None] * B[..., None, :]
+    if user_provided_G:
+        dres_lm = dres_lm + B * lm_G
+        d2res_lm_dB = d2res_lm_dB + lm_G * np.eye(3)[None, None, :, :]
+
+    if weight_inv_modB:
+        modB = np.sqrt(B2)
+        w = 1. / modB
+        B2_32 = B2 * modB
+        dw_dB = -B / B2_32[..., None]
+        rtil = w[..., None] * residual
+        drtil_dB = residual[..., :, None] * dw_dB[..., None, :] + dresidual_dB * w[..., None, None]
+        dmodB_lm = 0.5 * dB2_lm / modB
+        dw_lm = -dmodB_lm / B2
+        drtil_lm = dres_lm * w[..., None] + dw_lm[..., None] * residual
+        d2w_lm_dB = -(dB_lm * B2_32[..., None] - 1.5 * dB2_lm[..., None] * modB[..., None] * B) / (B2**3)[..., None]
+        d2rtil_lm_dB = dres_lm[..., :, None] * dw_dB[..., None, :] \
+            + dresidual_dB * dw_lm[..., None, None] \
+            + w[..., None, None] * d2res_lm_dB \
+            + residual[..., :, None] * d2w_lm_dB[..., None, :]
+        rtil_dot_res = np.sum(rtil * residual, axis=2)
+        rtil_dot_tang = np.sum(rtil * tang, axis=2)
+        v3_B_factor = rtil_dot_res[..., None] * dw_dB + w[..., None] * (G * rtil - 2. * rtil_dot_tang[..., None] * B)
+    else:
+        rtil = residual
+        drtil_dB = dresidual_dB
+        drtil_lm = dres_lm
+        d2rtil_lm_dB = d2res_lm_dB
+        rtil_dot_tang = np.sum(rtil * tang, axis=2)
+        v3_B_factor = G * rtil - 2. * rtil_dot_tang[..., None] * B
+
+    # v1 + v2 pairs with dB/dcoils, v3 with d(grad B)/dcoils; the surface dofs enter
+    # grad B only through the point positions, hence the dx_lm factor in v3.
+    inv_num_points = 1. / num_points
+    v1 = np.einsum("ija,ijal->ijl", drtil_lm, drtil_dB) * inv_num_points
+    v2 = np.einsum("ija,ijal->ijl", rtil, d2rtil_lm_dB) * inv_num_points
+    v3 = (dx_lm[..., :, None] * v3_B_factor[..., None, :]) * inv_num_points
+    dres_dcoils = biotsavart.B_and_dB_vjp((v1 + v2).reshape((-1, 3)), v3.reshape((-1, 3, 3)))
+    return dres_dcoils[0] + dres_dcoils[1]
+
+
+def _boozer_lsqgrad_vjp_from_residual_state(lm, biotsavart, r, dr_dB, dr_ds, d2r_dsdB, d2r_dsdgradB, sqrt_num_components):
+    """
+    Dense reference for :func:`boozer_lsqgrad_dcoils_vjp`, built from the full output of
+    :func:`boozer_surface_residual_dB` with ``derivatives=1``. Its memory grows with the
+    number of quadrature points times the number of surface dofs.
+    """
+    r = r / sqrt_num_components
+    dr_dB = dr_dB.reshape((-1, 3, 3)) / sqrt_num_components
+    dr_ds = dr_ds / sqrt_num_components
+    d2r_dsdB = d2r_dsdB / sqrt_num_components
+    d2r_dsdgradB = d2r_dsdgradB / sqrt_num_components
+
+    v1 = np.sum(np.sum(lm[:, None]*dr_ds.T, axis=0).reshape((-1, 3, 1)) * dr_dB, axis=1)
+    v2 = np.sum(r.reshape((-1, 3, 1))*np.sum(lm[None, None, :]*d2r_dsdB, axis=-1).reshape((-1, 3, 3)), axis=1)
+    v3 = np.sum(r.reshape((-1, 3, 1, 1))*np.sum(lm[None, None, None, :]*d2r_dsdgradB, axis=-1).reshape((-1, 3, 3, 3)), axis=1)
+    dres_dcoils = biotsavart.B_and_dB_vjp(v1+v2, v3)
+    return dres_dcoils[0]+dres_dcoils[1]
 
 
 class AspectRatio(Optimizable):
@@ -374,7 +546,7 @@ def boozer_surface_residual(surface, iota, G, biotsavart, derivatives=0, weight_
 
     user_provided_G = G is not None
     if not user_provided_G:
-        G = 2. * np.pi * np.sum([np.abs(c.current.get_value()) for c in biotsavart.coils]) * (4 * np.pi * 10**(-7) / (2 * np.pi))
+        G = 2. * np.pi * np.sum([np.abs(c.current.get_value()) for c in biotsavart.coils]) * (constants.mu_0 / (2 * np.pi))
 
     x = surface.gamma()
     xphi = surface.gammadash1()
@@ -655,18 +827,16 @@ class MajorRadius(Optimizable):
         self._dJ = None
 
     def compute(self):
-        if self.boozer_surface.need_to_run_code:
-            res = self.boozer_surface.res
-            res = self.boozer_surface.run_code(res['iota'], G=res['G'])
-
-        surface = self.surface
-        self._J = surface.major_radius()
+        res = self.boozer_surface.run_code_from_last_solution()
 
         booz_surf = self.boozer_surface
-        iota = booz_surf.res['iota']
-        G = booz_surf.res['G']
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = self.boozer_surface.res['vjp']
+        iota = res['iota']
+        G = res['G']
+        P, L, U = res['PLU']
+        dconstraint_dcoils_vjp = res['vjp']
+
+        surface = self.surface
+        value = surface.major_radius()
 
         # tack on dJ_diota = dJ_dG = 0 to the end of dJ_ds
         dJ_ds = np.zeros(L.shape[0])
@@ -675,7 +845,85 @@ class MajorRadius(Optimizable):
         adj = forward_backward(P, L, U, dJ_ds)
 
         adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        self._J = value
         self._dJ = -1 * adj_times_dg_dcoil
+
+
+class _BoozerSurfaceGeometry(Optimizable):
+    """
+    A geometric quantity of a Boozer surface, with its derivative with respect to the
+    coils through the adjoint of the Boozer solve, like ``MajorRadius``. Subclasses define
+    ``_value_and_surface_gradient()``, which returns the quantity and its derivative with
+    respect to the surface dofs.
+    """
+
+    def __init__(self, boozer_surface):
+        super().__init__(depends_on=[boozer_surface])
+        self.boozer_surface = boozer_surface
+        self.surface = boozer_surface.surface
+        self.recompute_bell()
+
+    def J(self):
+        if self._J is None:
+            self.compute()
+        return self._J
+
+    @derivative_dec
+    def dJ(self):
+        if self._dJ is None:
+            self.compute()
+        return self._dJ
+
+    def recompute_bell(self, parent=None):
+        self._J = None
+        self._dJ = None
+
+    def compute(self):
+        res = self.boozer_surface.run_code_from_last_solution()
+
+        booz_surf = self.boozer_surface
+        iota = res['iota']
+        G = res['G']
+        P, L, U = res['PLU']
+        dconstraint_dcoils_vjp = res['vjp']
+
+        value, dj_ds = self._value_and_surface_gradient()
+
+        # the quantity does not depend on iota or G: their entries of dJ_ds stay zero
+        dJ_ds = np.zeros(L.shape[0])
+        dJ_ds[:dj_ds.size] = dj_ds
+        adj = forward_backward(P, L, U, dJ_ds)
+        dJ_val = -1 * dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        self._J = value
+        self._dJ = dJ_val
+
+
+class VolumeBoozer(_BoozerSurfaceGeometry):
+    r"""
+    Volume enclosed by a Boozer surface, with its derivative with respect to the coils.
+
+    ``Volume(surface)`` depends only on the surface, so its derivative has no coil
+    component. ``VolumeBoozer`` depends on the Boozer surface instead and carries the
+    volume sensitivity to the coils through the adjoint of the Boozer solve.
+
+    Args:
+        boozer_surface: the Boozer surface.
+    """
+
+    def _value_and_surface_gradient(self):
+        return self.surface.volume(), self.surface.dvolume_by_dcoeff()
+
+
+class MinorRadius(_BoozerSurfaceGeometry):
+    r"""
+    Minor radius of a Boozer surface, with its derivative with respect to the coils.
+
+    Args:
+        boozer_surface: the Boozer surface.
+    """
+
+    def _value_and_surface_gradient(self):
+        return self.surface.minor_radius(), self.surface.dminor_radius_by_dcoeff()
 
 
 class NonQuasiSymmetricRatio(Optimizable):
@@ -743,9 +991,7 @@ class NonQuasiSymmetricRatio(Optimizable):
         return self._dJ
 
     def compute(self):
-        if self.boozer_surface.need_to_run_code:
-            res = self.boozer_surface.res
-            res = self.boozer_surface.run_code(res['iota'], G=res['G'])
+        self.boozer_surface.run_code_from_last_solution()
 
         self.biotsavart.set_points(self.surface.gamma().reshape((-1, 3)))
         axis = self.axis
@@ -770,7 +1016,7 @@ class NonQuasiSymmetricRatio(Optimizable):
             B_QS = B_QS[:, None]
 
         B_nonQS = modB - B_QS
-        self._J = np.mean(dS * B_nonQS**2) / np.mean(dS * B_QS**2)
+        value = np.mean(dS * B_nonQS**2) / np.mean(dS * B_QS**2)
 
         booz_surf = self.boozer_surface
         iota = booz_surf.res['iota']
@@ -788,6 +1034,7 @@ class NonQuasiSymmetricRatio(Optimizable):
         adj = forward_backward(P, L, U, dJ_ds)
 
         adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        self._J = value
         self._dJ = dJ_by_dcoils-adj_times_dg_dcoil
 
     def dJ_by_dB(self):
@@ -908,17 +1155,13 @@ class Iotas(Optimizable):
         self._dJ_by_dcoilcurrents = None
 
     def compute(self):
-        if self.boozer_surface.need_to_run_code:
-            res = self.boozer_surface.res
-            res = self.boozer_surface.run_code(res['iota'], G=res['G'])
-
-        self._J = self.boozer_surface.res['iota']
+        res = self.boozer_surface.run_code_from_last_solution()
 
         booz_surf = self.boozer_surface
-        iota = booz_surf.res['iota']
-        G = booz_surf.res['G']
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = self.boozer_surface.res['vjp']
+        iota = res['iota']
+        G = res['G']
+        P, L, U = res['PLU']
+        dconstraint_dcoils_vjp = res['vjp']
 
         dJ_ds = np.zeros(L.shape[0])
         if G is not None:
@@ -931,6 +1174,7 @@ class Iotas(Optimizable):
         adj = forward_backward(P, L, U, dJ_ds)
 
         adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        self._J = iota
         self._dJ = -1.*adj_times_dg_dcoil
 
 
@@ -990,62 +1234,59 @@ class BoozerResidual(Optimizable):
         self._dJ = None
 
     def compute(self):
-        if self.boozer_surface.need_to_run_code:
-            res = self.boozer_surface.res
-            res = self.boozer_surface.run_code(res['iota'], G=res['G'])
+        booz_surf = self.boozer_surface
+        res = booz_surf.run_code_from_last_solution()
 
         self.surface.set_dofs(self.in_surface.get_dofs())
-        self.biotsavart.set_points(self.surface.gamma().reshape((-1, 3)))
 
         nphi = self.surface.quadpoints_phi.size
         ntheta = self.surface.quadpoints_theta.size
-        num_points = 3 * nphi * ntheta
+        sqrt_num_points = np.sqrt(3 * nphi * ntheta)
 
-        # compute J
+        # compute J; one residual evaluation gives J, its B-derivative and its surface Jacobian
         surface = self.surface
-        iota = self.boozer_surface.res['iota']
-        G = self.boozer_surface.res['G']
-        r, J = boozer_surface_residual(surface, iota, G, self.biotsavart, derivatives=1, weight_inv_modB=self.boozer_surface.res['weight_inv_modB'])
-        rtil = np.concatenate((r/np.sqrt(num_points), [np.sqrt(self.constraint_weight)*(self.boozer_surface.label.J()-self.boozer_surface.targetlabel)]))
-        self._J = 0.5*np.sum(rtil**2)
+        iota = res['iota']
+        G = res['G']
+        weight_inv_modB = res['weight_inv_modB']
+        r, r_dB, J = boozer_surface_residual_dB(surface, iota, G, self.biotsavart, derivatives=1,
+                                                weight_inv_modB=weight_inv_modB, include_mixed_derivatives=False)
+        constraint_scale = np.sqrt(self.constraint_weight)
+        rtil = np.concatenate((r/sqrt_num_points, [constraint_scale*(booz_surf.label.J()-booz_surf.targetlabel)]))
+        value = 0.5*np.sum(rtil**2)
 
-        booz_surf = self.boozer_surface
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = booz_surf.res['vjp']
+        P, L, U = res['PLU']
 
-        dJ_by_dB = self.dJ_by_dB()
+        dJ_by_dB = _boozer_residual_dJ_by_dB(r, r_dB, sqrt_num_points)
         dJ_by_dcoils = self.biotsavart.B_vjp(dJ_by_dB)
 
         # dJ_diota, dJ_dG  to the end of dJ_ds are on the end
         dl = np.zeros((J.shape[1],))
-        dlabel_dsurface = self.boozer_surface.label.dJ_by_dsurfacecoefficients()
+        dlabel_dsurface = booz_surf.label.dJ_by_dsurfacecoefficients()
         dl[:dlabel_dsurface.size] = dlabel_dsurface
-        Jtil = np.concatenate((J/np.sqrt(num_points), np.sqrt(self.constraint_weight) * dl[None, :]), axis=0)
+        Jtil = np.concatenate((J/sqrt_num_points, constraint_scale * dl[None, :]), axis=0)
         dJ_ds = Jtil.T@rtil
 
         adj = forward_backward(P, L, U, dJ_ds)
 
-        adj_times_dg_dcoil = dconstraint_dcoils_vjp(adj, booz_surf, iota, G)
+        if res['type'] == 'ls':
+            # The field is already evaluated on this surface's quadrature points.
+            adj_times_dg_dcoil = boozer_lsqgrad_dcoils_vjp(adj, surface, iota, G, self.biotsavart,
+                                                           weight_inv_modB=weight_inv_modB, field_ready=True)
+        else:
+            adj_times_dg_dcoil = res['vjp'](adj, booz_surf, iota, G)
+        self._J = value
         self._dJ = dJ_by_dcoils - adj_times_dg_dcoil
 
     def dJ_by_dB(self):
         """
         Return the partial derivative of the objective with respect to the magnetic field
         """
-
-        surface = self.surface
-        res = self.boozer_surface.res
+        res = self.boozer_surface.run_code_from_last_solution()
+        self.surface.set_dofs(self.in_surface.get_dofs())
         nphi = self.surface.quadpoints_phi.size
         ntheta = self.surface.quadpoints_theta.size
-        num_points = 3 * nphi * ntheta
-        r, r_dB = boozer_surface_residual_dB(surface, self.boozer_surface.res['iota'], self.boozer_surface.res['G'], self.biotsavart, derivatives=0, weight_inv_modB=res['weight_inv_modB'])
-
-        r /= np.sqrt(num_points)
-        r_dB /= np.sqrt(num_points)
-
-        dJ_by_dB = r[:, None]*r_dB
-        dJ_by_dB = np.sum(dJ_by_dB.reshape((-1, 3, 3)), axis=1)
-        return dJ_by_dB
+        r, r_dB = boozer_surface_residual_dB(self.surface, res['iota'], res['G'], self.biotsavart, derivatives=0, weight_inv_modB=res['weight_inv_modB'])
+        return _boozer_residual_dJ_by_dB(r, r_dB, np.sqrt(3 * nphi * ntheta))
 
 
 def boozer_surface_dexactresidual_dcoils_dcurrents_vjp(lm, booz_surf, iota, G):
@@ -1071,17 +1312,33 @@ def boozer_surface_dexactresidual_dcoils_dcurrents_vjp(lm, booz_surf, iota, G):
     # G must be provided here
     assert G is not None
 
-    res, dres_dB = boozer_surface_residual_dB(surface, iota, G, biotsavart)
-    dres_dB = dres_dB.reshape((-1, 3, 3))
+    _, G, _, _, nphi, ntheta, B, tang, _ = _boozer_residual_inputs(surface, iota, G, biotsavart)
+    dres_dB = _boozer_surface_unweighted_dresidual_dB(G, tang, B).reshape((3 * nphi * ntheta, 3))
+    return _boozer_exact_residual_vjp_from_dresidual_dB(lm, biotsavart, booz_surf.label, booz_surf.res["mask"], dres_dB)
 
-    lm_label = lm[-1]
-    lmask = np.zeros(booz_surf.res["mask"].shape)
-    lmask[booz_surf.res["mask"]] = lm[:-1]
+
+def _boozer_exact_residual_vjp_from_dresidual_dB(lm, biotsavart, label, mask, dres_dB):
+    """
+    Contract the BoozerExact adjoint with the residual B-derivative ``dres_dB`` (shape (n, 3))
+    on the masked residual components, and add the label term.
+
+    When ``stellsym=False``, ``lm`` carries an extra trailing entry for the
+    vertical-position constraint ``z(0, 0) = 0``, whose direct coil partial is zero.
+    """
+    dres_dB = dres_dB.reshape((-1, 3, 3))
+    n_masked = int(np.count_nonzero(mask))
+    if len(lm) - n_masked not in (1, 2):
+        raise ValueError(
+            f"Unexpected BoozerExact adjoint length {len(lm)} for {n_masked} masked residuals"
+        )
+    lm_label = lm[n_masked]
+    lmask = np.zeros(mask.shape)
+    lmask[mask] = lm[:n_masked]
     lm_cons = lmask.reshape((-1, 3))
 
     lm_times_dres_dB = np.sum(lm_cons[:, :, None] * dres_dB, axis=1).reshape((-1, 3))
     lm_times_dres_dcoils = biotsavart.B_vjp(lm_times_dres_dB)
-    lm_times_dlabel_dcoils = lm_label*booz_surf.label.dJ(partials=True)(biotsavart, as_derivative=True)
+    lm_times_dlabel_dcoils = lm_label*label.dJ(partials=True)(biotsavart, as_derivative=True)
 
     return lm_times_dres_dcoils+lm_times_dlabel_dcoils
 
@@ -1094,30 +1351,14 @@ def boozer_surface_dlsqgrad_dcoils_vjp(lm, booz_surf, iota, G, weight_inv_modB=T
     lm^T dresidual_dcurrents = lm^T [dr_dsurface]^T[dr_dcurrents] + sum r_i lm^T d2ri_dsdcurrents
 
     G is known for exact boozer surfaces, so if G=None is passed, then that
-    value is used instead.
+    value is used instead. The product is evaluated matrix-free by
+    :func:`boozer_lsqgrad_dcoils_vjp`.
     """
-
-    surface = booz_surf.surface
-    biotsavart = booz_surf.biotsavart
-    nphi = surface.quadpoints_phi.size
-    ntheta = surface.quadpoints_theta.size
-    num_points = 3 * nphi * ntheta
-    # r, dr_dB, J, d2residual_dsurfacedB, d2residual_dsurfacedgradB
-    boozer = boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=1, weight_inv_modB=weight_inv_modB)
-    r = boozer[0]/np.sqrt(num_points)
-    dr_dB = boozer[1].reshape((-1, 3, 3))/np.sqrt(num_points)
-    dr_ds = boozer[2]/np.sqrt(num_points)
-    d2r_dsdB = boozer[3]/np.sqrt(num_points)
-    d2r_dsdgradB = boozer[4]/np.sqrt(num_points)
-
-    v1 = np.sum(np.sum(lm[:, None]*dr_ds.T, axis=0).reshape((-1, 3, 1)) * dr_dB, axis=1)
-    v2 = np.sum(r.reshape((-1, 3, 1))*np.sum(lm[None, None, :]*d2r_dsdB, axis=-1).reshape((-1, 3, 3)), axis=1)
-    v3 = np.sum(r.reshape((-1, 3, 1, 1))*np.sum(lm[None, None, None, :]*d2r_dsdgradB, axis=-1).reshape((-1, 3, 3, 3)), axis=1)
-    dres_dcoils = biotsavart.B_and_dB_vjp(v1+v2, v3)
-    return dres_dcoils[0]+dres_dcoils[1]
+    return boozer_lsqgrad_dcoils_vjp(lm, booz_surf.surface, iota, G, booz_surf.biotsavart,
+                                     weight_inv_modB=weight_inv_modB, field_ready=False)
 
 
-def boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=0, weight_inv_modB=False):
+def boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=0, weight_inv_modB=False, *, include_mixed_derivatives=True):
     """
     For a given surface with points x on it, this function computes the
     differentiated residual
@@ -1126,32 +1367,17 @@ def boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=0, weig
     iota, and G.
     G is known for exact boozer surfaces, so if G=None is passed, then that
     value is used instead.
+
+    With ``derivatives=1`` and ``include_mixed_derivatives=False``, only the residual, its
+    B-derivative and its Jacobian with respect to (surface dofs, iota[, G]) are returned; the
+    mixed second derivatives, whose memory grows with the number of surface dofs, are skipped.
     """
 
-    user_provided_G = G is not None
-    if not user_provided_G:
-        G = 2. * np.pi * np.sum(np.abs([c.current.get_value() for c in biotsavart.coils])) * (4 * np.pi * 10**(-7) / (2 * np.pi))
-
-    x = surface.gamma()
-    xphi = surface.gammadash1()
-    xtheta = surface.gammadash2()
-    nphi = x.shape[0]
-    ntheta = x.shape[1]
-
-    xsemiflat = x.reshape((x.size//3, 3)).copy()
-
-    biotsavart.set_points(xsemiflat)
-
-    B = biotsavart.B().reshape((nphi, ntheta, 3))
-
-    tang = xphi + iota * xtheta
-    residual = G*B - np.sum(B**2, axis=2)[..., None] * tang
-
-    GI = np.eye(3, 3) * G
-    dresidual_dB = GI[None, None, :, :] - 2. * tang[:, :, :, None] * B[:, :, None, :]
+    user_provided_G, G, xphi, xtheta, nphi, ntheta, B, tang, B2 = _boozer_residual_inputs(surface, iota, G, biotsavart)
+    residual = G*B - B2[..., None] * tang
+    dresidual_dB = _boozer_surface_unweighted_dresidual_dB(G, tang, B)
 
     if weight_inv_modB:
-        B2 = np.sum(B**2, axis=2)
         modB = np.sqrt(B2)
         w = 1./modB
         dw_dB = -B/B2[:, :, None]**1.5
@@ -1180,6 +1406,29 @@ def boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=0, weig
         - np.sum(B**2, axis=2)[..., None, None] * dtang_dc
     dresidual_diota = -np.sum(B**2, axis=2)[..., None] * xtheta
 
+    if weight_inv_modB:
+        dB2_dc = 2*np.einsum('ijk,ijkl->ijl', B, dB_dc, optimize=True)
+        dmodB_dc = 0.5*dB2_dc/modB[:, :, None]
+        dw_dc = -dmodB_dc/B2[:, :, None]
+        drtil_dc = dresidual_dc * w[:, :, None, None] + dw_dc[:, :, None, :] * residual[..., None]
+        drtil_diota = w[:, :, None] * dresidual_diota
+    else:
+        drtil_dc = dresidual_dc.copy()
+        drtil_diota = dresidual_diota.copy()
+
+    drtil_dc_flattened = drtil_dc.reshape((nphi*ntheta*3, nsurfdofs))
+    drtil_diota_flattened = drtil_diota.reshape((nphi*ntheta*3, 1))
+    if user_provided_G:
+        dresidual_dG = B
+        drtil_dG = dresidual_dG * w[:, :, None] if weight_inv_modB else dresidual_dG.copy()
+        drtil_dG_flattened = drtil_dG.reshape((nphi*ntheta*3, 1))
+        J = np.concatenate((drtil_dc_flattened, drtil_diota_flattened, drtil_dG_flattened), axis=1)
+    else:
+        J = np.concatenate((drtil_dc_flattened, drtil_diota_flattened), axis=1)
+
+    if derivatives == 1 and not include_mixed_derivatives:
+        return rtil_flattened, drtil_dB_flattened, J
+
     d2residual_dcdB = -2*dB_dc[:, :, None, :, :] * tang[:, :, :, None, None] - 2*B[:, :, None, :, None] * dtang_dc[:, :, :, None, :]
     d2residual_diotadB = -2.*B[:, :, None, :] * xtheta[:, :, :, None]
     d2residual_dcdgradB = -2.*B[:, :, None, None, :, None]*dx_dc[:, :, None, :, None, :]*tang[:, :, :, None, None, None]
@@ -1187,15 +1436,9 @@ def boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=0, weig
     d2residual_dcdgradB[:, :, idx, :, idx, :] += dx_dc * G
 
     if weight_inv_modB:
-        dB2_dc = 2*np.einsum('ijk,ijkl->ijl', B, dB_dc, optimize=True)
-        dmodB_dc = 0.5*dB2_dc/modB[:, :, None]
-        dw_dc = -dmodB_dc/B2[:, :, None]
-
         d2w_dcdB = -(dB_dc * B2[:, :, None, None]**1.5 - 1.5*dB2_dc[:, :, None, :]*modB[:, :, None, None]*B[:, :, :, None])/B2[:, :, None, None]**3
         d2w_dcdgradB = dw_dB[:, :, None, :, None] * dx_dc[:, :, :, None, :]
 
-        drtil_dc = dresidual_dc * w[:, :, None, None] + dw_dc[:, :, None, :] * residual[..., None]
-        drtil_diota = w[:, :, None] * dresidual_diota
         d2rtil_dcdB = dresidual_dc[:, :, :, None, :]*dw_dB[:, :, None, :, None]  \
             + dresidual_dB[:, :, :, :, None]*dw_dc[:, :, None, None, :] \
             + d2residual_dcdB*w[:, :, None, None, None] \
@@ -1203,40 +1446,31 @@ def boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=0, weig
         d2rtil_diotadB = dw_dB[:, :, None, :]*dresidual_diota[:, :, :, None] + w[:, :, None, None]*d2residual_diotadB
         d2rtil_dcdgradB = d2w_dcdgradB[:, :, None, :, :, :]*residual[:, :, :, None, None, None] + d2residual_dcdgradB*w[:, :, None, None, None, None]
     else:
-        drtil_dc = dresidual_dc.copy()
-        drtil_diota = dresidual_diota.copy()
         d2rtil_dcdB = d2residual_dcdB.copy()
         d2rtil_diotadB = d2residual_diotadB.copy()
         d2rtil_dcdgradB = d2residual_dcdgradB.copy()
 
-    drtil_dc_flattened = drtil_dc.reshape((nphi*ntheta*3, nsurfdofs))
-    drtil_diota_flattened = drtil_diota.reshape((nphi*ntheta*3, 1))
     d2rtil_dcdB_flattened = d2rtil_dcdB.reshape((nphi*ntheta*3, 3, nsurfdofs))
     d2rtil_diotadB_flattened = d2rtil_diotadB.reshape((nphi*ntheta*3, 3, 1))
     d2rtil_dcdgradB_flattened = d2rtil_dcdgradB.reshape((nphi*ntheta*3, 3, 3, nsurfdofs))
     d2rtil_diotadgradB_flattened = np.zeros((nphi*ntheta*3, 3, 3, 1))
 
     if user_provided_G:
-        dresidual_dG = B
         d2residual_dGdB = np.ones((nphi*ntheta, 3, 3))
         d2residual_dGdB[:, :, :] = np.eye(3)[None, :, :]
         d2residual_dGdB = d2residual_dGdB.reshape((nphi, ntheta, 3, 3))
         d2residual_dGdgradB = np.zeros((nphi, ntheta, 3, 3, 3))
 
         if weight_inv_modB:
-            drtil_dG = dresidual_dG * w[:, :, None]
             d2rtil_dGdB = d2residual_dGdB * w[:, :, None, None] + dw_dB[:, :, None, :]*dresidual_dG[:, :, :, None]
             d2rtil_dGdgradB = d2residual_dGdgradB.copy()
         else:
-            drtil_dG = dresidual_dG.copy()
             d2rtil_dGdB = d2residual_dGdB.copy()
             d2rtil_dGdgradB = d2residual_dGdgradB.copy()
 
-        drtil_dG_flattened = drtil_dG.reshape((nphi*ntheta*3, 1))
         d2rtil_dGdB_flattened = d2rtil_dGdB.reshape((nphi*ntheta*3, 3, 1))
         d2rtil_dGdgradB_flattened = d2rtil_dGdgradB.reshape((nphi*ntheta*3, 3, 3, 1))
 
-        J = np.concatenate((drtil_dc_flattened, drtil_diota_flattened, drtil_dG_flattened), axis=1)
         d2rtil_dsurfacedB = np.concatenate((d2rtil_dcdB_flattened,
                                             d2rtil_diotadB_flattened,
                                             d2rtil_dGdB_flattened), axis=-1)
@@ -1244,7 +1478,6 @@ def boozer_surface_residual_dB(surface, iota, G, biotsavart, derivatives=0, weig
                                                 d2rtil_diotadgradB_flattened,
                                                 d2rtil_dGdgradB_flattened), axis=-1)
     else:
-        J = np.concatenate((drtil_dc_flattened, drtil_diota_flattened), axis=1)
         d2rtil_dsurfacedB = np.concatenate((d2rtil_dcdB_flattened, d2rtil_diotadB_flattened), axis=-1)
         d2rtil_dsurfacedgradB = np.concatenate((d2rtil_dcdgradB_flattened, d2rtil_diotadgradB_flattened), axis=-1)
 

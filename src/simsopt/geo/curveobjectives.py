@@ -355,6 +355,8 @@ class CurveSurfaceDistance(Optimizable):
         self.dJ_dlc = jit(lambda gammac, lc, gammas, ns: grad(self.J_jax, argnums=1)(gammac, lc, gammas, ns))
         self.candidates = None
         super().__init__(depends_on=curves)  # Bharat's comment: Shouldn't we add surface here
+        # the candidate pairs depend on the surface points, so a surface move must clear them
+        self.add_recompute_dependency(surface)
 
     def recompute_bell(self, parent=None):
         self.candidates = None

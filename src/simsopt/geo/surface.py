@@ -1,4 +1,5 @@
 import abc
+import math
 
 import numpy as np
 from scipy import interpolate
@@ -14,6 +15,11 @@ except ImportError:
     get_context = None
 
 try:
+    from ground.context import Context as GroundContext
+except ImportError:
+    GroundContext = None
+
+try:
     from bentley_ottmann.planar import contour_self_intersects
 except ImportError:
     contour_self_intersects = None
@@ -25,6 +31,20 @@ from .plotting import fix_matplotlib_3d
 from .._core.json import GSONable
 
 __all__ = ['Surface', 'signed_distance_from_surface', 'SurfaceClassifier', 'SurfaceScaled', 'best_nphi_over_ntheta']
+
+
+def _ground_context():
+    """
+    Return a ``ground`` geometry context with float coordinates, or ``None`` if
+    ``ground`` is not installed. ``ground`` before version 12 provides a default
+    context through ``ground.base.get_context``; version 12 removed that module, so
+    the context is built from its coordinate type and square root instead.
+    """
+    if get_context is not None:
+        return get_context()
+    if GroundContext is not None:
+        return GroundContext(coordinate_factory=float, sqrt=math.sqrt)
+    return None
 
 
 class Surface(Optimizable):
@@ -433,7 +453,7 @@ class Surface(Optimizable):
         
         return cross_section
 
-    @SimsoptRequires(get_context is not None, "is_self_intersecting requires ground package")
+    @SimsoptRequires(get_context is not None or GroundContext is not None, "is_self_intersecting requires ground package")
     @SimsoptRequires(contour_self_intersects is not None, "is_self_intersecting requires the bentley_ottmann package")
     def is_self_intersecting(self, angle=0., thetas=None):
         r"""
@@ -460,10 +480,11 @@ class Surface(Optimizable):
         R = np.sqrt(cs[:, 0]**2 + cs[:, 1]**2)
         Z = cs[:, 2]
 
-        context = get_context()
+        context = _ground_context()
         Point, Contour = context.point_cls, context.contour_cls
-        contour = Contour([Point(R[i], Z[i]) for i in range(cs.shape[0])])
-        return contour_self_intersects(contour)
+        contour = Contour([Point(float(R[i]), float(Z[i])) for i in range(cs.shape[0])])
+        # bentley_ottmann 9 requires the context argument; version 8 accepts it.
+        return contour_self_intersects(contour, context=context)
 
     def aspect_ratio(self):
         r"""

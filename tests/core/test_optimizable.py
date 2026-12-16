@@ -1524,5 +1524,36 @@ class TestOptimizableSharedDOFs(unittest.TestCase):
         self.assertEqual(len(sum_obj.x), 2)
 
 
+class _CachedSourceSum(Optimizable):
+    """Caches the sum of the DOFs of ``source`` without depending on its DOFs."""
+
+    def __init__(self, source):
+        self.source = source
+        self.cache = None
+        super().__init__(x0=np.zeros(1))
+        self.add_recompute_dependency(source)
+
+    def recompute_bell(self, parent=None):
+        self.cache = None
+
+    def value(self):
+        if self.cache is None:
+            self.cache = float(np.sum(self.source.local_full_x))
+        return self.cache
+
+
+class TestRecomputeDependency(unittest.TestCase):
+    def test_dof_change_of_the_dependency_clears_the_cache(self):
+        source = Adder(3, x0=np.ones(3))
+        cached = _CachedSourceSum(source)
+        self.assertEqual(cached.value(), 3.0)
+        source.x = np.array([1.0, 2.0, 3.0])
+        self.assertEqual(cached.value(), 6.0)
+        source.set("x1", 5.0)
+        self.assertEqual(cached.value(), 9.0)
+        # the dependency is not a parent and adds no DOFs
+        self.assertNotIn(source, cached.parents)
+        self.assertEqual(cached.x.size, 1)
+
 if __name__ == "__main__":
     unittest.main()

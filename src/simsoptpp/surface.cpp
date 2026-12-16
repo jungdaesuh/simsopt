@@ -2,6 +2,11 @@
 #include <Eigen/Dense>
 #include "simdhelpers.h"
 #include "vec3dsimd.h"
+#include <algorithm>
+#include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 
 template<class Array>
@@ -661,122 +666,174 @@ void Surface<Array>::d2volume_by_dcoeffdcoeff_impl(Array& data) {
     auto dg1_dc = this->dgammadash1_by_dcoeff();
     auto dg2_dc = this->dgammadash2_by_dcoeff();
     int ndofs = num_dofs();
-    
-    auto dg1x_dc = AlignedPaddedVec(ndofs, 0);
-    auto dg1y_dc = AlignedPaddedVec(ndofs, 0);
-    auto dg1z_dc = AlignedPaddedVec(ndofs, 0);
+    int npts = numquadpoints_phi * numquadpoints_theta;
+    if (npts == 0 || ndofs == 0) {
+        return;
+    }
 
-    auto dg2x_dc = AlignedPaddedVec(ndofs, 0);
-    auto dg2y_dc = AlignedPaddedVec(ndofs, 0);
-    auto dg2z_dc = AlignedPaddedVec(ndofs, 0);
+    // The quadrature points are split into a fixed number of contiguous blocks. Each block
+    // sums the upper triangle (n >= m) over its points into its own buffer, the block sums are
+    // added in block order, and the result is mirrored into the lower triangle. The blocks do
+    // not depend on the number of threads, so neither does the result.
+    constexpr int FIXED_BLOCKS = 16;
+    const int nblocks = (npts >= 16) ? std::min(npts, FIXED_BLOCKS) : 1;
+    int max_threads = 1;
+#ifdef _OPENMP
+    max_threads = omp_get_max_threads();
+#endif
+    const bool parallel_blocks = (nblocks > 1) && (max_threads > 1);
+    std::vector<std::vector<double>> block_data(parallel_blocks ? nblocks : 0);
 
-    auto dnorx_dc = AlignedPaddedVec(ndofs, 0);
-    auto dnory_dc = AlignedPaddedVec(ndofs, 0);
-    auto dnorz_dc = AlignedPaddedVec(ndofs, 0);
+#pragma omp parallel if(parallel_blocks)
+    {
+        // With one thread, a single buffer is cleared and reused for every block.
+        std::vector<double> reused_data(parallel_blocks ? 0 : static_cast<size_t>(ndofs) * ndofs, 0.0);
 
-    auto dxyzx_dc = AlignedPaddedVec(ndofs, 0);
-    auto dxyzy_dc = AlignedPaddedVec(ndofs, 0);
-    auto dxyzz_dc = AlignedPaddedVec(ndofs, 0);
+        auto dg1x_dc = AlignedPaddedVec(ndofs, 0);
+        auto dg1y_dc = AlignedPaddedVec(ndofs, 0);
+        auto dg1z_dc = AlignedPaddedVec(ndofs, 0);
 
-    for (int i = 0; i < numquadpoints_phi; ++i) {
-        for (int j = 0; j < numquadpoints_theta; ++j) {
-            simd_t xyzij0(xyz(i,j,0));
-            simd_t xyzij1(xyz(i,j,1));
-            simd_t xyzij2(xyz(i,j,2));
-            
-            // load the tangents, normals, and derivatives wrt to surface coeffs into aligned and padded memory
-            for (int n = 0; n < ndofs; ++n) {
-                dg1x_dc[n] = dg1_dc(i, j, 0, n);
-                dg1y_dc[n] = dg1_dc(i, j, 1, n);
-                dg1z_dc[n] = dg1_dc(i, j, 2, n);
+        auto dg2x_dc = AlignedPaddedVec(ndofs, 0);
+        auto dg2y_dc = AlignedPaddedVec(ndofs, 0);
+        auto dg2z_dc = AlignedPaddedVec(ndofs, 0);
 
-                dg2x_dc[n] = dg2_dc(i, j, 0, n);
-                dg2y_dc[n] = dg2_dc(i, j, 1, n);
-                dg2z_dc[n] = dg2_dc(i, j, 2, n);
+        auto dnorx_dc = AlignedPaddedVec(ndofs, 0);
+        auto dnory_dc = AlignedPaddedVec(ndofs, 0);
+        auto dnorz_dc = AlignedPaddedVec(ndofs, 0);
 
-                dnorx_dc[n] = dnor_dc(i, j, 0, n);
-                dnory_dc[n] = dnor_dc(i, j, 1, n);
-                dnorz_dc[n] = dnor_dc(i, j, 2, n);
- 
-                dxyzx_dc[n] = dxyz_dc(i, j, 0, n);
-                dxyzy_dc[n] = dxyz_dc(i, j, 1, n);
-                dxyzz_dc[n] = dxyz_dc(i, j, 2, n);
+        auto dxyzx_dc = AlignedPaddedVec(ndofs, 0);
+        auto dxyzy_dc = AlignedPaddedVec(ndofs, 0);
+        auto dxyzz_dc = AlignedPaddedVec(ndofs, 0);
+
+#pragma omp for schedule(static)
+        for (int b = 0; b < nblocks; ++b) {
+            const int idx_begin = static_cast<int>((static_cast<long long>(npts) * b) / nblocks);
+            const int idx_end = static_cast<int>((static_cast<long long>(npts) * (b + 1)) / nblocks);
+            std::vector<double> owned_data;
+            if (parallel_blocks) {
+                owned_data.assign(static_cast<size_t>(ndofs) * ndofs, 0.0);
+            } else {
+                std::fill(reused_data.begin(), reused_data.end(), 0.0);
             }
+            std::vector<double>& local_data = parallel_blocks ? owned_data : reused_data;
 
-            for (int m = 0; m < ndofs; ++m){ 
-                simd_t dg1_dc_ij0m(dg1_dc(i, j, 0, m));
-                simd_t dg1_dc_ij1m(dg1_dc(i, j, 1, m));
-                simd_t dg1_dc_ij2m(dg1_dc(i, j, 2, m));
-                
-                simd_t dg2_dc_ij0m(dg2_dc(i, j, 0, m));
-                simd_t dg2_dc_ij1m(dg2_dc(i, j, 1, m));
-                simd_t dg2_dc_ij2m(dg2_dc(i, j, 2, m));
-                
-                simd_t dxyz_dc_ij0m(dxyz_dc(i, j, 0, m));
-                simd_t dxyz_dc_ij1m(dxyz_dc(i, j, 1, m));
-                simd_t dxyz_dc_ij2m(dxyz_dc(i, j, 2, m));
-                
-                simd_t dnor_dc_ij0m(dnor_dc(i, j, 0, m));
-                simd_t dnor_dc_ij1m(dnor_dc(i, j, 1, m));
-                simd_t dnor_dc_ij2m(dnor_dc(i, j, 2, m));
+            for (int idx = idx_begin; idx < idx_end; ++idx) {
+                int i = idx / numquadpoints_theta;
+                int j = idx % numquadpoints_theta;
 
-                for (int n = 0; n < ndofs; n+=simd_size){ 
-                    // load into aligned and padded memory into batches
-                    simd_t dg1_dc_ij0n = xs::load_aligned(&dg1x_dc[n]);
-                    simd_t dg1_dc_ij1n = xs::load_aligned(&dg1y_dc[n]);
-                    simd_t dg1_dc_ij2n = xs::load_aligned(&dg1z_dc[n]);
-                    
-                    simd_t dg2_dc_ij0n = xs::load_aligned(&dg2x_dc[n]);
-                    simd_t dg2_dc_ij1n = xs::load_aligned(&dg2y_dc[n]);
-                    simd_t dg2_dc_ij2n = xs::load_aligned(&dg2z_dc[n]);
-                    
-                    simd_t dnor_dc_ij0n = xs::load_aligned(&dnorx_dc[n]);
-                    simd_t dnor_dc_ij1n = xs::load_aligned(&dnory_dc[n]);
-                    simd_t dnor_dc_ij2n = xs::load_aligned(&dnorz_dc[n]);
+                simd_t xyzij0(xyz(i,j,0));
+                simd_t xyzij1(xyz(i,j,1));
+                simd_t xyzij2(xyz(i,j,2));
 
-                    simd_t dxyz_dc_ij0n = xs::load_aligned(&dxyzx_dc[n]);
-                    simd_t dxyz_dc_ij1n = xs::load_aligned(&dxyzy_dc[n]);
-                    simd_t dxyz_dc_ij2n = xs::load_aligned(&dxyzz_dc[n]);
+                // load the tangents, normals, and derivatives wrt to surface coeffs into aligned and padded memory
+                for (int n = 0; n < ndofs; ++n) {
+                    dg1x_dc[n] = dg1_dc(i, j, 0, n);
+                    dg1y_dc[n] = dg1_dc(i, j, 1, n);
+                    dg1z_dc[n] = dg1_dc(i, j, 2, n);
 
-                    // compute d2nor_dcdc on the fly
-                    //data(i, j, 0, m, n) =  dg1_dc(i, j, 1, m)*dg2_dc(i, j, 2, n) - dg1_dc(i, j, 2, m)*dg2_dc(i, j, 1, n);
-                    //data(i, j, 0, m, n) += dg1_dc(i, j, 1, n)*dg2_dc(i, j, 2, m) - dg1_dc(i, j, 2, n)*dg2_dc(i, j, 1, m);
-                    //data(i, j, 1, m, n) =  dg1_dc(i, j, 2, m)*dg2_dc(i, j, 0, n) - dg1_dc(i, j, 0, m)*dg2_dc(i, j, 2, n);
-                    //data(i, j, 1, m, n) += dg1_dc(i, j, 2, n)*dg2_dc(i, j, 0, m) - dg1_dc(i, j, 0, n)*dg2_dc(i, j, 2, m);
-                    //data(i, j, 2, m, n) =  dg1_dc(i, j, 0, m)*dg2_dc(i, j, 1, n) - dg1_dc(i, j, 1, m)*dg2_dc(i, j, 0, n);
-                    //data(i, j, 2, m, n) += dg1_dc(i, j, 0, n)*dg2_dc(i, j, 1, m) - dg1_dc(i, j, 1, n)*dg2_dc(i, j, 0, m);
-                    auto d2nor_dcdc_ij0mn =  xsimd::fms(dg1_dc_ij1m, dg2_dc_ij2n,  dg1_dc_ij2m*dg2_dc_ij1n);
-                         d2nor_dcdc_ij0mn += xsimd::fms(dg1_dc_ij1n, dg2_dc_ij2m,  dg1_dc_ij2n*dg2_dc_ij1m);
-                    auto d2nor_dcdc_ij1mn =  xsimd::fms(dg1_dc_ij2m, dg2_dc_ij0n,  dg1_dc_ij0m*dg2_dc_ij2n);
-                         d2nor_dcdc_ij1mn += xsimd::fms(dg1_dc_ij2n, dg2_dc_ij0m,  dg1_dc_ij0n*dg2_dc_ij2m);
-                    auto d2nor_dcdc_ij2mn =  xsimd::fms(dg1_dc_ij0m, dg2_dc_ij1n,  dg1_dc_ij1m*dg2_dc_ij0n);
-                         d2nor_dcdc_ij2mn += xsimd::fms(dg1_dc_ij0n, dg2_dc_ij1m,  dg1_dc_ij1n*dg2_dc_ij0m);
-                    
-                    // now compute d2volume_by_dcoeffdcoeff
-                    //data(m,n) += (1./3) * (dxyz_dc(i,j,0,m)*dnor_dc(i,j,0,n)
-                    //        +dxyz_dc(i,j,1,m)*dnor_dc(i,j,1,n)
-                    //        +dxyz_dc(i,j,2,m)*dnor_dc(i,j,2,n));
-                    //data(m,n) += (1./3) * (xyz(i,j,0)*d2nor_dcdc(i,j,0,m,n) + dxyz_dc(i,j,0,n) * dnor_dc(i,j,0,m)
-                    //        +xyz(i,j,1)*d2nor_dcdc(i,j,1,m,n) + dxyz_dc(i,j,1,n) * dnor_dc(i,j,1,m)
-                    //        +xyz(i,j,2)*d2nor_dcdc(i,j,2,m,n) + dxyz_dc(i,j,2,n) * dnor_dc(i,j,2,m));
-                    auto temp = xsimd::fma(dxyz_dc_ij0m, dnor_dc_ij0n, dxyz_dc_ij1m*dnor_dc_ij1n);
-                    auto data1  = (1./3) * xsimd::fma(dxyz_dc_ij2m, dnor_dc_ij2n, temp);
-                    auto data2  = (1./3) * (xsimd::fma(xyzij0, d2nor_dcdc_ij0mn , dxyz_dc_ij0n * dnor_dc_ij0m)
-                                           +xsimd::fma(xyzij1, d2nor_dcdc_ij1mn , dxyz_dc_ij1n * dnor_dc_ij1m)
-                                           +xsimd::fma(xyzij2, d2nor_dcdc_ij2mn , dxyz_dc_ij2n * dnor_dc_ij2m) );
+                    dg2x_dc[n] = dg2_dc(i, j, 0, n);
+                    dg2y_dc[n] = dg2_dc(i, j, 1, n);
+                    dg2z_dc[n] = dg2_dc(i, j, 2, n);
 
-                    // data accumulates (+=) into a non-padded xtensor array, so it still
-                    // needs a clamped per-lane loop; store the batches once, then add
-                    // scalar-by-scalar over the valid lanes only.
-                    alignas(xs::default_arch::alignment()) double data1_arr[simd_size], data2_arr[simd_size];
-                    data1.store_aligned(data1_arr);
-                    data2.store_aligned(data2_arr);
-                    int jjlimit = std::min(simd_size, ndofs-n);
-                    for(int jj=0; jj<jjlimit; jj++){
-                        data(m, n+jj) += data1_arr[jj]+data2_arr[jj];
+                    dnorx_dc[n] = dnor_dc(i, j, 0, n);
+                    dnory_dc[n] = dnor_dc(i, j, 1, n);
+                    dnorz_dc[n] = dnor_dc(i, j, 2, n);
+
+                    dxyzx_dc[n] = dxyz_dc(i, j, 0, n);
+                    dxyzy_dc[n] = dxyz_dc(i, j, 1, n);
+                    dxyzz_dc[n] = dxyz_dc(i, j, 2, n);
+                }
+
+                for (int m = 0; m < ndofs; ++m){
+                    simd_t dg1_dc_ij0m(dg1x_dc[m]);
+                    simd_t dg1_dc_ij1m(dg1y_dc[m]);
+                    simd_t dg1_dc_ij2m(dg1z_dc[m]);
+
+                    simd_t dg2_dc_ij0m(dg2x_dc[m]);
+                    simd_t dg2_dc_ij1m(dg2y_dc[m]);
+                    simd_t dg2_dc_ij2m(dg2z_dc[m]);
+
+                    simd_t dxyz_dc_ij0m(dxyzx_dc[m]);
+                    simd_t dxyz_dc_ij1m(dxyzy_dc[m]);
+                    simd_t dxyz_dc_ij2m(dxyzz_dc[m]);
+
+                    simd_t dnor_dc_ij0m(dnorx_dc[m]);
+                    simd_t dnor_dc_ij1m(dnory_dc[m]);
+                    simd_t dnor_dc_ij2m(dnorz_dc[m]);
+
+                    double* row = &local_data[static_cast<size_t>(m) * ndofs];
+                    // start at the batch that contains column m; lanes left of m are skipped below
+                    for (int n = (m / simd_size) * simd_size; n < ndofs; n+=simd_size){
+                        // load into aligned and padded memory into batches
+                        simd_t dg1_dc_ij0n = xs::load_aligned(&dg1x_dc[n]);
+                        simd_t dg1_dc_ij1n = xs::load_aligned(&dg1y_dc[n]);
+                        simd_t dg1_dc_ij2n = xs::load_aligned(&dg1z_dc[n]);
+
+                        simd_t dg2_dc_ij0n = xs::load_aligned(&dg2x_dc[n]);
+                        simd_t dg2_dc_ij1n = xs::load_aligned(&dg2y_dc[n]);
+                        simd_t dg2_dc_ij2n = xs::load_aligned(&dg2z_dc[n]);
+
+                        simd_t dnor_dc_ij0n = xs::load_aligned(&dnorx_dc[n]);
+                        simd_t dnor_dc_ij1n = xs::load_aligned(&dnory_dc[n]);
+                        simd_t dnor_dc_ij2n = xs::load_aligned(&dnorz_dc[n]);
+
+                        simd_t dxyz_dc_ij0n = xs::load_aligned(&dxyzx_dc[n]);
+                        simd_t dxyz_dc_ij1n = xs::load_aligned(&dxyzy_dc[n]);
+                        simd_t dxyz_dc_ij2n = xs::load_aligned(&dxyzz_dc[n]);
+
+                        // compute d2nor_dcdc on the fly
+                        auto d2nor_dcdc_ij0mn =  xsimd::fms(dg1_dc_ij1m, dg2_dc_ij2n,  dg1_dc_ij2m*dg2_dc_ij1n);
+                             d2nor_dcdc_ij0mn += xsimd::fms(dg1_dc_ij1n, dg2_dc_ij2m,  dg1_dc_ij2n*dg2_dc_ij1m);
+                        auto d2nor_dcdc_ij1mn =  xsimd::fms(dg1_dc_ij2m, dg2_dc_ij0n,  dg1_dc_ij0m*dg2_dc_ij2n);
+                             d2nor_dcdc_ij1mn += xsimd::fms(dg1_dc_ij2n, dg2_dc_ij0m,  dg1_dc_ij0n*dg2_dc_ij2m);
+                        auto d2nor_dcdc_ij2mn =  xsimd::fms(dg1_dc_ij0m, dg2_dc_ij1n,  dg1_dc_ij1m*dg2_dc_ij0n);
+                             d2nor_dcdc_ij2mn += xsimd::fms(dg1_dc_ij0n, dg2_dc_ij1m,  dg1_dc_ij1n*dg2_dc_ij0m);
+
+                        // now compute d2volume_by_dcoeffdcoeff
+                        auto temp = xsimd::fma(dxyz_dc_ij0m, dnor_dc_ij0n, dxyz_dc_ij1m*dnor_dc_ij1n);
+                        auto data1  = (1./3) * xsimd::fma(dxyz_dc_ij2m, dnor_dc_ij2n, temp);
+                        auto data2  = (1./3) * (xsimd::fma(xyzij0, d2nor_dcdc_ij0mn , dxyz_dc_ij0n * dnor_dc_ij0m)
+                                               +xsimd::fma(xyzij1, d2nor_dcdc_ij1mn , dxyz_dc_ij1n * dnor_dc_ij1m)
+                                               +xsimd::fma(xyzij2, d2nor_dcdc_ij2mn , dxyz_dc_ij2n * dnor_dc_ij2m) );
+
+                        // the row buffer is not padded, so add only the valid lanes at or right of column m
+                        alignas(xs::default_arch::alignment()) double data1_arr[simd_size], data2_arr[simd_size];
+                        data1.store_aligned(data1_arr);
+                        data2.store_aligned(data2_arr);
+                        int jjstart = std::max(0, m - n);
+                        int jjlimit = std::min(simd_size, ndofs-n);
+                        for(int jj=jjstart; jj<jjlimit; jj++){
+                            row[n+jj] += data1_arr[jj]+data2_arr[jj];
+                        }
                     }
                 }
             }
+
+            if (parallel_blocks) {
+                block_data[b] = std::move(owned_data);
+            } else {
+                for (int m = 0; m < ndofs; ++m) {
+                    const size_t row_off = static_cast<size_t>(m) * ndofs;
+                    for (int n = m; n < ndofs; ++n) {
+                        data(m, n) += local_data[row_off + n];
+                    }
+                }
+            }
+        }
+    }
+
+    for (int b = 0; b < static_cast<int>(block_data.size()); ++b) {
+        const auto& bd = block_data[b];
+        for (int m = 0; m < ndofs; ++m) {
+            const size_t row_off = static_cast<size_t>(m) * ndofs;
+            for (int n = m; n < ndofs; ++n) {
+                data(m, n) += bd[row_off + n];
+            }
+        }
+    }
+    for (int m = 0; m < ndofs; ++m) {
+        for (int n = m + 1; n < ndofs; ++n) {
+            data(n, m) = data(m, n);
         }
     }
     data *= 1./ (numquadpoints_phi*numquadpoints_theta);

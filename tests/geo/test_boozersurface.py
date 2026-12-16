@@ -1,6 +1,9 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
+from scipy import constants
 from simsopt.field.coil import coils_via_symmetries
 from simsopt.geo.boozersurface import BoozerSurface
 from simsopt.field.biotsavart import BiotSavart
@@ -90,7 +93,7 @@ class BoozerSurfaceTests(unittest.TestCase):
         iota = -0.3
         x = np.concatenate((s.get_dofs(), [iota]))
         if optimize_G:
-            x = np.concatenate((x, [2.*np.pi*current_sum*(4*np.pi*10**(-7)/(2 * np.pi))]))
+            x = np.concatenate((x, [2.*np.pi*current_sum*(constants.mu_0/(2 * np.pi))]))
         f0, J0 = fun(x, derivatives=1, constraint_weight=weight, optimize_G=optimize_G)
         h = np.random.uniform(size=x.shape)-0.5
         Jex = J0@h
@@ -127,7 +130,7 @@ class BoozerSurfaceTests(unittest.TestCase):
         x = np.concatenate((s.get_dofs(), [iota]))
         if optimize_G:
             x = np.concatenate(
-                (x, [2.*np.pi*current_sum*(4*np.pi*10**(-7)/(2 * np.pi))]))
+                (x, [2.*np.pi*current_sum*(constants.mu_0/(2 * np.pi))]))
 
         f0, J0, H0 = fun(x, derivatives=2, optimize_G=optimize_G)
         h1 = np.random.uniform(size=x.shape)-0.5
@@ -179,7 +182,7 @@ class BoozerSurfaceTests(unittest.TestCase):
         x = np.concatenate((s.get_dofs(), [iota]))
         if optimize_G:
             x = np.concatenate(
-                (x, [2.*np.pi*current_sum*(4*np.pi*10**(-7)/(2 * np.pi))]))
+                (x, [2.*np.pi*current_sum*(constants.mu_0/(2 * np.pi))]))
         xl = np.concatenate((x, lm))
         res0, dres0 = boozer_surface.boozer_exact_constraints(
             xl, derivatives=1, optimize_G=optimize_G)
@@ -262,7 +265,7 @@ class BoozerSurfaceTests(unittest.TestCase):
         boozer_surface = BoozerSurface(bs, s, ar, ar_target)
 
         if optimize_G:
-            G = 2.*np.pi*current_sum*(4*np.pi*10**(-7)/(2 * np.pi))
+            G = 2.*np.pi*current_sum*(constants.mu_0/(2 * np.pi))
         else:
             G = None
 
@@ -391,7 +394,7 @@ class BoozerSurfaceTests(unittest.TestCase):
         boozer_surface = BoozerSurface(bs, s, tf, tf_target)
 
         iota = -0.4
-        G = 2.*np.pi*current_sum*(4*np.pi*10**(-7)/(2 * np.pi)) if optimize_G else None
+        G = 2.*np.pi*current_sum*(constants.mu_0/(2 * np.pi)) if optimize_G else None
 
         cw = (s.quadpoints_phi.size * s.quadpoints_theta.size * 3)
         
@@ -443,7 +446,7 @@ class BoozerSurfaceTests(unittest.TestCase):
         boozer_surface = BoozerSurface(bs, s, tf, tf_target)
 
         iota = -0.4
-        G = 2.*np.pi*current_sum*(4*np.pi*10**(-7)/(2 * np.pi)) if optimize_G else None
+        G = 2.*np.pi*current_sum*(constants.mu_0/(2 * np.pi)) if optimize_G else None
 
         cw = (s.quadpoints_phi.size * s.quadpoints_theta.size * 3)
         
@@ -534,7 +537,7 @@ class BoozerSurfaceTests(unittest.TestCase):
         boozer_surface = BoozerSurface(bs, s, ar, ar_target)
 
         iota = -0.4
-        G = 2.*np.pi*current_sum*(4*np.pi*10**(-7)/(2 * np.pi))
+        G = 2.*np.pi*current_sum*(constants.mu_0/(2 * np.pi))
 
         # First run LBFGS to get a good initial guess
         cw = (s.quadpoints_phi.size * s.quadpoints_theta.size * 3)
@@ -620,6 +623,115 @@ class BoozerSurfaceTests(unittest.TestCase):
 
         with self.assertRaises(Exception):
             _ = BoozerSurface(bs, s, lab, lab_target)
+
+
+    def _converged_exact_seed(self):
+        bs, boozer_surface = get_boozer_surface(boozer_type='exact')
+        seed_dofs = boozer_surface.surface.get_dofs().copy()
+        iota0, G0 = float(boozer_surface.res['iota']), float(boozer_surface.res['G'])
+        boozer_surface.need_to_run_code = True
+        return boozer_surface, seed_dofs, iota0, G0
+
+    def _assert_rolled_back(self, boozer_surface, res, seed_dofs, iota0, G0):
+        self.assertFalse(bool(res['success']))
+        np.testing.assert_array_equal(boozer_surface.surface.get_dofs(), seed_dofs)
+        self.assertEqual(float(res['iota']), iota0)
+        self.assertEqual(float(res['G']), G0)
+
+    def test_penalty_newton_finite_divergence_rolls_back_to_seed(self):
+        """
+        A penalty Newton solve whose gradient norm grows must leave the surface,
+        iota and G at the start point and report no factorization.
+        """
+        boozer_surface, seed_dofs, iota0, G0 = self._converged_exact_seed()
+        calls = [0]
+
+        def growing(x, derivatives=2, **kwargs):
+            calls[0] += 1
+            n = x.size
+            return 0.5 * calls[0]**2, calls[0] * np.ones(n), np.identity(n)
+
+        with patch.object(boozer_surface, 'boozer_penalty_constraints_vectorized', side_effect=growing):
+            res = boozer_surface.minimize_boozer_penalty_constraints_newton(tol=1e-12, maxiter=4, iota=iota0, G=G0)
+        self._assert_rolled_back(boozer_surface, res, seed_dofs, iota0, G0)
+        self.assertIsNone(res['PLU'])
+
+    def test_penalty_ls_manual_finite_divergence_rolls_back_to_seed(self):
+        """
+        The damped Gauss-Newton path of the least-squares solver restores the
+        start point when its gradient norm grows.
+        """
+        boozer_surface, seed_dofs, iota0, G0 = self._converged_exact_seed()
+        calls = [0]
+
+        def growing(x, *args):
+            calls[0] += 1
+            return calls[0] * np.ones(x.size), np.identity(x.size)
+
+        with patch.object(boozer_surface, '_get_residual_vector_and_jacobian', side_effect=growing):
+            res = boozer_surface.minimize_boozer_penalty_constraints_ls(tol=1e-12, maxiter=4, iota=iota0, G=G0, method='manual')
+        self._assert_rolled_back(boozer_surface, res, seed_dofs, iota0, G0)
+
+    def test_penalty_ls_scipy_nonfinite_result_rolls_back_to_seed(self):
+        """
+        A non-finite result from scipy's least_squares is not written to the
+        surface.
+        """
+        boozer_surface, seed_dofs, iota0, G0 = self._converged_exact_seed()
+        n = seed_dofs.size + 2
+        nonfinite = SimpleNamespace(x=np.full(n, np.inf), fun=np.full(3, np.inf),
+                                    grad=np.zeros(n), jac=np.zeros((3, n)), status=-1)
+        with patch('simsopt.geo.boozersurface.least_squares', return_value=nonfinite):
+            res = boozer_surface.minimize_boozer_penalty_constraints_ls(tol=1e-12, maxiter=4, iota=iota0, G=G0, method='lm')
+        self._assert_rolled_back(boozer_surface, res, seed_dofs, iota0, G0)
+
+    def test_exact_constraints_newton_finite_divergence_rolls_back_to_seed(self):
+        """
+        The Lagrange-multiplier Newton solver restores the start point when the
+        constraint residual grows.
+        """
+        boozer_surface, seed_dofs, iota0, G0 = self._converged_exact_seed()
+        calls = [0]
+
+        def growing(xl, derivatives=1, **kwargs):
+            calls[0] += 1
+            return calls[0] * np.ones(xl.size), np.identity(xl.size)
+
+        with patch.object(boozer_surface, 'boozer_exact_constraints', side_effect=growing):
+            res = boozer_surface.minimize_boozer_exact_constraints_newton(tol=1e-12, maxiter=4, iota=iota0, G=G0)
+        self._assert_rolled_back(boozer_surface, res, seed_dofs, iota0, G0)
+
+
+    def test_exact_newton_rejects_nonfinite_jacobian_without_crashing(self):
+        """
+        BoozerExact Newton with a non-finite residual Jacobian reports failure and
+        no factorization instead of raising inside the LU factorization.
+        """
+        boozer_surface, seed_dofs, iota0, G0 = self._converged_exact_seed()
+
+        def nonfinite_jacobian(surface, iota, G, biotsavart, derivatives=1):
+            nres = 3 * surface.quadpoints_phi.size * surface.quadpoints_theta.size
+            return np.ones(nres), np.full((nres, surface.get_dofs().size + 2), np.inf)
+
+        with patch('simsopt.geo.boozersurface.boozer_surface_residual', side_effect=nonfinite_jacobian):
+            res = boozer_surface.solve_residual_equation_exactly_newton(iota=iota0, G=G0, tol=1e-12, maxiter=3)
+        self.assertFalse(bool(res['success']))
+        self.assertIsNone(res['PLU'])
+        # No Newton step is taken from a non-finite Jacobian.
+        self.assertEqual(res['iter'], 0)
+        np.testing.assert_array_equal(boozer_surface.surface.get_dofs(), seed_dofs)
+
+    def test_exact_newton_finite_nonconverged_solve_preserves_plu(self):
+        """
+        A finite BoozerExact solve that misses its tolerance still returns the LU
+        factors of its own Jacobian.
+        """
+        boozer_surface, seed_dofs, iota0, G0 = self._converged_exact_seed()
+        res = boozer_surface.solve_residual_equation_exactly_newton(iota=iota0, G=G0, tol=1e-300, maxiter=1)
+        self.assertFalse(bool(res['success']))
+        self.assertEqual(len(res['PLU']), 3)
+        P, L, U = res['PLU']
+        np.testing.assert_allclose(P @ L @ U, res['jacobian'], rtol=1e-12, atol=1e-12 * np.abs(res['jacobian']).max())
 
 
 if __name__ == "__main__":

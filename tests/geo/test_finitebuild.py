@@ -5,6 +5,7 @@ from simsopt.field.coil import Coil, apply_symmetries_to_curves, apply_symmetrie
 from simsopt.geo.curveobjectives import CurveLength, CurveCurveDistance
 from simsopt.geo import CurveFilament, FrameRotation, \
     create_multifilament_grid, ZeroRotation, FramedCurveCentroid, FramedCurveFrenet
+from simsopt.geo.framedcurve import FramedCurveSurfaceTangent, surface_tangent_normal_direction
 from simsopt.objectives.fluxobjective import SquaredFlux
 from simsopt.objectives.utilities import QuadraticPenalty
 from simsopt.configs.zoo import get_data
@@ -156,6 +157,55 @@ class MultifilamentTesting(unittest.TestCase):
             fils[0].rotation.x = xr + 1e-2*np.random.standard_normal(size=xr.shape)
             check(fils, c, numfilaments_n, numfilaments_b)
 
+    def test_surface_tangent_filament_pack(self):
+        base_curves, base_currents, ma, nfp, bs = get_data("ncsx", coil_order=4, points_per_period=10)
+        c = base_curves[0]
+        g = ma.gamma()
+        R0 = float(np.mean(np.hypot(g[:, 0], g[:, 1])))
+        gapsize_n, gapsize_b = 0.01, 0.02
+        fils = create_multifilament_grid(c, 2, 3, gapsize_n, gapsize_b, frame='surface_tangent',
+                                         surface_major_radius=R0, surface_midplane_z=0.0)
+        self.assertEqual(len(fils), 6)
+        _, n, b = (np.asarray(v) for v in FramedCurveSurfaceTangent(c, R0, 0.0).rotated_frame())
+        offsets = set()
+        for fil in fils:
+            delta = fil.gamma() - c.gamma()
+            dn, db = np.sum(delta * n, axis=1), np.sum(delta * b, axis=1)
+            # each filament keeps a constant offset in the frame, and nothing along the tangent
+            np.testing.assert_allclose(delta, dn[:, None] * n + db[:, None] * b, atol=1e-15)
+            self.assertLess(np.ptp(dn) + np.ptp(db), 1e-15)
+            offsets.add((round(dn[0] / gapsize_n, 12), round(db[0] / gapsize_b, 12)))
+        self.assertEqual(offsets, {(dn, db) for dn in (-0.5, 0.5) for db in (-1.0, 0.0, 1.0)})
+        # the binormal offsets lie in the tangent plane of the torus
+        normal = np.asarray(surface_tangent_normal_direction(c.gamma(), R0, 0.0))
+        np.testing.assert_allclose(np.sum(b * normal, axis=1), 0.0, atol=1e-14)
+
+    def test_surface_tangent_filament_coefficient_derivative(self):
+        base_curves, base_currents, ma, nfp, bs = get_data("ncsx", coil_order=4, points_per_period=10)
+        c = base_curves[0]
+        g = ma.gamma()
+        R0 = float(np.mean(np.hypot(g[:, 0], g[:, 1])))
+        rotation = FrameRotation(c.quadpoints, 1)
+        rotation.x = np.array([0, 0.1, 0.3])
+        fil = CurveFilament(FramedCurveSurfaceTangent(c, R0, 0.05, rotation), 0.02, 0.02)
+        dofs = fil.x
+        rng = np.random.default_rng(1)
+        v = rng.standard_normal(size=fil.gamma().shape)
+        h = rng.standard_normal(size=dofs.shape)
+        for value, vjp in ((fil.gamma, fil.dgamma_by_dcoeff_vjp), (fil.gammadash, fil.dgammadash_by_dcoeff_vjp)):
+            with self.subTest(quantity=value.__name__):
+                exact = np.sum(vjp(v)(fil) * h)
+                errors = []
+                for i in range(12, 16):
+                    eps = 0.5**i
+                    fil.x = dofs + eps * h
+                    f1 = np.sum(value() * v)
+                    fil.x = dofs - eps * h
+                    f2 = np.sum(value() * v)
+                    errors.append(abs((f1 - f2) / (2 * eps) - exact))
+                fil.x = dofs
+                np.testing.assert_array_less(2.8, np.asarray(errors[:-1]) / np.asarray(errors[1:]))
+
     def test_biotsavart_with_symmetries(self):
         """
         More involved test that checks whether the multifilament code interacts
@@ -208,3 +258,10 @@ class MultifilamentTesting(unittest.TestCase):
                 assert err_new < 0.55**2 * err
                 err = err_new
                 print("err", err)
+
+    def test_invalid_frame_raises_value_error(self):
+        base_curves, _, _, _, _ = get_data("ncsx", coil_order=4, points_per_period=10)
+        with self.assertRaises(ValueError):
+            create_multifilament_grid(
+                base_curves[0], 2, 2, 0.01, 0.01, frame="surface-tangent"
+            )

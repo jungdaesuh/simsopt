@@ -6,7 +6,8 @@ import numpy as np
 from simsopt.geo import SurfaceXYZTensorFourier
 from simsopt.geo.curvexyzfourier import CurveXYZFourier
 from simsopt.geo.curveobjectives import CurveLength, LpCurveTorsion
-from simsopt.objectives.utilities import MPIObjective, QuadraticPenalty, MPIOptimizable
+import scipy.linalg
+from simsopt.objectives.utilities import MPIObjective, QuadraticPenalty, MPIOptimizable, forward_solve
 from simsopt._core.json import GSONDecoder, GSONEncoder, SIMSON
 from simsopt._core.util import parallel_loop_bounds
 try:
@@ -51,6 +52,45 @@ class UtilityObjectiveTesting(unittest.TestCase):
         J_str = json.dumps(SIMSON(J), cls=GSONEncoder)
         J_regen = json.loads(J_str, cls=GSONDecoder)
         self.assertAlmostEqual(J.J(), J_regen.J())
+
+    def test_forward_solve_matches_lu_solve(self):
+        """
+        forward_solve solves (P L U) x = b with the factors of scipy.linalg.lu and
+        agrees with scipy.linalg.lu_solve on a well-conditioned system, with and
+        without iterative refinement, for vector and matrix right-hand sides.
+        """
+        rng = np.random.default_rng(7)
+        n = 23
+        # shuffled rows of a diagonally dominant matrix, so that the pivoting permutes
+        A = (rng.standard_normal((n, n)) + n * np.eye(n))[rng.permutation(n)]
+        P, L, U = scipy.linalg.lu(A)
+        self.assertFalse(np.array_equal(P, np.eye(n)))
+        lu_piv = scipy.linalg.lu_factor(A)
+        for rhs in (rng.standard_normal(n), rng.standard_normal((n, 3))):
+            reference = scipy.linalg.lu_solve(lu_piv, rhs)
+            for refine in (False, True):
+                x = forward_solve(P, L, U, rhs, iterative_refinement=refine)
+                np.testing.assert_allclose(x, reference, rtol=1e-12, atol=1e-14)
+                np.testing.assert_allclose(A @ x, rhs, rtol=1e-12, atol=1e-12)
+
+    def test_forward_solve_refinement_takes_one_residual_correction(self):
+        """
+        On an ill-conditioned system, refinement adds the solve of the residual of the
+        plain solution, so the two answers differ in their last digits.
+        """
+        rng = np.random.default_rng(8)
+        n = 30
+        Q1, _ = np.linalg.qr(rng.standard_normal((n, n)))
+        Q2, _ = np.linalg.qr(rng.standard_normal((n, n)))
+        A = Q1 @ np.diag(np.logspace(0, -12, n)) @ Q2
+        P, L, U = scipy.linalg.lu(A)
+        rhs = rng.standard_normal(n)
+        plain = forward_solve(P, L, U, rhs)
+        refined = forward_solve(P, L, U, rhs, iterative_refinement=True)
+        # P only reorders entries, so P @ v is exact and the residual matches the library's
+        correction = forward_solve(P, L, U, rhs - P @ (L @ (U @ plain)))
+        self.assertGreater(np.max(np.abs(correction)), 0.0)
+        np.testing.assert_array_equal(refined, plain + correction)
 
     def test_quadratic_penalty(self):
         curve = self.create_curve()

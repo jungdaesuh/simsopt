@@ -48,3 +48,7 @@ simultaneously optimize for quasisymmetry and the elimination of magnetic island
 ## stellarator_benchmarks
 
 This folder contains the scenarios present in https://github.com/landreman/stellopt_scenarios . These are several benchmark problems for stellarator optimization that may be useful for comparing optimization algorithms and for testing new codes. The examples often need either VMEC, SPEC or both.
+
+## coil_clearance
+
+Device-spec-driven Stage-2 (`run_stage2.py`) and single-stage (`run_single_stage.py`) coil-clearance optimization drivers supporting both soft-penalty and Augmented Lagrangian Method (ALM) formulations, finite-build coil packs, and point-cloud / signed-distance-field hardware keep-out. See `coil_clearance/README.md` for dependency and CLI details.
