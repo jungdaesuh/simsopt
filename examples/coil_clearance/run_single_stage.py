@@ -1159,7 +1159,7 @@ def _keepout_policy_payload(
             "vessel_weight": float(config.vessel_weight),
             "vessel_clearance_m": float(config.vessel_clearance_m),
         }
-    return {
+    payload = {
         "backend": str(loaded.backend),
         "groups": [str(label) for label in loaded.groups],
         "export_sha256": str(loaded.export_sha256),
@@ -1181,6 +1181,10 @@ def _keepout_policy_payload(
         "vessel_weight": float(config.vessel_weight),
         "vessel_clearance_m": float(config.vessel_clearance_m),
     }
+    if loaded.backend == "sdf":
+        # A penalty checkpoint caches the objective of the accepted geometry.
+        payload["sweep_quadrature"] = "overlapping_grids_v1"
+    return payload
 
 
 def _alm_controls_payload(controls: alm_adapter.AlmControls) -> dict[str, object]:

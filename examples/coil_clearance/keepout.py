@@ -587,7 +587,10 @@ def _point_clearance_residuals(
     length_scale: float,
     valid_count: int,
 ) -> jnp.ndarray:
-    signed = jnp.min(_hardware_signed_distances(gamma, points, half_w, half_d, winding_r0), axis=0)
+    # Keep each station-point pair in the smooth maximum. A nearest-station
+    # reduction would make the gradient jump where two boxes compete and
+    # count fewer terms than the screened pairs in _part_values.
+    signed = _hardware_signed_distances(gamma, points, half_w, half_d, winding_r0)
     raw = (margin - signed) / length_scale
     clamped = jnp.maximum(raw, -1.0)
     valid = jnp.arange(points.shape[0])[None, :] < valid_count
@@ -1844,6 +1847,59 @@ def _sdf_station_residuals(
     return jnp.where(valid[:, None], (margin - distances) / length_scale, -jnp.inf)
 
 
+@dataclasses.dataclass(frozen=True)
+class _SdfSweepOverlap:
+    """Adjacent sweep grid and its smooth weight near a subdivision boundary."""
+
+    adjacent: np.ndarray | None = None
+    extra: np.ndarray | None = None
+    weight: float = 0.0
+    gradient: np.ndarray | float = 0.0
+
+    def sample_count(self, base: int) -> tuple[float, float]:
+        """Effective samples per station and derivative with respect to the blend.
+
+        Interpolating log-sums at a constant residual interpolates log counts.
+        Use that same count for screened stations and the global temperature.
+        """
+        if self.extra is None:
+            return float(base), 0.0
+        ratio = np.log1p(len(self.extra) / base)
+        count = base * np.exp(self.weight * ratio)
+        return count, count * ratio
+
+
+def _sdf_sweep_overlap(counts, frame, covering_radius_m):
+    """Blend adjacent sweep grids by quintic Hermite interpolation.
+
+    The half-grid has ceil(q) intervals. For u equal to four times the
+    distance to the nearest positive integer, the unique quintic with
+    w(0) = 1, w(1) = 0 and zero slopes and curvatures at both ends gives
+    both sides the same limiting quadrature. The gradient is with respect
+    to the (n, 3) centreline positions in metres.
+    """
+    tangent, _, _, half_seg = frame
+    spacing = np.sqrt(2.0) * covering_radius_m
+    q = half_seg.max() / spacing
+    boundary = round(q)
+    u = 4.0 * abs(q - boundary)
+    if boundary < 1 or u >= 1.0:
+        return _SdfSweepOverlap()
+    intervals = 2 * (2 * boundary + 1) - counts[0]
+    adjacent = np.asarray(_swept_surface_sample_coefficients(intervals, *counts[1:]))
+    # Consecutive half-grid counts are coprime, sharing just the end and
+    # centre sections. Count each of those only once in the smooth maximum.
+    rings = adjacent.reshape(intervals + 1, -1, 3)
+    extra = np.delete(rings, [0, intervals // 2, intervals], axis=0).reshape(-1, 3)
+    weight = (1.0 - u)**3 * (1.0 + 3.0 * u + 6.0 * u**2)
+    slope = -120.0 * np.sign(q - boundary) * u**2 * (1.0 - u)**2
+    # half_seg[i] = |gamma[i+1] - gamma[i-1]| / 4. Split max ties evenly.
+    longest = half_seg == half_seg.max()
+    partial = tangent * longest[:, None] * (slope / (4.0 * spacing * longest.sum()))
+    gradient = np.roll(partial, 1, axis=0) - np.roll(partial, -1, axis=0)
+    return _SdfSweepOverlap(adjacent, extra, weight, gradient)
+
+
 def _sdf_part_value(
     gamma: jnp.ndarray,
     winding_r0: float,
@@ -1858,15 +1914,44 @@ def _sdf_part_value(
     half_d: float,
     length_scale: float,
     temperature: float,
+    extra,
+    blend,
+    floor,
 ) -> jnp.ndarray:
+    samples = coefficients if extra is None else jnp.concatenate((coefficients, extra))
     residuals = _sdf_station_residuals(
-        gamma, winding_r0, stations, valid, coefficients, witnesses, fields, margin, band, half_w, half_d, length_scale
+        gamma, winding_r0, stations, valid, samples, witnesses, fields,
+        margin, band, half_w, half_d, length_scale
     )
-    return temperature * logsumexp(residuals / temperature)
+    if floor is not None:
+        # At the screen boundary every surface sample is at or below
+        # the same shortfall floor as an omitted sample. The last column
+        # holds an optional reverse witness, not a swept sample.
+        swept = jnp.maximum(residuals[:, :-1], floor)
+        residuals = jnp.column_stack((jnp.where(valid[:, None], swept, -jnp.inf), residuals[:, -1]))
+    # The shared reciprocal preserves the constant-temperature JIT rounding.
+    if blend is None:
+        return temperature * logsumexp(residuals * (1.0 / temperature))
+    # With variable temperature keep -inf out of its derivative.
+    present = residuals != -jnp.inf
+    finite = jnp.where(present, residuals, 0.0)
+    scaled = jnp.where(present, finite * (1.0 / temperature), -jnp.inf)
+    if extra is None:
+        return temperature * logsumexp(scaled)
+    # Blend each station independently. Otherwise removing a station at
+    # the floor changes the blend for all remaining stations. Avoid an
+    # all-minus-infinity reduction on padded rows in the derivative.
+    scaled = jnp.where(valid[:, None], scaled, 0.0)
+    active = jnp.column_stack((scaled[:, :coefficients.shape[0]], scaled[:, -1]))
+    current = logsumexp(active, axis=1)
+    union = logsumexp(scaled, axis=1)
+    stations_log = (1.0 - blend) * current + blend * union
+    return temperature * logsumexp(jnp.where(valid, stations_log, -jnp.inf))
 
 
 _sdf_part_value_jax = jit(_sdf_part_value)
 _sdf_part_grad_jax = jit(grad(_sdf_part_value_jax, argnums=(0, 1)))
+_sdf_overlap_grad_jax = jit(grad(_sdf_part_value_jax, argnums=(0, 1, 12, 14)))
 
 
 def _sdf_station_hinge_sum(
@@ -1881,21 +1966,28 @@ def _sdf_station_hinge_sum(
     half_w: float,
     half_d: float,
     length_scale: float,
+    adjacent,
+    blend,
 ) -> jnp.ndarray:
-    """Replace each station's largest squared hinge if the reverse check is worse."""
-    residuals = _sdf_station_residuals(
-        gamma, winding_r0, stations, valid, coefficients, witnesses, fields,
-        margin, margin, half_w, half_d, length_scale
-    )
-    hinges = jnp.maximum(residuals, 0.0) ** 2
-    sampled = hinges[:, :-1]
-    # Avoid double-counting a collision already seen by the swept samples.
-    extra = jnp.maximum(hinges[:, -1] - jnp.max(sampled, axis=1), 0.0)
-    return jnp.sum(sampled) + jnp.sum(extra)
+    """Sum per-station mean hinges, replacing the worst if the reverse check is worse."""
+    def station_means(samples):
+        residuals = _sdf_station_residuals(
+            gamma, winding_r0, stations, valid, samples, witnesses, fields,
+            margin, margin, half_w, half_d, length_scale
+        )
+        hinges = jnp.maximum(residuals, 0.0) ** 2
+        sampled = hinges[:, :-1]
+        extra = jnp.maximum(hinges[:, -1] - jnp.max(sampled, axis=1), 0.0)
+        return (jnp.sum(sampled) + jnp.sum(extra)) / samples.shape[0]
+
+    current = station_means(coefficients)
+    if adjacent is None:
+        return current
+    return (1.0 - 0.5 * blend) * current + 0.5 * blend * station_means(adjacent)
 
 
 _sdf_station_hinge_sum_jax = jit(_sdf_station_hinge_sum)
-_sdf_station_hinge_grad_jax = jit(grad(_sdf_station_hinge_sum_jax, argnums=(0, 1)))
+_sdf_station_hinge_grad_jax = jit(grad(_sdf_station_hinge_sum_jax, argnums=(0, 1, 12)))
 
 
 def _box_signed_distance(overhang, xp):
@@ -1923,9 +2015,22 @@ class _SdfStationScreen:
 
 
 class _SdfBandNodes:
-    """Grid nodes below the margin, KD-indexed to find scoring stations."""
+    """Index all nodes that could raise the smooth row above its clear bound."""
 
-    def __init__(self, numpy_fields, threshold: float) -> None:
+    def __init__(self, numpy_fields, group, length_scale: float) -> None:
+        margin = group.effective_margin_m
+        # Trilinear interpolation is bounded below by the cell minimum.
+        # Cap the threshold so neither sparse fill nor off-grid samples
+        # can undercut it. Avoid indexing the entire unstored region.
+        threshold = min(margin + length_scale, group.narrow_band_m)
+        for field in (group, *group.patches):
+            if field.fill_value_m is not None:
+                threshold = min(threshold, field.fill_value_m)
+        bound = (margin - threshold) / length_scale
+        # T <= 0.01 and T log(N) <= 0.01, so even N omitted samples
+        # contribute at most exp(-60) at contact. A tighter band requires
+        # explicit evaluation. Eligibility must be independent of geometry.
+        self.outside_shortfall = bound if bound <= -0.61 else None
         positions = []
         values = []
         inside = []
@@ -1948,7 +2053,7 @@ class _SdfBandNodes:
         self.reach = (
             np.sqrt(3.0) * max(spacing for _, _, spacing in numpy_fields) + _REACH_ROUNDING_SLACK_M
         )
-        self.witness_reach = threshold + self.reach
+        self.witness_reach = margin + self.reach
         self.tree = cKDTree(self.positions)
 
     def station_screen(
@@ -2251,8 +2356,8 @@ class CurveHardwareKeepout(Optimizable):
     ``J``/``dJ`` are the donor's soft penalty: the area-weighted sum of squared
     normalized shortfalls of the cloud points to the swept channel, exactly 0
     with a zero gradient when every point clears its margin. ``alm_row`` carries
-    the smooth signed ALM row and the donor ``hard_J`` map of the exact per-group
-    minima, floored at -1 for pairs beyond the reach test.
+    the log-sum-exp of signed shortfalls over station-point pairs and the
+    exact hard maximum, with each shortfall floored at -1 beyond reach.
 
     Parameters
     ----------
@@ -2579,7 +2684,10 @@ class CurveHardwareSdfKeepout(Optimizable):
     away from ties. ``alm_row`` carries the smooth signed row (log-sum-exp of
     the normalized shortfalls with the narrow band as the out-of-grid sentinel)
     and the full scan of station samples and nearby witnesses for both its
-    hard and dual-update values.
+    hard and dual-update values. Near a change in sweep resolution, the
+    penalty blends the two grid means and the smooth row approaches the
+    log-sum-exp on their union. The hard scan always uses the grid required
+    by the covering radius.
     """
 
     def __init__(
@@ -2613,25 +2721,22 @@ class CurveHardwareSdfKeepout(Optimizable):
         self.covering_radius_m = _checked_positive(
             "error_budget_m.e_sweep_sample_m", sdf_data.error_budget_m["e_sweep_sample_m"]
         )
-        self.group_fields = tuple(
-            {
+        fields = []
+        for group in sdf_data.groups:
+            numpy_fields = _sdf_group_numpy_fields(group)
+            scale = self.length_scale_m if clearance_contract is not None else float(group.effective_margin_m)
+            fields.append({
                 "group": group,
                 "fields": _sdf_group_jax_fields(group),
-                "numpy_fields": _sdf_group_numpy_fields(group),
+                "numpy_fields": numpy_fields,
                 "margin": float(group.effective_margin_m),
                 "band": float(group.narrow_band_m),
-                # The donor normalizes each group by its own effective margin
-                # without a contract, and by the contract's fixed scale with one.
-                "length_scale": (
-                    self.length_scale_m
-                    if clearance_contract is not None
-                    else float(group.effective_margin_m)
-                ),
-                "band_nodes": _SdfBandNodes(_sdf_group_numpy_fields(group), group.effective_margin_m),
-            }
-            for group in sdf_data.groups
-        )
+                "length_scale": scale,
+                "band_nodes": _SdfBandNodes(numpy_fields, group, scale),
+            })
+        self.group_fields = tuple(fields)
         self._screens = {}
+        self._overlaps = {}
         self._parts = None
         self._value = None
         self._temperature = 0.01
@@ -2650,14 +2755,16 @@ class CurveHardwareSdfKeepout(Optimizable):
         return live_winding_r0(self.curves, self._winding_r0_fallback)
 
     def recompute_bell(self, parent=None) -> None:
+        """Discard the sweep grids, screens and objective caches after a geometry change."""
         self._screens = {}
+        self._overlaps = {}
         self._parts = None
         self._value = None
         self._penalty_cache = None
 
     def screen(self, index: int):
         """Return sample coefficients and per-group station screening minima [m]."""
-        coefficients, screens = self._station_samples(index)
+        coefficients, screens = self._station_samples(range(len(self.curves))[index])
         return coefficients, tuple(screen.minima for screen in screens)
 
     def _station_samples(self, index: int):
@@ -2675,28 +2782,41 @@ class CurveHardwareSdfKeepout(Optimizable):
                 term["band_nodes"].station_screen(gamma, frame, self.half_w, self.half_d)
                 for term in self.group_fields
             )
+            self._overlaps[index] = _sdf_sweep_overlap(counts, frame, self.covering_radius_m)
             self._screens[index] = (coefficients, screens)
         return self._screens[index]
 
     def _part_values(self):
         if self._parts is None:
             winding = self.live_winding_r0()
-            sample_count = sum(
-                len(curve.gamma()) * (self._station_samples(index)[0].shape[0] + 1)
-                for index, curve in enumerate(self.curves)
-            ) * len(self.group_fields)
-            self._temperature = 0.01 / max(np.log(max(sample_count, 1)), 1.0)
+            # Only swept samples set the temperature. A reserved witness
+            # slot is not a sample and may be absent entirely.
+            sample_count = 0
+            for index, curve in enumerate(self.curves):
+                coefficients, _ = self._station_samples(index)
+                overlap = self._overlaps[index]
+                count, _ = overlap.sample_count(len(coefficients))
+                sample_count += len(curve.gamma()) * count
+            self._variable_temperature = any(item.extra is not None for item in self._overlaps.values())
+            self._sample_count = sample_count * len(self.group_fields)
+            self._temperature = 0.01 / max(np.log(self._sample_count), 1.0)
             parts = []
             values = []
             for index, curve in enumerate(self.curves):
                 coefficients, screens = self._station_samples(index)
+                overlap = self._overlaps[index]
                 gamma = jnp.asarray(curve.gamma())
                 for group_index, (term, screen) in enumerate(zip(self.group_fields, screens)):
-                    bucket = _station_bucket(screen.minima < term["margin"])
-                    parts.append((index, group_index, bucket))
-                    if bucket is None:
-                        values.append(-np.inf)
-                    else:
+                    bound = term["band_nodes"].outside_shortfall
+                    reach = np.isfinite(screen.minima) if bound is not None else np.ones(len(gamma), dtype=bool)
+                    omitted = np.count_nonzero(~reach)
+                    if omitted:
+                        count, _ = overlap.sample_count(len(coefficients))
+                        parts.append((index, group_index, None))
+                        values.append(bound + self._temperature * np.log(omitted * count))
+                    bucket = _station_bucket(reach)
+                    if bucket is not None:
+                        parts.append((index, group_index, bucket))
                         stations, valid = bucket
                         values.append(
                             float(
@@ -2714,6 +2834,9 @@ class CurveHardwareSdfKeepout(Optimizable):
                                     self.half_d,
                                     term["length_scale"],
                                     self._temperature,
+                                    overlap.extra,
+                                    overlap.weight if self._variable_temperature else None,
+                                    bound,
                                 )
                             )
                         )
@@ -2740,13 +2863,25 @@ class CurveHardwareSdfKeepout(Optimizable):
         winding = self.live_winding_r0()
         gamma_partials = [np.zeros_like(curve.gamma()) for curve in self.curves]
         frame_partial = 0.0
-        for weight, (index, group_index, bucket) in zip(weights, parts):
-            if bucket is None or weight == 0.0:
+        temperature_partial = 0.0
+        for weight, part_value, (index, group_index, bucket) in zip(weights, values, parts):
+            if weight == 0.0:
                 continue
             term = self.group_fields[group_index]
-            stations, valid = bucket
             coefficients, screens = self._station_samples(index)
-            gamma_partial, r0_partial = _sdf_part_grad_jax(
+            overlap = self._overlaps[index]
+            if bucket is None:
+                # Differentiate the omitted mass exp(bound / T) * n.
+                # The outer log-sum-exp contributes (value - part_value) / T.
+                bound = term["band_nodes"].outside_shortfall
+                temperature_partial += weight * (value - bound) / self._temperature
+                samples, slope = overlap.sample_count(len(coefficients))
+                blend_partial = self._temperature * slope / samples
+                gamma_partials[index] += weight * blend_partial * overlap.gradient
+                continue
+            stations, valid = bucket
+            gradient = _sdf_overlap_grad_jax if self._variable_temperature else _sdf_part_grad_jax
+            gamma_partial, r0_partial, *grid_partials = gradient(
                 jnp.asarray(self.curves[index].gamma()),
                 winding,
                 stations,
@@ -2760,9 +2895,27 @@ class CurveHardwareSdfKeepout(Optimizable):
                 self.half_d,
                 term["length_scale"],
                 self._temperature,
+                overlap.extra,
+                overlap.weight if self._variable_temperature else None,
+                term["band_nodes"].outside_shortfall,
             )
             gamma_partials[index] += weight * np.asarray(gamma_partial)
             frame_partial += weight * float(r0_partial)
+            if self._variable_temperature:
+                temp_partial, blend_partial = grid_partials
+                gamma_partials[index] += weight * float(blend_partial) * overlap.gradient
+                # Include the entropy derivative of the outer log-sum-exp.
+                temperature_partial += weight * (float(temp_partial) + (value - part_value) / self._temperature)
+        # The global temperature couples every changing grid to every part,
+        # including curves with no stations inside the active band.
+        dtemp_dn = -self._temperature / (self._sample_count * np.log(self._sample_count))
+        for index, curve in enumerate(self.curves):
+            overlap = self._overlaps[index]
+            if overlap.extra is not None:
+                coefficients, _ = self._station_samples(index)
+                _, slope = overlap.sample_count(len(coefficients))
+                dn_dw = len(curve.gamma()) * len(self.group_fields) * slope
+                gamma_partials[index] += temperature_partial * dtemp_dn * dn_dw * overlap.gradient
         return _assemble_gradient(self.curves, gamma_partials, frame_partial)
 
     def _penalty_parts(self):
@@ -2773,7 +2926,7 @@ class CurveHardwareSdfKeepout(Optimizable):
             for index, curve in enumerate(self.curves):
                 coefficients, screens = self._station_samples(index)
                 gamma = jnp.asarray(curve.gamma())
-                normalizer = 1.0 / (coefficients.shape[0] * int(gamma.shape[0]))
+                normalizer = 1.0 / int(gamma.shape[0])
                 for group_index, (term, screen) in enumerate(zip(self.group_fields, screens)):
                     bucket = _station_bucket(screen.minima < term["margin"])
                     if bucket is None:
@@ -2794,6 +2947,8 @@ class CurveHardwareSdfKeepout(Optimizable):
                                 self.half_w,
                                 self.half_d,
                                 term["length_scale"],
+                                self._overlaps[index].adjacent,
+                                self._overlaps[index].weight,
                             )
                         )
                     )
@@ -2816,7 +2971,8 @@ class CurveHardwareSdfKeepout(Optimizable):
                 continue
             term = self.group_fields[group_index]
             coefficients, screens = self._station_samples(index)
-            gamma_partial, r0_partial = _sdf_station_hinge_grad_jax(
+            overlap = self._overlaps[index]
+            gamma_partial, r0_partial, blend_partial = _sdf_station_hinge_grad_jax(
                 jnp.asarray(self.curves[index].gamma()),
                 winding,
                 stations,
@@ -2828,8 +2984,12 @@ class CurveHardwareSdfKeepout(Optimizable):
                 self.half_w,
                 self.half_d,
                 term["length_scale"],
+                overlap.adjacent,
+                overlap.weight,
             )
-            gamma_partials[index] += normalizer * np.asarray(gamma_partial)
+            gamma_partials[index] += normalizer * (
+                np.asarray(gamma_partial) + float(blend_partial) * overlap.gradient
+            )
             frame_partial += normalizer * float(r0_partial)
         return _assemble_gradient(self.curves, gamma_partials, frame_partial)
 

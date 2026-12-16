@@ -1441,9 +1441,9 @@ class GradientTests(SharedProblemsTestCase):
         x0 = problem.x.copy()
         original_row_values = problem._row_values
 
-        def row_values(thresholds, spacing):
+        def row_values(thresholds, spacing, hardware_hinge):
             if np.array_equal(problem.x, x0):
-                return original_row_values(thresholds, spacing)
+                return original_row_values(thresholds, spacing, hardware_hinge)
             raise KeyError("row build code error")
 
         with tempfile.TemporaryDirectory() as directory:
@@ -2767,13 +2767,13 @@ class PacketTests(SharedProblemsTestCase):
 
 
 class KeepoutWiringTests(SharedProblemsTestCase):
-    def _point_cloud_settings(self, root, name):
+    def _point_cloud_settings(self, root, name, *, point=(0.0, 0.0, 0.0), weight=1000.0):
         corner = math.hypot(0.2, 0.1)
         directory = root / name
         directory.mkdir()
         export = schema.write_synthetic_point_cloud_export(
             directory,
-            groups={"mount": np.array([[0.0, 0.0, 0.0]])},
+            groups={"mount": np.array([point])},
             recorded_min_distance_m=corner + 0.05,
         )
         return export, _settings(
@@ -2786,6 +2786,8 @@ class KeepoutWiringTests(SharedProblemsTestCase):
             "point_cloud",
             "--hardware-keepout-json",
             str(export),
+            "--hardware-keepout-weight",
+            str(weight),
         )
 
     def _sdf_settings(self, root, name):
@@ -2839,7 +2841,9 @@ class KeepoutWiringTests(SharedProblemsTestCase):
                     term = problem.hardware_term
                     self.assertIsNotNone(term)
                     row = term.alm_row()
-                    self.assertEqual(float(raw.values[index]), float(row[0]))
+                    self.assertEqual(raw.values[index], 0.0)
+                    np.testing.assert_array_equal(raw.grads[index], 0.0)
+                    self.assertLess(raw.hard_values[index], 0.0)
                     self.assertEqual(float(raw.hard_values[index]), float(row[2]))
                     self.assertEqual(float(raw.dual_update_values[index]), float(row[3]))
                     self.assertEqual(
@@ -2847,6 +2851,58 @@ class KeepoutWiringTests(SharedProblemsTestCase):
                         float(problem.thresholds["hardware_keepout"]),
                     )
                     self.assertTrue(Path(export).is_file())
+
+    def test_alm_keepout_hinge_ignores_soft_weight_and_retains_signed_clearance(self):
+        """A penetrating point drives the hinge even with the soft penalty disabled."""
+        point = self.base_problem.banana_curve.gamma()[0] + [0.03, -0.04, 0.01]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for weight in (0.0, 7.0):
+                with self.subTest(weight=weight):
+                    _, settings = self._point_cloud_settings(
+                        root, f"active_{weight}", point=point, weight=weight
+                    )
+                    problem = stage2_objectives.Stage2Problem(settings)
+                    x = problem.x.copy()
+                    raw = problem.evaluate_alm_raw(x)
+                    i = raw.row_names.index("hardware_keepout")
+                    hinge = problem.hardware_term.J()
+                    self.assertGreater(hinge, 0.0)
+                    self.assertEqual(raw.values[i], hinge)
+                    self.assertEqual(problem.term_values()["hardware_keepout"], weight * hinge)
+                    self.assertGreater(raw.hard_values[i], 0.0)
+                    self.assertEqual(raw.dual_update_values[i], raw.hard_values[i])
+                    projected = problem.hardware_term.dJ(partials=True)(problem.biot_savart)
+                    np.testing.assert_allclose(raw.grads[i], projected, rtol=1e-12, atol=1e-12)
+                    norm = np.linalg.norm(raw.grads[i])
+                    self.assertGreater(norm, 0.0)
+                    step = 1e-6 * raw.grads[i] / norm
+                    problem.set_x(x + step)
+                    plus = problem.hardware_term.J()
+                    problem.set_x(x - step)
+                    minus = problem.hardware_term.J()
+                    np.testing.assert_allclose((plus - minus) / 2e-6, norm, rtol=1e-6)
+
+    def test_final_keepout_breach_survives_zero_hinge(self):
+        """Isolate a hardware breach missed by the surrogate at final evaluation."""
+        point = self.base_problem.banana_curve.gamma()[0] + [0.03, -0.04, 0.01]
+        with tempfile.TemporaryDirectory() as directory:
+            _, settings = self._point_cloud_settings(Path(directory), "miss", point=point)
+            problem = stage2_objectives.Stage2Problem(settings)
+            i = problem.alm_row_names().index("hardware_keepout")
+            with mock.patch.object(problem.hardware_term, "J", return_value=0.0), mock.patch.object(
+                problem._fold_objective, "max_abs_geodesic_curvature", return_value=0.0
+            ):
+                evaluation = problem._final_evaluation()
+                values, grads, hard, dual = evaluation.rows
+                self.assertEqual(values[i], 0.0)
+                np.testing.assert_array_equal(grads[i], 0.0)
+                self.assertGreater(hard[i], 0.0)
+                self.assertEqual(dual[i], hard[i])
+                hard[np.arange(len(hard)) != i] = -1.0
+                self.assertFalse(problem._final_metrics(evaluation)["hardware_constraints_ok"])
+                hard[i] = -1.0
+                self.assertTrue(problem._final_metrics(evaluation)["hardware_constraints_ok"])
 
     def test_keepout_backends_write_results_and_packet(self):
         with tempfile.TemporaryDirectory() as directory:

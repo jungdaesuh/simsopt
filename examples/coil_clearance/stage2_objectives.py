@@ -967,7 +967,8 @@ class _Term:
         return float(self.objective.J()) / self.scale
 
     def gradient(self, target_names: Sequence[str]) -> np.ndarray:
-        if self.objective is None or self.weight == 0.0:
+        """Gradient of the unweighted value in the field DOF order."""
+        if self.objective is None:
             return np.zeros(len(target_names))
         flat = np.asarray(self.objective.dJ(), dtype=float)
         local_names = list(self.objective.dof_names)
@@ -2016,18 +2017,24 @@ class Stage2Problem:
         total_grad = np.zeros(len(target_names))
         base_value = 0.0
         base_grad = np.zeros(len(target_names))
-        term_grads: dict[str, np.ndarray] = {}
+        hardware_hinge = None
         for name in _TERM_NAMES:
             term = self._terms[name]
             raw_value = term.value()
             weighted = float(term.weight) * raw_value
             term_values[name] = weighted
             total_value += weighted
-            if term.weight != 0.0 and term.objective is not None:
+            if with_rows and name == "hardware_keepout" and term.objective is not None:
+                # A clear squared hinge has zero derivative at and below contact.
+                raw_grad = (
+                    term.gradient(target_names) if raw_value != 0.0 else np.zeros(len(target_names))
+                )
+                hardware_hinge = raw_value, raw_grad
+                gradient = float(term.weight) * raw_grad
+            elif term.weight != 0.0 and term.objective is not None:
                 gradient = float(term.weight) * term.gradient(target_names)
             else:
                 gradient = np.zeros(len(target_names))
-            term_grads[name] = gradient
             total_grad = total_grad + gradient
             if name in self._base_term_names:
                 base_value += weighted
@@ -2036,7 +2043,7 @@ class Stage2Problem:
         thresholds = {name: float(self._thresholds[name]) for name in self._row_names}
         spacing = self._spacing_values()
         if with_rows:
-            rows = self._row_values(thresholds, spacing)
+            rows = self._row_values(thresholds, spacing, hardware_hinge)
         return _Evaluation(
             value=float(total_value),
             grad=np.array(total_grad, dtype=float, copy=True),
@@ -2093,7 +2100,11 @@ class Stage2Problem:
             raise
 
     def evaluate_alm_raw(self, x: np.ndarray) -> alm_adapter.RawEvaluation:
-        """Raw signed ALM rows and donor base objective at ``x``."""
+        """Raw ALM rows and base objective at ``x``.
+
+        Hardware uses the unweighted squared hinge for optimization and
+        the signed worst clearance shortfall for feasibility and dual updates.
+        """
         checked = self._checked_x(x)
         entry = np.array(self._biot_savart.x, dtype=float, copy=True)
         n = len(self._dof_names)
@@ -2141,6 +2152,7 @@ class Stage2Problem:
         self,
         thresholds: Mapping[str, float],
         spacing: Mapping[str, float | None],
+        hardware_hinge: tuple[float, np.ndarray] | None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         optimizable = self._biot_savart
         distance_smoothing = float(self._smoothing["distance"])
@@ -2265,14 +2277,10 @@ class Stage2Problem:
             self_distance_hard,
         )
 
-        if self._hardware_term is not None:
-            signed, row_gradient, row_hard, row_dual = self._hardware_term.alm_row()
-            mapped = _map_flat_gradient(
-                np.asarray(row_gradient, dtype=float),
-                list(self._hardware_term.dof_names),
-                self._dof_names,
-            )
-            put("hardware_keepout", signed, mapped, row_hard, row_dual)
+        if hardware_hinge is not None:
+            # A squared hinge loses negative slack and can mask small breaches.
+            _, shortfall = self._hardware_term.row_values()
+            put("hardware_keepout", *hardware_hinge, shortfall, shortfall)
 
         current_abs, current_sign = _current_magnitude_and_cotangent(
             self._banana_current_optimizable

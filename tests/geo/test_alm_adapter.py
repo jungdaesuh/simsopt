@@ -1570,6 +1570,26 @@ def test_missing_simsopt_alm_measurement_blocks_only_alm_entry_points(monkeypatc
 
 
 @unittest.skipUnless(alm_adapter.alm_available(), "requires simsopt-alm with measurement support")
+class TestHardwareResume(unittest.TestCase):
+    def test_changed_hardware_objective_invalidates_old_multipliers(self):
+        for stage in ("stage2", "single_stage"):
+            with self.subTest(stage=stage):
+                rows = ("hardware_keepout",)
+                controls = _controls(stage)
+                problem, _ = _problem(stage=stage, rows=rows)
+                full, checkpoints = _run_with_checkpoints(problem, controls)
+                state = _written(checkpoints[1])
+                resumed, _ = _problem(state["x"], stage=stage, rows=rows)
+                outcome = alm_adapter.run_alm(resumed, controls, resume=state)
+                np.testing.assert_array_equal(outcome.x, full.x)
+                state["schema_version"] = "coil_clearance_alm_transition_v2"
+                stale, dofs = _problem(state["x"], stage=stage, rows=rows)
+                with self.assertRaisesRegex(ValueError, "schema_version"):
+                    alm_adapter.run_alm(stale, controls, resume=state)
+                self.assertEqual(dofs.calls, 0)
+
+
+@unittest.skipUnless(alm_adapter.alm_available(), "requires simsopt-alm with measurement support")
 class TestResumeTolerance(unittest.TestCase):
     """Check the solver tolerance schedule when the saved history reaches capacity."""
 

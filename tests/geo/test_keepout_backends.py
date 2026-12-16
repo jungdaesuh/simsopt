@@ -895,6 +895,147 @@ class TestGradients(unittest.TestCase):
         errors = _taylor(self, term, row=True)
         self.assertGreater(errors[0], 1.0e-8)
 
+    def test_point_cloud_row_at_two_overlapping_stations(self):
+        # A poloidal circle in the xz plane. The point halfway between the
+        # first two stations is inside both slabs, nearest their inner faces.
+        curve = _curve([3.0, 0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.3, 0.0])
+        angle = math.pi / 8
+        point = [3.0 + 0.27 * math.cos(angle), 0.0, 0.27 * math.sin(angle)]
+        margin = 0.04
+        term = keepout.CurveHardwareKeepout(
+            [curve], [point], CORNER_REACH + margin, 1.0, HALF_W, HALF_D, 3.0
+        )
+        smooth, gradient, hard, dual = term.alm_row()
+        depth = HALF_D - (0.3 - 0.27 * math.cos(angle))
+        self.assertAlmostEqual(hard, 1.0 + depth / margin, places=12)
+        self.assertEqual(dual, hard)
+        # Two equally active faces contribute to the smooth maximum. Their
+        # x projections determine the derivative under a rigid translation.
+        self.assertAlmostEqual(smooth, hard + term.temperature * math.log(2), places=12)
+        self.assertAlmostEqual(gradient[0], -(1.0 + math.cos(2 * angle)) / (2 * margin), places=10)
+        self.assertAlmostEqual(term.J(), (margin + depth)**2 / margin**4, places=9)
+
+    def test_sdf_sweep_refinement(self):
+        # With eight stations the maximum half-sweep is a_y / sqrt(8).
+        # A 5 mm covering radius puts a_y = 0.30 m at subdivision 15.
+        device = _spec(channel_width_binormal_m=0.2)
+        direction = np.array([.19, -.04, .06, -.43, .11, .021, .77, -.03, -.14])
+        direction /= np.linalg.norm(direction)
+        for center, radius in (((3.05, 0., .14), .005), ((3.112, .025, .135), .02)):
+            with self.subTest(center=center), tempfile.TemporaryDirectory() as tmp:
+                sphere = _sdf_shape("sphere", center, (radius,) * 3)
+                path = _sdf_export(Path(tmp), {"g": sphere}, safety=.005, error=.005)
+                _, term = _loaded_term(path, backend="sdf", device=device)
+                for offset in (0., -.002, .002):
+                    x = CURVE_DOFS.copy()
+                    x[4] += offset
+                    term.x = x
+                    smooth, gradient, hard, dual = term.alm_row()
+                    self.assertEqual(hard, dual)
+                    self.assertGreater(hard, 0.)
+                    self.assertGreaterEqual(smooth, hard - 1.e-12)
+                    self.assertGreater(term.J(), 0.)
+                    analytic = np.array([term.dJ() @ direction, gradient @ direction])
+                    states = []
+                    counts = []
+                    step = 1.e-7
+                    for sign in (1., -1.):
+                        term.x = x + sign * step * direction
+                        counts.append(len(term.screen(0)[0]))
+                        states.append(np.array([term.J(), term.row_values()[0]]))
+                    self.assertEqual(counts[0] != counts[1], offset == 0.)
+                    np.testing.assert_allclose(
+                        (states[0] - states[1]) / (2 * step), analytic, rtol=2.e-6, atol=2.e-7
+                    )
+
+    def test_sdf_screen_decision_is_stable_during_refinement(self):
+        # A nine-station ellipse has one longest half-segment. The first
+        # plane tests the narrow-band cutoff in a sweep overlap. The
+        # second loses one station from the screen at a grid transition.
+        device = _spec(channel_width_binormal_m=.06, channel_depth_normal_m=.06)
+        n = 9 * 41 * math.sqrt(31 * 61)  # half blend, 41 samples per ring
+        narrow = .01 * (1.01 + .6 / math.log(n))
+        for q, x0, plane, band in ((14.875, 3.11, 2.8, narrow), (15., 3.080102150915138, 2.991, .04)):
+            with self.subTest(q=q), tempfile.TemporaryDirectory() as tmp:
+                axis = 2 * q * math.sqrt(2) * .005 / math.sin(2 * math.pi / 9)
+                x = np.array([x0, 0., 0., .001, axis, 0., .002, 0., .22])
+                curve = CurveXYZFourier(9, 1)
+                curve.x = x
+                path = _sdf_export(Path(tmp), safety=.005, error=.005)
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                distance = 2.55 + np.arange(51) * .02 - plane
+                grid = np.broadcast_to(distance[:, None, None], (51, 51, 51))
+                data = path.parent / manifest["data_file"]
+                np.savez_compressed(data, field_0=grid)
+                manifest.update(narrow_band_m=band, data_sha256=schema.sha256_file(data))
+                manifest["groups"][0].update(
+                    narrow_band_m=band, origin_m=[2.55, -.5, -.5], spacing_m=.02, shape=list(grid.shape)
+                )
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                _, term = _loaded_term(path, backend="sdf", curves=[curve], device=device)
+                values, reached = [], []
+                step = 1.e-9
+                for delta in (-step, step):
+                    state = x.copy()
+                    state[[0, 4]] += delta
+                    term.x = state
+                    smooth, gradient, hard, dual = term.alm_row()
+                    self.assertEqual(hard, dual)
+                    self.assertGreaterEqual(smooth, hard)
+                    if q == 15.:
+                        self.assertAlmostEqual(smooth, -.99, places=12)
+                    else:
+                        self.assertLess(smooth - hard, .01)
+                    values.append(smooth)
+                    reached.append(np.isfinite(term.screen(0)[1][0]).sum())
+                self.assertEqual(reached[0] != reached[1], q == 15.)
+                self.assertAlmostEqual((values[1] - values[0]) / (2 * step),
+                                       gradient[0] + gradient[4], delta=1.e-5)
+
+    def test_sdf_temperature_counts_swept_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term = self._sdf_penalty_term(Path(tmp))
+        term.row_values()
+        n = len(term.screen(0)[0]) * len(term.curves[0].gamma())
+        self.assertAlmostEqual(term._temperature, .01 / np.log(n), places=14)
+
+    def test_sdf_screened_samples_contribute_their_bound(self):
+        # All N surface samples miss the grid. The smooth bound is
+        # -1 + T log(N), constant even as the effective sample count varies.
+        far = _curve([30., 0., 0., 0., .302, 0., 0., 0., .1])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _sdf_export(Path(tmp), safety=.005, error=.005)
+            _, term = _loaded_term(path, backend="sdf", curves=[far])
+        smooth, gradient, hard, dual = term.alm_row()
+        self.assertAlmostEqual(smooth, -.99, places=13)
+        np.testing.assert_allclose(gradient, 0., atol=1.e-12)
+        self.assertAlmostEqual(hard, -3., places=13)
+        self.assertEqual(dual, hard)
+
+    def test_sdf_temperature_couples_screened_curve(self):
+        # Two identical groups have one active witness each. Moving a
+        # distant curve can affect their smooth maximum only through T.
+        sphere = _sdf_shape("sphere", (3.05, 0.0, 0.14), (0.005,) * 3)
+        near, far = _curve(), _curve()
+        far.x = np.array([30.0, 0.0, 0.0, 0.0, 0.302, 0.0, 0.0, 0.0, 0.1])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _sdf_export(Path(tmp), {"a": sphere, "b": sphere}, safety=0.005, error=0.005)
+            _, term = _loaded_term(path, backend="sdf", curves=[near, far],
+                                   device=_spec(channel_width_binormal_m=0.2))
+        smooth, gradient, hard, _ = term.alm_row()
+        self.assertAlmostEqual(smooth, hard + term._temperature * math.log(2), places=12)
+        term.screen(-1)
+        np.testing.assert_array_equal(term.alm_row()[1], gradient)
+        direction = np.zeros_like(term.x)
+        direction[np.flatnonzero(term.x == 0.302).item()] = 1.0
+        x = term.x.copy()
+        term.x = x + 1.e-6 * direction
+        plus = term.row_values()[0]
+        term.x = x - 1.e-6 * direction
+        minus = term.row_values()[0]
+        self.assertGreater(gradient @ direction, 0.0)
+        self.assertAlmostEqual((plus - minus) / 2.e-6, gradient @ direction, delta=1.e-8)
+
     def test_sdf_penalty_taylor(self):
         with tempfile.TemporaryDirectory() as tmp:
             term = self._sdf_penalty_term(Path(tmp))
@@ -1059,8 +1200,10 @@ class TestShortestDistanceFunction(unittest.TestCase):
                     minima, row = self._assert_one_function(loaded, term)
                     self.assertAlmostEqual(minima["g"], -0.05, places=12)
                     self.assertAlmostEqual(row[0], 6.0, places=12)
-                    # The only active hinge is (0.01 + 0.05) / 0.01.
-                    samples = len(term.screen(0)[0]) * len(term.curves[0].gamma())
+                    # Each of the two equally weighted grids sees a single
+                    # hinge of six. There are 4*30 perimeter points plus
+                    # the centre on each of 31 or 33 rings at 8 stations.
+                    samples = 8 * 121 * 2 / (1 / 31 + 1 / 33)
                     self.assertAlmostEqual(term.J() * samples, 36.0, places=11)
                     direction = np.zeros_like(term.x)
                     direction[0] = 1.0
