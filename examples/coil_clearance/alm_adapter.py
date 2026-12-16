@@ -1710,11 +1710,12 @@ def _validate_resume_loop_limits(
     settings: ALMSettings,
     inner_options: Mapping[str, object],
     *,
+    policy: _CampaignContinuationPolicy,
     allow_terminal: bool = False,
-    inner_chunk_maxiter: int | None = None,
 ) -> None:
     """Mirror outer-loop resume cap/bound checks before touching caller state or disk."""
     snapshot = parsed_resume.snapshot
+    inner_chunk_maxiter = policy.inner_chunk_maxiter
     is_resumable = bool(snapshot.resume_eligible and snapshot.termination_reason is None)
     enforce_resumable = (not allow_terminal) or is_resumable
     if enforce_resumable:
@@ -2072,14 +2073,15 @@ def _validate_resume_loop_limits(
                     )
                 ):
                     last_raise_idx = 0
+            # Every-round dual updates replace the feasible continuations that
+            # can tighten stationarity. Signal-mismatch continuations preserve it.
+            stall_can_tighten = (
+                settings.max_subproblem_continuations > 0 and not policy.dual_update_every_round
+            )
             if last_raise_idx is not None or starts_at_outer1:
                 start_idx = 0 if last_raise_idx is None else last_raise_idx + 1
                 exp_f, exp_s = float(base_ftol), float(base_stol)
-                had_stall_continue = (
-                    last_raise_idx is None
-                    and max_evicted > 0
-                    and int(settings.max_subproblem_continuations) > 0
-                )
+                had_stall_continue = last_raise_idx is None and max_evicted > 0
                 for entry in parsed_resume.history[start_idx:]:
                     if entry["action"] == "dual_update":
                         exp_f = max(exp_f / pen_scale_f, min_f)
@@ -2094,7 +2096,7 @@ def _validate_resume_loop_limits(
                         f"resume update_feasibility_tol ({cur_ftol}) disagrees with "
                         f"scheduled tolerance ({exp_f})"
                     )
-                if had_stall_continue:
+                if stall_can_tighten and had_stall_continue:
                     if cur_stol > exp_s * (1.0 + 1e-12):
                         raise ValueError(
                             f"resume update_stationarity_tol ({cur_stol}) lies outside "
@@ -2129,19 +2131,14 @@ def _validate_resume_loop_limits(
                     + (1 if h0_is_dual else 0)
                     + vis_duals_after_0
                 )
-                evicted_stall_possible = int(settings.max_subproblem_continuations) > 0
                 tol_reachable = False
                 cand_f, cand_s = float(base_ftol), float(base_stol)
                 for d_step in range(max_duals + 1):
                     if d_step >= min_duals and math.isclose(
                         cur_ftol, cand_f, rel_tol=1e-12, abs_tol=0.0
                     ):
-                        allow_stall = (
-                            vis_stall_after_0
-                            if (d_step == vis_duals_after_0 and h0_can_be_raise)
-                            else (vis_stall_after_0 or evicted_stall_possible)
-                        )
-                        if allow_stall:
+                        raised_at_start = h0_can_be_raise and d_step == vis_duals_after_0
+                        if stall_can_tighten and (vis_stall_after_0 or not raised_at_start):
                             if cur_stol <= cand_s * (1.0 + 1e-12):
                                 tol_reachable = True
                                 break
@@ -2206,7 +2203,7 @@ def validate_resume(
         checked,
         run.settings,
         run.inner_options,
-        inner_chunk_maxiter=run.policy.inner_chunk_maxiter,
+        policy=run.policy,
     )
     state_before = problem.snapshot_state()
     try:
@@ -2245,7 +2242,7 @@ def validate_sibling_state(
         run.settings,
         run.inner_options,
         allow_terminal=True,
-        inner_chunk_maxiter=run.policy.inner_chunk_maxiter,
+        policy=run.policy,
     )
 
 
@@ -2296,7 +2293,7 @@ def run_alm(
             checked,
             run.settings,
             run.inner_options,
-            inner_chunk_maxiter=run.policy.inner_chunk_maxiter,
+            policy=run.policy,
         )
     state_before = problem.snapshot_state()
     try:

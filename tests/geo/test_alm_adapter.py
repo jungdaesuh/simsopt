@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 
 import numpy as np
@@ -1568,6 +1569,72 @@ def test_missing_simsopt_alm_measurement_blocks_only_alm_entry_points(monkeypatc
         )
 
 
+@unittest.skipUnless(alm_adapter.alm_available(), "requires simsopt-alm with measurement support")
+class TestResumeTolerance(unittest.TestCase):
+    """Check the solver tolerance schedule when the saved history reaches capacity."""
+
+    def test_resume_without_stall_tightening_at_history_limit(self):
+        """A full history cannot excuse a tighter tolerance if the policy rules out stalls."""
+        cases = (
+            (("--alm-max-subproblem-continuations", "0"), "1", 100.0),
+            (("--alm-max-subproblem-continuations", "1", "--alm-dual-update-every-round"), "1000", 600000.0),
+        )
+        for policy_args, penalty, objective_scale in cases:
+            with self.subTest(policy=policy_args):
+                self._check_history_limit(policy_args, penalty, objective_scale)
+
+    def _check_history_limit(self, policy_args, penalty, objective_scale):
+        controls = _controls(argv=(
+            "--alm-max-outer-iters", "514", "--maxiter", "2000",
+            "--alm-inner-chunk-maxiter", "1", "--alm-penalty-init", penalty,
+            "--alm-penalty-scale", "1.0005", "--alm-trust-radius-init", "0.001",
+            "--alm-trust-radius-grow", "1.0001", *policy_args,
+        ))
+
+        def problem_at(x):
+            return _problem(x0=x, limit=10.0, f_scale=objective_scale,
+                            base_bounds=((0.0, 200.0), (-10.0, 10.0)))
+
+        saved = {}
+
+        def capture(checkpoint):
+            outer = checkpoint.payload["resume_policy"]["completed_outer_iterations"]
+            if outer in (512, 513):
+                saved[outer] = _written(checkpoint)
+
+        full = alm_adapter.run_alm(
+            problem_at((20.0, 5.0))[0], controls,
+            callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=capture),
+        )
+        # At capacity the first outer is still visible. One round later it has been evicted.
+        for outer, first in ((512, 1), (513, 2)):
+            with self.subTest(outer=outer):
+                payload = saved[outer]
+                self.assertEqual(len(payload["history"]), 512)
+                self.assertEqual(payload["history"][0]["outer_iteration"], first)
+                problem, _ = problem_at(payload["x"])
+                alm_adapter.validate_resume(problem, controls, payload)
+                alm_adapter.validate_sibling_state(problem, controls, payload)
+                replay = alm_adapter.run_alm(problem, controls, resume=payload)
+                np.testing.assert_array_equal(replay.x, full.x)
+                self.assertEqual(replay.nit, full.nit)
+                self.assertEqual(replay.outer_iterations, full.outer_iterations)
+                self.assertEqual(replay.termination_reason, full.termination_reason)
+
+                payload["resume_policy"]["update_stationarity_tol"] *= 0.1
+                self.assertGreater(payload["resume_policy"]["update_stationarity_tol"], controls.stationarity_tol)
+                problem, dofs = problem_at(payload["x"])
+                before = dofs.x.tobytes()
+                with self.assertRaisesRegex(ValueError, "update tolerances"):
+                    alm_adapter.validate_resume(problem, controls, payload)
+                with self.assertRaisesRegex(ValueError, "update tolerances"):
+                    alm_adapter.validate_sibling_state(problem, controls, payload)
+                with self.assertRaisesRegex(ValueError, "update tolerances"):
+                    alm_adapter.run_alm(problem, controls, resume=payload)
+                self.assertEqual(dofs.calls, 0)
+                self.assertEqual(dofs.x.tobytes(), before)
+
+
 def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_history():
     """R8 F10/Minor: reject best_feasible.x outside tighter base_bounds and malformed history."""
     problem, _ = _problem(x0=(2.0, 1.0), base_bounds=((0.0, 5.0), (-5.0, 5.0)))
@@ -2262,60 +2329,6 @@ def test_validate_resume_and_run_alm_reject_out_of_bounds_best_feasible_and_bad_
     sf_below_floor["resume_policy"]["update_stationarity_tol"] = 1e-18
     with pytest.raises(ValueError, match="below stationarity_tol"):
         alm_adapter.validate_resume(p_sf_res, c_small_floor, sf_below_floor)
-
-    # Evicted history with max_subproblem_continuations=0 cannot have any evicted stall continuation,
-    # so dividing the genuine outer-513 stationarity tolerance by 10 must be rejected.
-    c_nocont = _controls(
-        argv=(
-            "--alm-max-outer",
-            "514",
-            "--alm-max-subproblem-continuations",
-            "0",
-            "--alm-inner-chunk-maxiter",
-            "1",
-            "--alm-penalty-init",
-            "1.0",
-            "--alm-penalty-scale",
-            "1.0005",
-            "--alm-penalty-max",
-            "100.0",
-            "--alm-trust-radius-init",
-            "0.001",
-            "--alm-trust-radius-grow",
-            "1.0001",
-            "--maxiter",
-            "2000",
-        )
-    )
-    p_nc513, _ = _problem(
-        x0=(20.0, 5.0), limit=10.0, f_scale=100.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
-    )
-    nc513_last: dict | None = None
-
-    def _capture_o513(ckpt):
-        nonlocal nc513_last
-        if int(ckpt.payload["resume_policy"]["completed_outer_iterations"]) == 513:
-            nc513_last = alm_adapter._owned_copy(ckpt.payload)
-            raise _Boom("stop_513")
-
-    with pytest.raises(_Boom):
-        alm_adapter.run_alm(
-            p_nc513,
-            c_nocont,
-            callbacks=alm_adapter.AlmCallbacks(on_outer_boundary=_capture_o513),
-        )
-    assert nc513_last is not None
-    assert int(nc513_last["history"][0]["outer_iteration"]) == 2
-    p_nc513_res, _ = _problem(
-        x0=nc513_last["x"], limit=10.0, f_scale=100.0, base_bounds=((0.0, 200.0), (-10.0, 10.0))
-    )
-    alm_adapter.validate_resume(p_nc513_res, c_nocont, nc513_last)
-    nc513_tight = json.loads(json.dumps(nc513_last))
-    nc513_tight["resume_policy"]["update_stationarity_tol"] = (
-        float(nc513_last["resume_policy"]["update_stationarity_tol"]) * 0.1
-    )
-    with pytest.raises(ValueError, match="not reachable from penalty"):
-        alm_adapter.validate_resume(p_nc513_res, c_nocont, nc513_tight)
 
     # R18b Major #3 & R19 continuation-tightening path: altered update_stationarity_tol after a
     # penalty increase must fail, while a continuation-tightened stationarity tol after a stall
