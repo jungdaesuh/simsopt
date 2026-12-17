@@ -2390,7 +2390,6 @@ def _sdf_group_min_distances(
     samples_by_curve,
     *,
     thresholds: Sequence[float] | None = None,
-    grid_maxima: Sequence[float] | None = None,
     frames_by_curve: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
     block_fields_by_group=None,
 ) -> np.ndarray:
@@ -2422,7 +2421,6 @@ def _sdf_group_min_distances(
     for group, (fields, band) in enumerate(zip(fields_by_group, bands)):
         band_f = float(band)
         threshold = None if thresholds is None else float(thresholds[group])
-        grid_max = None if grid_maxima is None else float(grid_maxima[group])
         block_fields = (
             None if block_fields_by_group is None else block_fields_by_group[group]
         )
@@ -2430,7 +2428,6 @@ def _sdf_group_min_distances(
             float(np.min(screens[group].box_distances))
             for _, _, _, _, _, _, screens in curve_data
         )
-        any_unscreened = False
         if threshold is not None:
             # Pass 1: evaluate screened stations (lb < threshold) ordered so the
             # tightest lower-bound station immediately shrinks group_min.
@@ -2438,10 +2435,7 @@ def _sdf_group_min_distances(
             best_cand: tuple[float, int, int] | None = None
             for c_idx, (_g, _f, _c, _ch, _r, _he, screens) in enumerate(curve_data):
                 smin = screens[group].minima
-                fin_mask = np.isfinite(smin)
-                if not np.all(fin_mask):
-                    any_unscreened = True
-                fin_idx = np.flatnonzero(fin_mask)
+                fin_idx = np.flatnonzero(np.isfinite(smin))
                 if fin_idx.size > 0:
                     lbs = smin[fin_idx]
                     screened_by_curve.append((c_idx, fin_idx, lbs))
@@ -2476,15 +2470,6 @@ def _sdf_group_min_distances(
                 group_min = min(group_min, val)
             if group_min < threshold - _REACH_ROUNDING_SLACK_M:
                 minima[group] = group_min
-                continue
-            if (
-                any_unscreened
-                and grid_max is not None
-                and threshold >= band_f
-                and grid_max <= band_f
-            ):
-                # Every unscreened station satisfies band <= threshold <= T(p) <= band.
-                minima[group] = min(group_min, band_f)
                 continue
         # Pass 2: provably conservative fallback over all unscreened stations
         # (or all stations when thresholds were not provided).
@@ -3202,7 +3187,6 @@ class CurveHardwareSdfKeepout(Optimizable):
                     (_build_sdf_block_min_grid(grid), grid.shape, origin, spacing)
                     for grid, origin, spacing in numpy_fields
                 ),
-                "grid_max": max(float(np.max(grid)) for grid, _, _ in numpy_fields),
                 "margin": float(group.effective_margin_m),
                 "band": float(group.narrow_band_m),
                 "length_scale": scale,
@@ -3495,7 +3479,6 @@ class CurveHardwareSdfKeepout(Optimizable):
             self.half_d,
             samples,
             thresholds=[term["band_nodes"].threshold for term in self.group_fields],
-            grid_maxima=[term["grid_max"] for term in self.group_fields],
             frames_by_curve=frames,
             block_fields_by_group=[term["block_fields"] for term in self.group_fields],
         )

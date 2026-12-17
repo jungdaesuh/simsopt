@@ -3244,6 +3244,61 @@ class TestValidInputExtras(unittest.TestCase):
                 else:
                     self.assertEqual(fast, band)
 
+        # Constant grids filled with non-dyadic narrow bands (where c*(1-t)+c*t
+        # rounds 1 ULP below c) must also match the unpruned brute-force oracle bit-exact.
+        for non_dyadic_band in (0.01, 0.02, 0.17):
+            with self.subTest(case="non_dyadic_exact_band", band=non_dyadic_band):
+                nd_margin = 0.6 * non_dyadic_band
+                nd_grid = np.full((10, 10, 10), non_dyadic_band, dtype=np.float64)
+                nd_group = keepout._HardwareSdfGroup(
+                    label="g",
+                    grid=nd_grid,
+                    origin_m=np.array([0.5, -0.5, -0.5], dtype=np.float64),
+                    spacing_m=0.1,
+                    narrow_band_m=non_dyadic_band,
+                    effective_margin_m=nd_margin,
+                    sign_method="analytic_signed_distance",
+                    fill_value_m=non_dyadic_band,
+                )
+                nd_data = keepout._HardwareSdfData(
+                    manifest_sha256="0" * 64,
+                    data_sha256="0" * 64,
+                    groups=(nd_group,),
+                    safety_margin_m=0.5 * nd_margin,
+                    error_budget_m={
+                        "e_sweep_sample_m": 0.01,
+                        "e_grid_m": 0.0,
+                        "e_sign_m": 0.0,
+                        "e_mesh_m": 0.0,
+                        "e_oracle_mapping_m": 0.0,
+                        "e_total_m": 0.0,
+                    },
+                    documented_gate_only={},
+                    covered_by_other_in_loop={},
+                )
+                nd_term = keepout.CurveHardwareSdfKeepout(
+                    [curve], nd_data, half_w=0.02, half_d=0.02, winding_r0=1.0
+                )
+                nd_fast = nd_term.per_group_proxy_min_clearance_m()["g"]
+                gamma = np.asarray(curve.gamma(), dtype=np.float64)
+                frame = keepout._bracket_frame_arrays(gamma, nd_term.live_winding_r0())
+                coeffs, _ = nd_term._station_samples(0)
+                stations = np.arange(len(gamma), dtype=np.intp)
+                pts = keepout._swept_station_points_numpy(
+                    gamma, frame, stations, np.asarray(coeffs, dtype=np.float64), 0.02, 0.02
+                ).reshape((-1, 3))
+                nd_brute = float(
+                    np.min(
+                        keepout._sdf_gridset_trilinear_numpy(
+                            nd_term.group_fields[0]["numpy_fields"],
+                            pts,
+                            outside_value=non_dyadic_band,
+                        )
+                    )
+                )
+                self.assertEqual(nd_fast, nd_brute)
+                self.assertLess(nd_brute, non_dyadic_band)
+
     def test_station_gridset_lower_bounds_extreme_aabb_sound_without_warnings(self):
         """Extreme >= 2**63 or infinite AABB coordinates must clip before intp cast with zero warnings."""
         grid = np.full((12, 12, 12), 0.04, dtype=np.float64)
