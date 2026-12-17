@@ -1127,6 +1127,96 @@ class RealFieldTests(unittest.TestCase):
         self.assertEqual(residual.J(), ref_val)
         np.testing.assert_allclose(residual.dJ(), ref_grad, rtol=1e-14, atol=1e-15)
 
+    def test_refined_boozer_residual_distinct_biotsavart_and_exact_mode_missing_plu_parity(self):
+        problem, _settings = self._problem(single_stage_qs_weight=0.0)
+        booz = problem.boozer_surface
+        orig_res = dict(booz.res)
+        full_coils = list(problem.biot_savart.coils)
+        problem._terms["res"].objective.recompute_bell()
+        full_keys = list(problem._terms["res"].objective.dJ(partials=True).data.keys())
+
+        # 1. LS mode with reordered and subset distinct biot_savart matches converged keyset/order.
+        distinct_fields = [
+            ("reordered", BiotSavart(list(reversed(full_coils)))),
+            ("subset", BiotSavart(full_coils[:2])),
+        ]
+        for label, field in distinct_fields:
+            with self.subTest(mode="ls", field=label):
+                booz.res = dict(orig_res)
+                booz.need_to_run_code = False
+                res_obj = sso._RefinedBoozerResidual(booz, field, grid_multiplier=1)
+                conv_partial = res_obj.dJ(partials=True)
+                conv_keys = list(conv_partial.data.keys())
+                if label == "subset":
+                    self.assertLess(len(conv_keys), len(full_keys))
+                else:
+                    self.assertEqual(len(conv_keys), len(full_keys))
+                    self.assertNotEqual(conv_keys, full_keys)
+
+                booz.res = dict(orig_res, success=False, PLU=None)
+                booz.need_to_run_code = False
+                res_obj.recompute_bell()
+                self.assertTrue(math.isnan(res_obj.J()))
+                fail_partial = res_obj.dJ(partials=True)
+                self.assertEqual(list(fail_partial.data.keys()), conv_keys)
+                for key, ref_arr in conv_partial.data.items():
+                    self.assertEqual(fail_partial.data[key].shape, ref_arr.shape)
+                    self.assertTrue(np.all(np.isnan(fail_partial.data[key])))
+
+        # 2. Mixed exact mode (constraint_weight != None solved with exact Newton) with subset field + alias.
+        _, _, ma_n, nfp_n, bs_n = get_data("ncsx")
+        phis_n = np.linspace(0.0, 1.0 / nfp_n, 5, endpoint=False)
+        thetas_n = np.linspace(0.0, 1.0, 5, endpoint=False)
+        s_n = SurfaceXYZTensorFourier(
+            mpol=2,
+            ntor=2,
+            stellsym=True,
+            nfp=nfp_n,
+            quadpoints_phi=phis_n,
+            quadpoints_theta=thetas_n,
+        )
+        s_n.fit_to_curve(ma_n, 0.1, flip_theta=True)
+        base_curve0 = (
+            bs_n.coils[0].curve.curve
+            if hasattr(bs_n.coils[0].curve, "curve")
+            else bs_n.coils[0].curve
+        )
+        alias_curve = CurveXYZFourier(
+            base_curve0.quadpoints, base_curve0.order, dofs=base_curve0.dofs
+        )
+        vol_n = Volume(s_n)
+        booz_exact = BoozerSurface(bs_n, s_n, vol_n, vol_n.J(), constraint_weight=1.0)
+        G0_n = sum(abs(c.current.get_value()) for c in bs_n.coils) * simsoptpp.MU0
+        res_ex = booz_exact.solve_residual_equation_exactly_newton(
+            tol=1e-12, maxiter=20, iota=-0.406, G=G0_n
+        )
+        self.assertTrue(res_ex["success"])
+        self.assertEqual(res_ex["type"], "exact")
+
+        sub_bs_n = BiotSavart(list(bs_n.coils[1:2]))
+        refined_exact = sso._RefinedBoozerResidual(
+            booz_exact, sub_bs_n, grid_multiplier=1, weight_inv_modB=False
+        )
+        conv_exact = refined_exact.dJ(partials=True)
+        conv_exact_keys = list(conv_exact.data.keys())
+        self.assertIn(alias_curve, conv_exact_keys)
+        sub_curve = (
+            sub_bs_n.coils[0].curve.curve
+            if hasattr(sub_bs_n.coils[0].curve, "curve")
+            else sub_bs_n.coils[0].curve
+        )
+        self.assertIs(conv_exact_keys[0], sub_curve)
+
+        booz_exact.res = dict(res_ex, success=False, PLU=None)
+        booz_exact.need_to_run_code = False
+        refined_exact.recompute_bell()
+        self.assertTrue(math.isnan(refined_exact.J()))
+        fail_exact = refined_exact.dJ(partials=True)
+        self.assertEqual(list(fail_exact.data.keys()), conv_exact_keys)
+        for key, ref_arr in conv_exact.data.items():
+            self.assertEqual(fail_exact.data[key].shape, ref_arr.shape)
+            self.assertTrue(np.all(np.isnan(fail_exact.data[key])))
+
     @staticmethod
     def _trial_x(problem):
         x0 = problem.x.copy()

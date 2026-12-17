@@ -1,6 +1,7 @@
 """Stage-2 driver, objectives, ALM rows, packets and valid-input contract."""
 
 import atexit
+import dataclasses
 import json
 import math
 import os
@@ -1921,12 +1922,13 @@ class FixRegressionTests(SharedProblemsTestCase):
         alm_adapter.alm_available(),
         "requires optional simsopt-alm with simsopt_alm.measurement",
     )
-    def test_alm_seed_clipped_into_winding_surface_corridor(self):
+    def test_fresh_out_of_corridor_winding_radii_rejected_before_alm(self):
+        """Fresh out-of-corridor winding radii raise before ALM runs instead of silently clipping."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             spec = _write_spec(
                 root,
-                "clip_spec.json",
+                "out_of_corridor_spec.json",
                 winding_surface_major_radius_m=3.2,
                 winding_surface_major_radius_min_m=2.6,
                 winding_surface_major_radius_max_m=3.0,
@@ -1935,31 +1937,16 @@ class FixRegressionTests(SharedProblemsTestCase):
                 winding_minor_radius_max_m=1.2,
                 coil_plasma_min_dist_m=0.1,
             )
-            captured = {}
+            alm_calls = [0]
 
-            def fake_alm(
-                problem,
-                controls,
-                *,
-                callbacks=alm_adapter.AlmCallbacks(),
-                resume=None,
-            ):
-                captured["problem"] = problem
-                return SimpleNamespace(
-                    x=np.array(problem.x0, copy=True),
-                    nit=0,
-                    success=True,
-                    termination_reason="spy_alm",
-                    results_fields=lambda: {
-                        "ALM_SUCCESS": True,
-                        "ALM_CONVERGED_TO_TOLERANCES": False,
-                        "ALM_TERMINATION_REASON": "spy_alm",
-                    },
-                )
+            def fail_if_called(*args, **kwargs):
+                alm_calls[0] += 1
+                raise AssertionError("run_alm must not be called for out-of-corridor fresh radii")
 
+            out_dir = root / "out"
             argv = _base_argv(
                 spec,
-                root / "out",
+                out_dir,
                 "--filament-only",
                 "--constraint-method",
                 "alm",
@@ -1969,21 +1956,13 @@ class FixRegressionTests(SharedProblemsTestCase):
                 "--winding-surface-free-minor",
             )
             with mock.patch.object(
-                alm_adapter, "run_alm", side_effect=fake_alm
+                alm_adapter, "run_alm", side_effect=fail_if_called
             ):
-                code = run_stage2.main(argv)
-            self.assertEqual(code, 0)
-            alm_problem = captured["problem"]
-            values = {
-                name.rsplit(":", 1)[-1]: value
-                for name, value in zip(
-                    alm_problem.dof_names,
-                    np.asarray(alm_problem.x0, dtype=float),
-                )
-            }
-            self.assertEqual(values["rc(0,0)"], 3.0)
-            self.assertEqual(values["rc(1,0)"], 1.2)
-            self.assertEqual(values["zs(1,0)"], 1.2)
+                with self.assertRaisesRegex(ValueError, "outside DeviceSpec bounds"):
+                    run_stage2.main(argv)
+            self.assertEqual(alm_calls[0], 0)
+            self.assertFalse((out_dir / "results.json").exists())
+            self.assertFalse((out_dir / "biot_savart_opt.json").exists())
 
     def test_finite_build_inner_radius_margin_uses_device_spec(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -3451,6 +3430,281 @@ class KeepoutWiringTests(SharedProblemsTestCase):
             export_prob.winding_surface.set_rc(0, 0, 3.25)
             with self.assertRaisesRegex(ValueError, "exported Stage-2.*outside DeviceSpec"):
                 export_prob.validate_export_winding_bounds()
+
+    def test_fresh_out_of_corridor_banana_surf_radius_fails_fast_all_modes(self):
+        """Fresh out-of-corridor --banana-surf-radius fails before optimization in all modes."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root, "corridor_failfast_spec.json")
+            device = constraint_table.load_device_spec(spec)
+            below = device.winding_minor_radius_min_m - 0.05
+            above = device.winding_minor_radius_max_m + 0.05
+
+            modes = [
+                ("init_only", ["--init-only"]),
+                ("penalty", ["--constraint-method", "penalty", "--maxiter", "1"]),
+            ]
+            if alm_adapter.alm_available():
+                modes.append(
+                    (
+                        "alm",
+                        [
+                            "--constraint-method",
+                            "alm",
+                            "--maxiter",
+                            "1",
+                            "--alm-max-outer-iters",
+                            "1",
+                            "--alm-max-inner-attempts",
+                            "1",
+                            "--alm-max-subproblem-continuations",
+                            "0",
+                        ],
+                    )
+                )
+
+            for radius_tag, radius_val in (("below", below), ("above", above)):
+                for minor_tag, minor_flags in (
+                    ("fixed_minor", []),
+                    ("free_minor", ["--winding-surface-free-minor"]),
+                ):
+                    for mode_tag, mode_flags in modes:
+                        with self.subTest(
+                            radius=radius_tag, minor=minor_tag, mode=mode_tag
+                        ):
+                            out = root / f"{radius_tag}_{minor_tag}_{mode_tag}"
+                            evals = [0]
+                            orig_vg = stage2_objectives.Stage2Problem.value_and_grad
+                            orig_alm = stage2_objectives.Stage2Problem.evaluate_alm_raw
+
+                            def spy_vg(problem_self, x, _orig=orig_vg, _cnt=evals):
+                                _cnt[0] += 1
+                                return _orig(problem_self, x)
+
+                            def spy_alm(problem_self, x, _orig=orig_alm, _cnt=evals):
+                                _cnt[0] += 1
+                                return _orig(problem_self, x)
+
+                            with (
+                                mock.patch.object(
+                                    stage2_objectives.Stage2Problem,
+                                    "value_and_grad",
+                                    autospec=True,
+                                    side_effect=spy_vg,
+                                ),
+                                mock.patch.object(
+                                    stage2_objectives.Stage2Problem,
+                                    "evaluate_alm_raw",
+                                    autospec=True,
+                                    side_effect=spy_alm,
+                                ),
+                            ):
+                                with self.assertRaisesRegex(
+                                    ValueError,
+                                    "--banana-surf-radius.*outside DeviceSpec bounds",
+                                ):
+                                    run_stage2.main(
+                                        _base_argv(
+                                            spec,
+                                            out,
+                                            "--filament-only",
+                                            "--banana-surf-radius",
+                                            str(radius_val),
+                                            *minor_flags,
+                                            *mode_flags,
+                                        )
+                                    )
+                            self.assertEqual(evals[0], 0)
+                            self.assertFalse(out.exists())
+                            self.assertFalse((out / "results.json").exists())
+                            self.assertFalse((out / "biot_savart_opt.json").exists())
+
+            # Programmatic Stage2Problem(settings) must also reject out-of-corridor fresh radii
+            # in _build_fresh_coils() for both fixed and free size modes.
+            for minor_tag, minor_flags in (
+                ("fixed_minor", []),
+                ("free_minor", ["--winding-surface-free-minor"]),
+            ):
+                with self.subTest(programmatic=minor_tag):
+                    valid_settings = _settings(
+                        self.parser,
+                        spec,
+                        root / f"prog_{minor_tag}",
+                        "--filament-only",
+                        "--init-only",
+                        *minor_flags,
+                    )
+                    bad_settings = dataclasses.replace(
+                        valid_settings, banana_surf_radius=below
+                    )
+                    with self.assertRaisesRegex(
+                        ValueError, "fresh Stage-2 build.*outside DeviceSpec bounds"
+                    ):
+                        stage2_objectives.Stage2Problem(bad_settings)
+
+            # In-corridor boundary radius still builds and exports cleanly.
+            ok_out = root / "in_corridor_boundary"
+            self.assertEqual(
+                run_stage2.main(
+                    _base_argv(
+                        spec,
+                        ok_out,
+                        "--filament-only",
+                        "--banana-surf-radius",
+                        str(device.winding_minor_radius_min_m),
+                        "--winding-surface-free-minor",
+                        "--init-only",
+                    )
+                ),
+                0,
+            )
+            self.assertTrue((ok_out / "results.json").is_file())
+            self.assertTrue((ok_out / "biot_savart_opt.json").is_file())
+
+    def test_checked_bound_pair_and_gson_reload_reject_same_sign_infinite_bounds(self):
+        """Reject (+inf, +inf) and (-inf, -inf) in _checked_bound_pair, GSON reload, and bounds builders."""
+        for pair in ((math.inf, math.inf), (-math.inf, -math.inf)):
+            with self.subTest(pair=pair):
+                with self.assertRaisesRegex(ValueError, "degenerate infinite bounds"):
+                    stage2_objectives._checked_bound_pair(
+                        "x", pair[0], pair[1], context="unit"
+                    )
+        with self.assertRaisesRegex(ValueError, "inconsistent bounds"):
+            stage2_objectives._checked_bound_pair(
+                "x", math.inf, -math.inf, context="unit"
+            )
+        for valid_pair in (
+            (-math.inf, math.inf),
+            (-math.inf, 1.0),
+            (0.0, math.inf),
+            (0.5, 1.5),
+            (0.5, 0.5),
+        ):
+            self.assertEqual(
+                stage2_objectives._checked_bound_pair(
+                    "x", valid_pair[0], valid_pair[1], context="unit"
+                ),
+                valid_pair,
+            )
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root, "inf_bounds_spec.json")
+            base_prob, _ = _problem(
+                self.parser,
+                spec,
+                root / "seed_src",
+                "--filament-only",
+                "--init-only",
+                "--winding-surface-free-mpol",
+                "1",
+                "--winding-surface-free-ntor",
+                "1",
+            )
+            curve_dof = base_prob.banana_curve.local_full_dof_names[0]
+            for target_kind in ("curve", "winding_surface"):
+                for bound_val in (math.inf, -math.inf):
+                    with self.subTest(target=target_kind, bound=bound_val):
+                        seed_path = root / f"bad_{target_kind}_{bound_val}.json"
+                        base_prob.biot_savart.save(str(seed_path))
+                        loaded = simsopt_load(str(seed_path))
+                        _, ban = stage2_objectives._partition_loaded_coils(
+                            loaded, seed_path
+                        )
+                        master = stage2_objectives._resolve_master_cws_curve(
+                            ban[0].curve
+                        )
+                        if target_kind == "curve":
+                            master.set_lower_bound(curve_dof, bound_val)
+                            master.set_upper_bound(curve_dof, bound_val)
+                        else:
+                            master.surf.set_lower_bound("rc(0,1)", bound_val)
+                            master.surf.set_upper_bound("rc(0,1)", bound_val)
+                        run_stage2._save_optimizable_atomic(loaded, seed_path)
+
+                        for mode_flags in (
+                            ["--init-only"],
+                            ["--constraint-method", "penalty", "--maxiter", "1"],
+                        ):
+                            with self.assertRaisesRegex(
+                                ValueError, "degenerate infinite bounds"
+                            ):
+                                run_stage2.main(
+                                    _base_argv(
+                                        spec,
+                                        root / f"out_{target_kind}_{bound_val}_{mode_flags[0]}",
+                                        "--filament-only",
+                                        "--stage2-bs-path",
+                                        str(seed_path),
+                                        *mode_flags,
+                                    )
+                                )
+
+            # Post-construction mutation must also be rejected by penalty and ALM bound builders.
+            mut_prob, _ = _problem(
+                self.parser, spec, root / "mut_prob", "--filament-only", "--init-only"
+            )
+            for bound_val in (math.inf, -math.inf):
+                mut_prob.banana_curve.set_lower_bound(curve_dof, bound_val)
+                mut_prob.banana_curve.set_upper_bound(curve_dof, bound_val)
+                with self.assertRaisesRegex(ValueError, "degenerate infinite bounds"):
+                    mut_prob._penalty_bounds()
+                with self.assertRaisesRegex(ValueError, "degenerate infinite bounds"):
+                    mut_prob._alm_base_bounds()
+
+    def test_winding_surface_superseded_bounds_returns_deep_copy(self):
+        """Mutating returned superseded bounds dict/lists cannot alias Stage2Problem state."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root, "deepcopy_spec.json")
+            seed_prob, _ = _problem(
+                self.parser,
+                spec,
+                root / "seed",
+                "--filament-only",
+                "--init-only",
+                "--winding-surface-free-r0",
+            )
+            seed_prob.winding_surface.set_rc(0, 0, 2.6)
+            seed_prob.winding_surface.set_lower_bound("rc(0,0)", 2.75)
+            seed_prob.winding_surface.set_upper_bound("rc(0,0)", 3.10)
+            seed_path = root / "stale.json"
+            run_stage2._save_optimizable_atomic(seed_prob.biot_savart, seed_path)
+
+            reloaded, _ = _problem(
+                self.parser,
+                spec,
+                root / "reload",
+                "--filament-only",
+                "--stage2-bs-path",
+                str(seed_path),
+                "--init-only",
+            )
+            snapshot = reloaded.winding_surface_superseded_bounds
+            self.assertEqual(snapshot["rc(0,0)"]["applied_bounds_m"], [2.6, 3.0])
+            self.assertEqual(snapshot["rc(0,0)"]["stored_bounds_m"], [2.75, 3.10])
+
+            # Mutate nested lists, nested dict, and outer dict on caller copy.
+            snapshot["rc(0,0)"]["applied_bounds_m"].append(999.0)
+            snapshot["rc(0,0)"]["stored_bounds_m"][0] = -123.0
+            snapshot["rc(0,0)"]["value_m"] = -1.0
+            snapshot["injected"] = {"value_m": 0.0}
+
+            fresh_view = reloaded.winding_surface_superseded_bounds
+            self.assertNotIn("injected", fresh_view)
+            self.assertEqual(fresh_view["rc(0,0)"]["value_m"], 2.6)
+            self.assertEqual(fresh_view["rc(0,0)"]["stored_bounds_m"], [2.75, 3.10])
+            self.assertEqual(fresh_view["rc(0,0)"]["applied_bounds_m"], [2.6, 3.0])
+
+            for prop_name in (
+                "winding_surface_superseded_bounds",
+                "actual_winding_surface_free_r0",
+                "actual_winding_surface_free_minor",
+                "actual_winding_surface_free_mpol",
+                "actual_winding_surface_free_ntor",
+            ):
+                prop = getattr(stage2_objectives.Stage2Problem, prop_name)
+                self.assertTrue(bool(prop.__doc__ and prop.__doc__.strip()), prop_name)
 
     def test_stage2_alm_single_hardware_scan_and_no_unused_smooth(self):
         """Stage-2 ALM raw evaluation runs one per-group clearance scan and zero smooth calls."""

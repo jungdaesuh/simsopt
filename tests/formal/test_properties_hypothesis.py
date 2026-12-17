@@ -491,6 +491,60 @@ def test_checkpoint_atomic_write_crash_and_resume_contract_replay(tmp_path, monk
     assert resumed_outcome.outer_iterations >= start_outer + 1
 
 
+def _unpruned_sdf_group_min(term: keepout.CurveHardwareSdfKeepout, group_index: int = 0) -> float:
+    """Completely unpruned brute-force oracle: no AABB, KD-tree, threshold, or block-min pruning."""
+    tf = term.group_fields[group_index]
+    fields = tf["numpy_fields"]
+    band = float(tf["band"])
+    margin = float(tf["margin"])
+    winding = term.live_winding_r0()
+    reach = np.sqrt(3.0) * max(spacing for _, _, spacing in fields) + keepout._REACH_ROUNDING_SLACK_M
+    witness_reach = margin + reach
+
+    # Collect every visible strictly-interior (< 0) node directly from the raw grids.
+    inside_parts = []
+    for index, (grid, origin, spacing) in enumerate(fields):
+        nodes = np.argwhere(keepout._sdf_inside(grid))
+        if nodes.size == 0:
+            continue
+        pts = origin + nodes * spacing
+        visible = np.ones(pts.shape[0], dtype=bool)
+        for patch_grid, patch_origin, patch_spacing in fields[index + 1 :]:
+            local = (pts - patch_origin) / patch_spacing
+            covered = np.all(
+                (local >= 0.0) & (local <= np.asarray(patch_grid.shape) - 1), axis=1
+            )
+            visible &= ~covered
+        if np.any(visible):
+            inside_parts.append(pts[visible])
+    inside_pos = np.concatenate(inside_parts, axis=0) if inside_parts else np.empty((0, 3))
+
+    best = np.inf
+    for c_idx, curve in enumerate(term.curves):
+        gamma = np.asarray(curve.gamma(), dtype=np.float64)
+        frame = keepout._bracket_frame_arrays(gamma, winding)
+        tangent, tangential, radial, half_seg = frame
+        coeffs, _ = term._station_samples(c_idx)
+        if inside_pos.shape[0] > 0:
+            for st in range(len(gamma)):
+                axes = np.stack((tangent[st], tangential[st], radial[st]))
+                overhang = np.abs((inside_pos - gamma[st]) @ axes.T) - (
+                    half_seg[st],
+                    term.half_w,
+                    term.half_d,
+                )
+                dmin = float(np.min(keepout._box_signed_distance(overhang, np)))
+                if dmin <= witness_reach:
+                    best = min(best, dmin)
+        all_stations = np.arange(len(gamma), dtype=np.intp)
+        pts = keepout._swept_station_points_numpy(
+            gamma, frame, all_stations, np.asarray(coeffs, dtype=np.float64), term.half_w, term.half_d
+        ).reshape((-1, 3))
+        vals = keepout._sdf_gridset_trilinear_numpy(fields, pts, outside_value=band)
+        best = min(best, float(np.min(vals)))
+    return best
+
+
 @h_settings(max_examples=40, deadline=None)
 @given(
     seed=st.integers(min_value=0, max_value=10_000),
@@ -499,7 +553,7 @@ def test_checkpoint_atomic_write_crash_and_resume_contract_replay(tmp_path, monk
     with_patch=st.booleans(),
 )
 def test_sdf_block_min_and_screened_scan_exact_on_random_grids(seed, grid_shift, margin, with_patch):
-    """Exactness property: screened + block-min SDF scan equals unscreened full scan bit-for-bit."""
+    """Exactness property: screened + block-min SDF scan equals unscreened and unpruned brute-force oracles bit-for-bit."""
     rng = np.random.default_rng(seed)
     base_grid = np.ascontiguousarray(
         grid_shift + rng.uniform(-0.01, 0.03, size=(11, 11, 11)), dtype=np.float64
@@ -555,7 +609,7 @@ def test_sdf_block_min_and_screened_scan_exact_on_random_grids(seed, grid_shift,
     )
     fast_val = term.per_group_proxy_min_clearance_m()["rand"]
     samples = [term._station_samples(0)]
-    brute_val = float(
+    unscreened_val = float(
         keepout._sdf_group_min_distances(
             term.curves,
             term.live_winding_r0(),
@@ -566,7 +620,9 @@ def test_sdf_block_min_and_screened_scan_exact_on_random_grids(seed, grid_shift,
             samples,
         )[0]
     )
-    assert fast_val == brute_val
+    unpruned_val = _unpruned_sdf_group_min(term, group_index=0)
+    assert fast_val == unscreened_val
+    assert fast_val == unpruned_val
 
 
 @h_settings(max_examples=80, deadline=None)

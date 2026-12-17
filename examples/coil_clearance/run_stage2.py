@@ -532,6 +532,28 @@ def _stage2_settings_from_args(args: argparse.Namespace) -> _Stage2Settings:
         "winding_minor_radius_m",
         "--banana-surf-radius",
     )
+    if device is not None and seed_path is None:
+        if not (
+            device.winding_minor_radius_min_m
+            <= banana_surf_radius
+            <= device.winding_minor_radius_max_m
+        ):
+            raise ValueError(
+                f"--banana-surf-radius={banana_surf_radius} m is outside "
+                f"DeviceSpec bounds [{device.winding_minor_radius_min_m}, "
+                f"{device.winding_minor_radius_max_m}] m"
+            )
+        if not (
+            device.winding_surface_major_radius_min_m
+            <= device.winding_surface_major_radius_m
+            <= device.winding_surface_major_radius_max_m
+        ):
+            raise ValueError(
+                "DeviceSpec winding_surface_major_radius_m="
+                f"{device.winding_surface_major_radius_m} m is outside "
+                f"DeviceSpec bounds [{device.winding_surface_major_radius_min_m}, "
+                f"{device.winding_surface_major_radius_max_m}] m"
+            )
     tf_current = _real(
         "--tf-current-A", _device_default(args, "tf_current_A", device, "tf_current_default_a", "--tf-current-A")
     )
@@ -1747,6 +1769,24 @@ def _results_payload(
     return result
 
 
+def _check_initial_dofs_in_bounds(
+    dof_names: Sequence[str],
+    x0: np.ndarray,
+    bounds: Sequence[tuple[float | None, float | None]] | None,
+    *,
+    loaded_seed: bool,
+) -> None:
+    """Reject initial DOFs outside optimizer bounds instead of silently clipping."""
+    if bounds is None:
+        return
+    label = "loaded Stage-2 seed DOF" if loaded_seed else "Stage-2 initial DOF"
+    for name, value, (lo, hi) in zip(dof_names, x0, bounds):
+        if (lo is not None and value < lo) or (hi is not None and value > hi):
+            raise ValueError(
+                f"{label} {name!r}={value} is outside optimizer bounds [{lo}, {hi}]"
+            )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run Stage 2; returns 0 on a completed run (feasible or not).
 
@@ -1792,13 +1832,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif method == "penalty":
         bounds = problem._penalty_bounds()
         x0 = problem.x.copy()
-        if settings.stage2_bs_path is not None:
-            for name, value, (lo, hi) in zip(problem.dof_names, x0, bounds):
-                if (lo is not None and value < lo) or (hi is not None and value > hi):
-                    raise ValueError(
-                        f"loaded Stage-2 seed DOF {name!r}={value} is outside "
-                        f"optimizer bounds [{lo}, {hi}]"
-                    )
+        _check_initial_dofs_in_bounds(
+            problem.dof_names,
+            x0,
+            bounds,
+            loaded_seed=settings.stage2_bs_path is not None,
+        )
         options = {
             "maxiter": int(settings.maxiter),
             "maxcor": int(settings.alm_controls.maxcor),
@@ -1823,23 +1862,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         controls = alm_adapter.alm_controls_from_args(args, stage="stage2")
         bounds = problem._alm_base_bounds()
         x0 = problem.x.copy()
-        if bounds is not None:
-            if settings.stage2_bs_path is not None:
-                for name, value, (lo, hi) in zip(problem.dof_names, x0, bounds):
-                    if (lo is not None and value < lo) or (hi is not None and value > hi):
-                        raise ValueError(
-                            f"loaded Stage-2 seed DOF {name!r}={value} is outside "
-                            f"optimizer bounds [{lo}, {hi}]"
-                        )
-            else:
-                lower = np.array(
-                    [-np.inf if pair[0] is None else pair[0] for pair in bounds]
-                )
-                upper = np.array(
-                    [np.inf if pair[1] is None else pair[1] for pair in bounds]
-                )
-                x0 = np.clip(x0, lower, upper)
-                problem.set_x(x0)
+        _check_initial_dofs_in_bounds(
+            problem.dof_names,
+            x0,
+            bounds,
+            loaded_seed=settings.stage2_bs_path is not None,
+        )
         widths = controls.smoothing
         smoothing_state = stage2_objectives.AlmSmoothingState(
             distance_smoothing=float(widths["distance"]),

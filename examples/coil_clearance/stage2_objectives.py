@@ -10,6 +10,7 @@ not thread-safe.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 import math
@@ -615,6 +616,10 @@ def _checked_bound_pair(name: str, lo: float, hi: float, *, context: str) -> tup
     if lo_f > hi_f:
         raise ValueError(
             f"{context} DOF {name!r} has inconsistent bounds [{lo_f}, {hi_f}]"
+        )
+    if lo_f == math.inf or hi_f == -math.inf:
+        raise ValueError(
+            f"{context} DOF {name!r} has degenerate infinite bounds [{lo_f}, {hi_f}]"
         )
     return lo_f, hi_f
 
@@ -1564,6 +1569,12 @@ class Stage2Problem:
                 device=device,
             )
         )
+        _validate_winding_size_geometry(
+            self._winding_surface,
+            device,
+            context="fresh Stage-2 build",
+            require_free_bounds=True,
+        )
         master = CurveCWSFourierCPP(
             np.linspace(0.0, 1.0, int(settings.num_quadpoints), endpoint=False),
             order=int(settings.order),
@@ -1734,6 +1745,14 @@ class Stage2Problem:
         self._biot_savart = BiotSavart(
             list(self._tf_coils) + list(self._banana_coils)
         )
+        for name, lo, hi in zip(
+            self._biot_savart.dof_names,
+            np.asarray(self._biot_savart.lower_bounds, dtype=float),
+            np.asarray(self._biot_savart.upper_bounds, dtype=float),
+        ):
+            _checked_bound_pair(
+                name, float(lo), float(hi), context="loaded Stage-2 seed"
+            )
         self._tf_current_A = float(self._tf_coils[0].current.get_value())
 
     def _apply_pin_current(self, settings) -> None:
@@ -2550,14 +2569,17 @@ class Stage2Problem:
 
     @property
     def winding_surface_superseded_bounds(self) -> Mapping[str, Mapping[str, object]]:
-        return dict(self._winding_surface_superseded_bounds)
+        """Deep copy of inherited winding-surface size bounds superseded by DeviceSpec."""
+        return copy.deepcopy(self._winding_surface_superseded_bounds)
 
     @property
     def actual_winding_surface_free_r0(self) -> bool:
+        """Whether the winding-surface major-radius mode ``rc(0,0)`` is free."""
         return "rc(0,0)" in self._winding_surface_free_dof_names
 
     @property
     def actual_winding_surface_free_minor(self) -> bool:
+        """Whether either winding-surface minor-radius mode ``rc(1,0)`` or ``zs(1,0)`` is free."""
         return any(
             name in self._winding_surface_free_dof_names
             for name in ("rc(1,0)", "zs(1,0)")
@@ -2565,6 +2587,7 @@ class Stage2Problem:
 
     @property
     def actual_winding_surface_free_mpol(self) -> int:
+        """Maximum free non-size poloidal mode number, at least the requested ``free_mpol``."""
         actual = 0
         for name in self._winding_surface_free_dof_names:
             if name in _WINDING_SIZE_MODES:
@@ -2576,6 +2599,7 @@ class Stage2Problem:
 
     @property
     def actual_winding_surface_free_ntor(self) -> int:
+        """Maximum free non-size toroidal mode number, at least the requested ``free_ntor``."""
         actual = 0
         for name in self._winding_surface_free_dof_names:
             if name in _WINDING_SIZE_MODES:

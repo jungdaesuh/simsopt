@@ -6,6 +6,7 @@ import math
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -3174,6 +3175,138 @@ class TestValidInputExtras(unittest.TestCase):
             self.assertTrue(
                 np.array_equal(term._overlaps[0].gradient, expected_overlap.gradient)
             )
+
+    def test_sdf_fastpath_exact_for_near_band_fill_and_grid_values(self):
+        """Near-band fill or grid values within 1e-15 of band must match unpruned brute force bit-exact."""
+        band = 0.035
+        margin = 0.020
+        curve = CurveXYZFourier(16, 1)
+        curve.set("xc(0)", 1.0)
+        curve.set("xc(1)", 0.2)
+        curve.set("zs(1)", 0.2)
+        cases = (
+            ("fill_below_band", band - 5.0e-16, band - 5.0e-16, -1),
+            ("grid_above_band", band + 5.0e-16, None, 1),
+            ("exact_band_fill", band, band, 0),
+        )
+        for case_name, grid_val, fill_value, rel_sign in cases:
+            with self.subTest(case=case_name):
+                grid = np.full((10, 10, 10), grid_val, dtype=np.float64)
+                group = keepout._HardwareSdfGroup(
+                    label="g",
+                    grid=grid,
+                    origin_m=np.array([0.5, -0.5, -0.5], dtype=np.float64),
+                    spacing_m=0.1,
+                    narrow_band_m=band,
+                    effective_margin_m=margin,
+                    sign_method="analytic_signed_distance",
+                    fill_value_m=fill_value,
+                )
+                sdf_data = keepout._HardwareSdfData(
+                    manifest_sha256="0" * 64,
+                    data_sha256="0" * 64,
+                    groups=(group,),
+                    safety_margin_m=0.5 * margin,
+                    error_budget_m={
+                        "e_sweep_sample_m": 0.01,
+                        "e_grid_m": 0.0,
+                        "e_sign_m": 0.0,
+                        "e_mesh_m": 0.0,
+                        "e_oracle_mapping_m": 0.0,
+                        "e_total_m": 0.0,
+                    },
+                    documented_gate_only={},
+                    covered_by_other_in_loop={},
+                )
+                term = keepout.CurveHardwareSdfKeepout(
+                    [curve], sdf_data, half_w=0.02, half_d=0.02, winding_r0=1.0
+                )
+                fast = term.per_group_proxy_min_clearance_m()["g"]
+                gamma = np.asarray(curve.gamma(), dtype=np.float64)
+                frame = keepout._bracket_frame_arrays(gamma, term.live_winding_r0())
+                coeffs, _ = term._station_samples(0)
+                stations = np.arange(len(gamma), dtype=np.intp)
+                pts = keepout._swept_station_points_numpy(
+                    gamma, frame, stations, np.asarray(coeffs, dtype=np.float64), 0.02, 0.02
+                ).reshape((-1, 3))
+                brute = float(
+                    np.min(
+                        keepout._sdf_gridset_trilinear_numpy(
+                            term.group_fields[0]["numpy_fields"], pts, outside_value=band
+                        )
+                    )
+                )
+                self.assertEqual(fast, brute)
+                if rel_sign < 0:
+                    self.assertLess(fast, band)
+                elif rel_sign > 0:
+                    self.assertGreater(fast, band)
+                else:
+                    self.assertEqual(fast, band)
+
+    def test_station_gridset_lower_bounds_extreme_aabb_sound_without_warnings(self):
+        """Extreme >= 2**63 or infinite AABB coordinates must clip before intp cast with zero warnings."""
+        grid = np.full((12, 12, 12), 0.04, dtype=np.float64)
+        grid[10, 5, 5] = -0.01  # minimum sits in block 1 along x (stride 8)
+        block = keepout._build_sdf_block_min_grid(grid)
+        origin = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        block_fields = ((block, grid.shape, origin, 0.1),)
+        fine_origin = np.array([1.0 - 9.0e-6, 0.0, 0.0], dtype=np.float64)
+        fine_block_fields = ((block, grid.shape, fine_origin, 1.0e-6),)
+        cases = (
+            (
+                "hi_overflow_b0",
+                block_fields,
+                np.array([[1.0e19, 0.5, 0.5]], dtype=np.float64),
+                np.array([[1.0e19, 0.1, 0.1]], dtype=np.float64),
+                -0.01,
+            ),
+            (
+                "hi_overflow_b1_empty_slice_guard",
+                fine_block_fields,
+                np.array([[1.0e14, 5.0e-6, 5.0e-6]], dtype=np.float64),
+                np.array([[1.0e14 - 1.0, 1.0e-6, 1.0e-6]], dtype=np.float64),
+                -0.01,
+            ),
+            (
+                "lo_negative_overflow_covers_all",
+                block_fields,
+                np.array([[-1.0e19, 0.5, 0.5]], dtype=np.float64),
+                np.array([[1.0e19 + 2048.0, 0.1, 0.1]], dtype=np.float64),
+                -0.01,
+            ),
+            (
+                "lo_negative_overflow_block0_only",
+                block_fields,
+                np.array([[-1.0e19, 0.5, 0.5]], dtype=np.float64),
+                np.array([[1.0e19, 0.1, 0.1]], dtype=np.float64),
+                0.04,
+            ),
+            (
+                "infinite_extents",
+                block_fields,
+                np.array([[0.5, 0.5, 0.5]], dtype=np.float64),
+                np.array([[np.inf, 0.1, 0.1]], dtype=np.float64),
+                -0.01,
+            ),
+            (
+                "normal_block0_only",
+                block_fields,
+                np.array([[0.2, 0.5, 0.5]], dtype=np.float64),
+                np.array([[0.1, 0.1, 0.1]], dtype=np.float64),
+                0.04,
+            ),
+        )
+        for name, fields, gamma, half_extents, expected_lb in cases:
+            with self.subTest(case=name):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    lb, in_grid = keepout._station_gridset_lower_bounds(
+                        gamma, half_extents, fields, band=0.05
+                    )
+                self.assertEqual(caught, [])
+                self.assertTrue(bool(in_grid[0]))
+                self.assertEqual(float(lb[0]), expected_lb)
 
 
 if __name__ == "__main__":

@@ -2319,9 +2319,9 @@ def _station_gridset_lower_bounds(
         hit_idx = np.flatnonzero(overlaps)
         if hit_idx.size == 0:
             continue
-        max_cell = np.asarray(shape, dtype=np.intp) - 2
-        c_lo = np.clip(np.floor(local_lo[hit_idx]).astype(np.intp), 0, max_cell)
-        c_hi = np.clip(np.floor(local_hi[hit_idx]).astype(np.intp), 0, max_cell)
+        max_cell = np.asarray(shape, dtype=np.float64) - 2.0
+        c_lo = np.clip(np.floor(local_lo[hit_idx]), 0.0, max_cell).astype(np.intp)
+        c_hi = np.clip(np.floor(local_hi[hit_idx]), 0.0, max_cell).astype(np.intp)
         b_lo = c_lo // stride
         b_hi = c_hi // stride
         for pos, st in enumerate(hit_idx.tolist()):
@@ -2480,8 +2480,8 @@ def _sdf_group_min_distances(
             if (
                 any_unscreened
                 and grid_max is not None
-                and threshold >= band_f - 1.0e-15
-                and grid_max <= band_f + 1.0e-15
+                and threshold >= band_f
+                and grid_max <= band_f
             ):
                 # Every unscreened station satisfies band <= threshold <= T(p) <= band.
                 minima[group] = min(group_min, band_f)

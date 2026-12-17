@@ -971,7 +971,11 @@ class _RefinedBoozerResidual(Optimizable):
         if self._dJ is None:
             self.compute()
         return (
-            _nan_boozer_derivative(self.boozer_surface, extra_biotsavart=self.biotsavart)
+            _nan_boozer_derivative(
+                self.boozer_surface,
+                extra_biotsavart=self.biotsavart,
+                ls_adjoint_uses_extra=True,
+            )
             if self._dJ is None
             else self._dJ
         )

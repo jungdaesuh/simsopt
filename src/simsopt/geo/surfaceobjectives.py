@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+
 import numpy as np
 from scipy import constants
 
@@ -50,8 +52,33 @@ def _boozer_plu_or_none(res):
     )
 
 
+def _boozer_solve_type(booz_surf):
+    """Return the active solve mode (``'ls'`` or ``'exact'``) for ``booz_surf``."""
+    res = getattr(booz_surf, 'res', None)
+    if isinstance(res, Mapping):
+        solve_type = res.get('type')
+        if solve_type is not None:
+            return solve_type
+    return getattr(booz_surf, 'boozer_type', None)
+
+
 def _zero_field_derivative(biotsavart):
+    """Return a zero-valued ``Derivative`` matching ``biotsavart.B_vjp`` keyset and order."""
+    bfields = getattr(biotsavart, 'Bfields', None)
+    if bfields is not None:
+        return sum(
+            (
+                _zero_field_derivative(bf)
+                for bf in bfields
+                if np.any(bf.dofs_free_status)
+            ),
+            Derivative({}),
+        )
     coils = getattr(biotsavart, '_coils', None)
+    if coils is None:
+        candidate = getattr(biotsavart, 'coils', None)
+        if candidate is not None and not callable(candidate):
+            coils = candidate
     if coils is None:
         return Derivative({})(biotsavart, as_derivative=True)
     return sum(
@@ -67,18 +94,29 @@ def _zero_field_derivative(biotsavart):
     )
 
 
-def _nan_boozer_derivative(booz_surf, extra_biotsavart=None):
-    """Return an all-NaN ``Derivative`` matching the coil/current keyset of ``booz_surf``."""
-    biotsavart = booz_surf.biotsavart
-    zero_deriv = _zero_field_derivative(biotsavart)
-    if (
-        extra_biotsavart is not None
-        and extra_biotsavart is not biotsavart
-        and getattr(extra_biotsavart, '_coils', None) != getattr(biotsavart, '_coils', None)
-    ):
-        zero_deriv = zero_deriv + _zero_field_derivative(extra_biotsavart)
-    if getattr(booz_surf, 'boozer_type', None) == 'exact':
-        zero_deriv = zero_deriv + Derivative({})(biotsavart, as_derivative=True)
+def _nan_boozer_derivative(booz_surf, extra_biotsavart=None, *, ls_adjoint_uses_extra=False):
+    """Return an all-NaN ``Derivative`` matching converged ``compute()`` keyset and order.
+
+    ``extra_biotsavart``, when given, is ordered first (direct term) before the
+    surface adjoint. When ``ls_adjoint_uses_extra`` is True in ``'ls'`` mode,
+    only ``extra_biotsavart`` contributes, matching ``BoozerResidual``'s LS path.
+    """
+    solve_type = _boozer_solve_type(booz_surf)
+    surface_biotsavart = booz_surf.biotsavart
+    if extra_biotsavart is None:
+        zero_deriv = _zero_field_derivative(surface_biotsavart)
+        adjoint_biotsavart = surface_biotsavart
+    else:
+        zero_deriv = _zero_field_derivative(extra_biotsavart)
+        adjoint_biotsavart = (
+            extra_biotsavart
+            if (ls_adjoint_uses_extra and solve_type == 'ls')
+            else surface_biotsavart
+        )
+        if adjoint_biotsavart is not extra_biotsavart:
+            zero_deriv = zero_deriv + _zero_field_derivative(adjoint_biotsavart)
+    if solve_type == 'exact':
+        zero_deriv = zero_deriv + Derivative({})(adjoint_biotsavart, as_derivative=True)
     return Derivative({k: np.full_like(v, np.nan, dtype=float) for k, v in zero_deriv.data.items()})
 
 
@@ -1303,7 +1341,11 @@ class BoozerResidual(Optimizable):
         if self._dJ is None:
             self.compute()
         return (
-            _nan_boozer_derivative(self.boozer_surface, extra_biotsavart=self.biotsavart)
+            _nan_boozer_derivative(
+                self.boozer_surface,
+                extra_biotsavart=self.biotsavart,
+                ls_adjoint_uses_extra=True,
+            )
             if self._dJ is None
             else self._dJ
         )

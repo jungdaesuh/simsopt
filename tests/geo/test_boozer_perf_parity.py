@@ -4,9 +4,12 @@ implicit-differentiation VJP, the opt-in Chord-Newton warm start, and the OpenMP
 C++ kernels for the Boozer residual, the volume Hessian and Biot-Savart.
 """
 import hashlib
+import importlib.util
 import io
+import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import unittest
@@ -20,6 +23,7 @@ import simsoptpp as sopp
 from simsopt.configs.zoo import get_data
 from simsopt.field.biotsavart import BiotSavart
 from simsopt.field.coil import Coil, Current
+from simsopt.field.magneticfield import MagneticFieldSum
 from simsopt.geo.boozersurface import CHORD_NEWTON_ABORT_REASONS, BoozerSurface
 from simsopt.geo.curvexyzfourier import CurveXYZFourier
 from simsopt.geo.surfaceobjectives import (
@@ -32,11 +36,13 @@ from simsopt.geo.surfaceobjectives import (
     Volume,
     VolumeBoozer,
     _boozer_lsqgrad_vjp_from_residual_state,
+    _nan_boozer_derivative,
     boozer_lsqgrad_dcoils_vjp,
     boozer_surface_dlsqgrad_dcoils_vjp,
     boozer_surface_residual,
     boozer_surface_residual_dB,
 )
+from simsopt.geo.surfacexyztensorfourier import SurfaceXYZTensorFourier
 from simsopt.objectives.utilities import QuadraticPenalty
 from .surface_test_helpers import get_boozer_surface, get_surface
 
@@ -1109,6 +1115,339 @@ print(json.dumps(h, sort_keys=True))
                 vals_by_sym[(label_kind, False)][1],
                 rtol=1e-9,
             )
+
+    def test_nan_boozer_derivative_matches_converged_keyset_and_order_across_fields_and_modes(self):
+        """Missing-PLU NaN derivatives match converged keyset, insertion order, and shapes across all modes."""
+        # 1. Heterogeneous coil orders (9-DOF fixed coil + 99-DOF coils) with reordered/subset fields in LS mode.
+        _, _, ma, nfp, bs_base = get_data("giuliani")
+        tf_curve = CurveXYZFourier(16, 1)
+        tf_curve.set("xc(0)", 1.0)
+        tf_curve.set("xc(1)", 0.5)
+        tf_curve.set("zs(1)", 0.5)
+        tf_curve.fix_all()
+        tf_curr = Current(0.0)
+        tf_curr.fix_all()
+        coils = [Coil(tf_curve, tf_curr)] + list(bs_base.coils)
+        bs = BiotSavart(coils)
+        rev_bs = BiotSavart(list(reversed(coils)))
+        sub_bs = BiotSavart(list(coils[:3]))
+
+        phis = np.linspace(0, 1 / (2 * nfp), 8, endpoint=False)
+        thetas = np.linspace(0, 1, 8, endpoint=False)
+        s = SurfaceXYZTensorFourier(
+            mpol=3, ntor=3, stellsym=True, nfp=nfp, quadpoints_phi=phis, quadpoints_theta=thetas
+        )
+        s.fit_to_curve(ma, 0.1, flip_theta=True)
+        vol = Volume(s)
+        booz = BoozerSurface(
+            bs, s, vol, vol.J(), constraint_weight=1.0,
+            options={"verbose": False, "bfgs_tol": 1e-10, "newton_tol": 1e-11},
+        )
+        G0 = sum(abs(c.current.get_value()) for c in bs.coils) * constants.mu_0
+        res0 = booz.run_code(0.4, G=G0)
+        self.assertTrue(res0["success"])
+
+        # Disjoint free and fixed BiotSavart instances for MagneticFieldSum tests.
+        _, _, _, _, bs_extra_free = get_data("giuliani")
+        _, _, _, _, bs_extra_fixed = get_data("giuliani")
+        bs_extra_fixed.fix_all()
+        field_sum_mixed = MagneticFieldSum([bs_extra_fixed, bs_extra_free, rev_bs])
+
+        ls_cases = [
+            ("nqs_reordered_hetero", NonQuasiSymmetricRatio(booz, rev_bs, sDIM=6)),
+            ("nqs_subset_hetero", NonQuasiSymmetricRatio(booz, sub_bs, sDIM=6)),
+            ("br_reordered_hetero", BoozerResidual(booz, rev_bs)),
+            ("br_subset_hetero", BoozerResidual(booz, sub_bs)),
+            ("nqs_magnetic_field_sum", NonQuasiSymmetricRatio(booz, field_sum_mixed, sDIM=6)),
+        ]
+        full_n_keys = len(Iotas(booz).dJ(partials=True).data)
+        conv_partials = {}
+        for name, obj in ls_cases:
+            conv_partials[name] = obj.dJ(partials=True)
+
+        booz.res = dict(res0, success=False, PLU=None)
+        booz.need_to_run_code = False
+        for name, obj in ls_cases:
+            with self.subTest(case=name):
+                obj.recompute_bell()
+                self.assertTrue(math.isnan(obj.J()))
+                fail_d = obj.dJ(partials=True)
+                conv_d = conv_partials[name]
+                self.assertEqual(list(fail_d.data.keys()), list(conv_d.data.keys()))
+                for k, ref_arr in conv_d.data.items():
+                    self.assertEqual(fail_d.data[k].shape, ref_arr.shape)
+                    self.assertTrue(np.all(np.isnan(fail_d.data[k])))
+
+        # Non-vacuity checks: subset BR drops extra surface coils; MagneticFieldSum keeps free and skips fixed.
+        self.assertLess(len(conv_partials["br_subset_hetero"].data), full_n_keys)
+        self.assertEqual(len(conv_partials["nqs_subset_hetero"].data), full_n_keys)
+        self.assertIs(next(iter(conv_partials["nqs_reordered_hetero"].data.keys())), coils[-1].curve.curve)
+        self.assertIs(next(iter(conv_partials["br_reordered_hetero"].data.keys())), coils[-1].curve.curve)
+        sum_keys = list(conv_partials["nqs_magnetic_field_sum"].data.keys())
+        extra_free_curves = {c.curve.curve if hasattr(c.curve, "curve") else c.curve for c in bs_extra_free.coils}
+        extra_fixed_curves = {c.curve.curve if hasattr(c.curve, "curve") else c.curve for c in bs_extra_fixed.coils}
+        self.assertTrue(extra_free_curves.issubset(sum_keys))
+        self.assertTrue(extra_fixed_curves.isdisjoint(sum_keys))
+
+        # Direct _nan_boozer_derivative call on non-_coils MagneticFieldSum without a .res attribute.
+        class _MinimalFieldSumBooz:
+            biotsavart = MagneticFieldSum([bs])
+            boozer_type = "ls"
+
+        d_direct = _nan_boozer_derivative(
+            _MinimalFieldSumBooz(), extra_biotsavart=MagneticFieldSum([bs_extra_free])
+        )
+        direct_keys = list(d_direct.data.keys())
+        self.assertTrue(extra_free_curves.issubset(direct_keys))
+        self.assertIn(tf_curve, direct_keys)
+        self.assertLess(direct_keys.index(next(iter(extra_free_curves))), direct_keys.index(tf_curve))
+        for arr in d_direct.data.values():
+            self.assertTrue(np.all(np.isnan(arr)))
+
+        # 2. Mixed solver mode A: constraint_weight != None (boozer_type='ls') solved via exact Newton (res['type']=='exact').
+        _, _, ma_n, nfp_n, bs_n = get_data("ncsx")
+        mpol, ntor = 2, 2
+        phis_n = np.linspace(0, 1 / nfp_n, 2 * ntor + 1, endpoint=False)
+        thetas_n = np.linspace(0, 1, 2 * mpol + 1, endpoint=False)
+        s_n = SurfaceXYZTensorFourier(
+            mpol=mpol, ntor=ntor, stellsym=True, nfp=nfp_n, quadpoints_phi=phis_n, quadpoints_theta=thetas_n
+        )
+        s_n.fit_to_curve(ma_n, 0.1, flip_theta=True)
+        base_curve0 = bs_n.coils[0].curve.curve if hasattr(bs_n.coils[0].curve, "curve") else bs_n.coils[0].curve
+        alias_curve = CurveXYZFourier(base_curve0.quadpoints, base_curve0.order, dofs=base_curve0.dofs)
+        vol_n = Volume(s_n)
+        booz_mixed = BoozerSurface(bs_n, s_n, vol_n, vol_n.J(), constraint_weight=1.0)
+        self.assertEqual(booz_mixed.boozer_type, "ls")
+        G0_n = sum(abs(c.current.get_value()) for c in bs_n.coils) * constants.mu_0
+        res_ex = booz_mixed.solve_residual_equation_exactly_newton(tol=1e-12, maxiter=20, iota=-0.406, G=G0_n)
+        self.assertTrue(res_ex["success"])
+        self.assertEqual(res_ex["type"], "exact")
+
+        rev_bs_n = BiotSavart(list(reversed(bs_n.coils)))
+        sub_bs_n = BiotSavart(list(bs_n.coils[:1]))
+        # BoozerResidual.compute() reads res['weight_inv_modB'] before branching on res['type'] == 'ls'.
+        booz_mixed.res = dict(res_ex, weight_inv_modB=False)
+        mixed_exact_objs = [
+            ("major_radius", MajorRadius(booz_mixed)),
+            ("iotas", Iotas(booz_mixed)),
+            ("volume_boozer", VolumeBoozer(booz_mixed)),
+            ("minor_radius", MinorRadius(booz_mixed)),
+            ("nqs_reordered", NonQuasiSymmetricRatio(booz_mixed, rev_bs_n, sDIM=4)),
+            ("nqs_subset", NonQuasiSymmetricRatio(booz_mixed, sub_bs_n, sDIM=4)),
+            ("nqs_field_sum", NonQuasiSymmetricRatio(booz_mixed, MagneticFieldSum([sub_bs_n]), sDIM=4)),
+            ("br_exact_subset", BoozerResidual(booz_mixed, sub_bs_n)),
+        ]
+        mixed_conv = {name: obj.dJ(partials=True) for name, obj in mixed_exact_objs}
+        booz_mixed.res = dict(res_ex, weight_inv_modB=False, success=False, PLU=None)
+        booz_mixed.need_to_run_code = False
+        for name, obj in mixed_exact_objs:
+            with self.subTest(mixed_exact=name):
+                obj.recompute_bell()
+                fail_d = obj.dJ(partials=True)
+                conv_d = mixed_conv[name]
+                self.assertIn(alias_curve, conv_d.data)
+                self.assertEqual(list(fail_d.data.keys()), list(conv_d.data.keys()))
+                for k, ref_arr in conv_d.data.items():
+                    self.assertEqual(fail_d.data[k].shape, ref_arr.shape)
+                    self.assertTrue(np.all(np.isnan(fail_d.data[k])))
+
+        # 3. Reverse mixed solver mode B: boozer_type='exact' (constraint_weight=None) solved via LS Newton (res['type']=='ls').
+        _, _, ma_b, nfp_b, bs_b = get_data("giuliani")
+        base_b0 = bs_b.coils[0].curve.curve if hasattr(bs_b.coils[0].curve, "curve") else bs_b.coils[0].curve
+        alias_b = CurveXYZFourier(base_b0.quadpoints, base_b0.order, dofs=base_b0.dofs)
+        s_b = SurfaceXYZTensorFourier(
+            mpol=3, ntor=3, stellsym=True, nfp=nfp_b, quadpoints_phi=phis, quadpoints_theta=thetas
+        )
+        s_b.fit_to_curve(ma_b, 0.1, flip_theta=True)
+        vol_b = Volume(s_b)
+        booz_ls_on_exact = BoozerSurface(bs_b, s_b, vol_b, vol_b.J(), constraint_weight=None)
+        self.assertEqual(booz_ls_on_exact.boozer_type, "exact")
+        G0_b = sum(abs(c.current.get_value()) for c in bs_b.coils) * constants.mu_0
+        booz_ls_on_exact.minimize_boozer_penalty_constraints_LBFGS(
+            tol=1e-10, maxiter=500, constraint_weight=1.0, iota=0.4, G=G0_b, limited_memory=False
+        )
+        booz_ls_on_exact.need_to_run_code = True
+        res_ls_b = booz_ls_on_exact.minimize_boozer_penalty_constraints_newton(
+            tol=1e-11, maxiter=40, constraint_weight=1.0, iota=booz_ls_on_exact.res["iota"], G=booz_ls_on_exact.res["G"]
+        )
+        self.assertTrue(res_ls_b["success"])
+        self.assertEqual(res_ls_b["type"], "ls")
+        mr_b = MajorRadius(booz_ls_on_exact)
+        conv_b = mr_b.dJ(partials=True)
+        self.assertNotIn(alias_b, conv_b.data)
+        booz_ls_on_exact.res = dict(res_ls_b, success=False, PLU=None)
+        booz_ls_on_exact.need_to_run_code = False
+        mr_b.recompute_bell()
+        fail_b = mr_b.dJ(partials=True)
+        self.assertNotIn(alias_b, fail_b.data)
+        self.assertEqual(list(fail_b.data.keys()), list(conv_b.data.keys()))
+
+    def test_mpi_boozer_mixed_converged_and_failed_plu_parity(self):
+        """Real 2-rank MPI sum_across_comm completes without deadlock or shape crash on mixed converged/PLU=None ranks."""
+        mpirun = shutil.which("mpirun")
+        if mpirun is None or importlib.util.find_spec("mpi4py") is None:
+            self.skipTest("mpirun or mpi4py unavailable")
+
+        mpi_script = """
+import json
+import math
+import numpy as np
+from mpi4py import MPI
+from scipy import constants
+
+from simsopt.configs.zoo import get_data
+from simsopt.field import BiotSavart, Coil, Current
+from simsopt.field.magneticfield import MagneticFieldSum
+from simsopt.geo import (
+    BoozerResidual,
+    BoozerSurface,
+    CurveXYZFourier,
+    MajorRadius,
+    NonQuasiSymmetricRatio,
+    SurfaceXYZTensorFourier,
+    Volume,
+)
+from simsopt.objectives import MPIObjective
+
+comm = MPI.COMM_WORLD
+rank = comm.rank
+size = comm.size
+if size != 2:
+    raise RuntimeError(f"Expected 2 MPI ranks, got {size}")
+
+_, _, ma, nfp, bs_base = get_data("giuliani")
+tf_curve = CurveXYZFourier(16, 1)
+tf_curve.set("xc(0)", 1.0)
+tf_curve.set("xc(1)", 0.5)
+tf_curve.set("zs(1)", 0.5)
+tf_curve.fix_all()
+tf_curr = Current(0.0)
+tf_curr.fix_all()
+coils = [Coil(tf_curve, tf_curr)] + list(bs_base.coils)
+bs = BiotSavart(coils)
+rev_bs = BiotSavart(list(reversed(coils)))
+sub_bs = BiotSavart(list(coils[:3]))
+
+_, _, _, _, bs_fixed_disjoint = get_data("giuliani")
+bs_fixed_disjoint.fix_all()
+field_sum = MagneticFieldSum([bs_fixed_disjoint, rev_bs])
+
+booz_list = []
+for k in range(2):
+    phis = np.linspace(0, 1 / (2 * nfp), 8, endpoint=False)
+    thetas = np.linspace(0, 1, 8, endpoint=False)
+    s = SurfaceXYZTensorFourier(
+        mpol=3, ntor=3, stellsym=True, nfp=nfp, quadpoints_phi=phis, quadpoints_theta=thetas
+    )
+    s.fit_to_curve(ma, 0.1 + 0.01 * k, flip_theta=True)
+    vol = Volume(s)
+    booz = BoozerSurface(
+        bs, s, vol, vol.J(), constraint_weight=1.0,
+        options={"verbose": False, "bfgs_tol": 1e-10, "newton_tol": 1e-11},
+    )
+    G0 = sum(abs(c.current.get_value()) for c in bs.coils) * constants.mu_0
+    res = booz.run_code(0.4, G=G0)
+    if not res["success"]:
+        raise RuntimeError(f"Initial LS solve failed on rank {rank}")
+    booz_list.append(booz)
+
+# Mixed-mode exact Newton solve on constraint_weight=1.0 surfaces with a shared-DOF alias.
+_, _, ma_n, nfp_n, bs_n = get_data("ncsx")
+base_c0 = bs_n.coils[0].curve.curve if hasattr(bs_n.coils[0].curve, "curve") else bs_n.coils[0].curve
+alias_c0 = CurveXYZFourier(base_c0.quadpoints, base_c0.order, dofs=base_c0.dofs)
+exact_booz_list = []
+for k in range(2):
+    phis_n = np.linspace(0, 1 / nfp_n, 5, endpoint=False)
+    thetas_n = np.linspace(0, 1, 5, endpoint=False)
+    s_n = SurfaceXYZTensorFourier(
+        mpol=2, ntor=2, stellsym=True, nfp=nfp_n, quadpoints_phi=phis_n, quadpoints_theta=thetas_n
+    )
+    s_n.fit_to_curve(ma_n, 0.1 + 0.005 * k, flip_theta=True)
+    vol_n = Volume(s_n)
+    b_ex = BoozerSurface(bs_n, s_n, vol_n, vol_n.J(), constraint_weight=1.0)
+    G0_n = sum(abs(c.current.get_value()) for c in bs_n.coils) * constants.mu_0
+    r_ex = b_ex.solve_residual_equation_exactly_newton(tol=1e-12, maxiter=20, iota=-0.406, G=G0_n)
+    if not r_ex["success"]:
+        raise RuntimeError(f"Initial exact solve failed on rank {rank}")
+    exact_booz_list.append(b_ex)
+
+cases = [
+    ("br_subset", MPIObjective([BoozerResidual(b, sub_bs) for b in booz_list], comm, needs_splitting=True)),
+    ("nqs_reordered_hetero", MPIObjective([NonQuasiSymmetricRatio(b, rev_bs, sDIM=6) for b in booz_list], comm, needs_splitting=True)),
+    ("nqs_field_sum", MPIObjective([NonQuasiSymmetricRatio(b, field_sum, sDIM=6) for b in booz_list], comm, needs_splitting=True)),
+    ("mixed_exact_mr", MPIObjective([MajorRadius(b) for b in exact_booz_list], comm, needs_splitting=True)),
+]
+
+# Rank 1 fails with PLU=None; Rank 0 stays converged.
+if rank == 1:
+    booz_list[1].res = dict(booz_list[1].res, success=False, PLU=None)
+    booz_list[1].need_to_run_code = False
+    booz_list[1]._invalidate_children()
+    exact_booz_list[1].res = dict(exact_booz_list[1].res, success=False, PLU=None)
+    exact_booz_list[1].need_to_run_code = False
+    exact_booz_list[1]._invalidate_children()
+
+out = {"size": size, "cases": {}}
+for label, mpi_obj in cases:
+    j_val = float(mpi_obj.J())
+    d_part = mpi_obj.dJ(partials=True)
+    g_val = np.asarray(mpi_obj.dJ(), dtype=float)
+    out["cases"][label] = {
+        "j_is_nan": math.isnan(j_val),
+        "n_keys": len(d_part.data),
+        "grad_len": int(g_val.size),
+        "expected_grad_len": int(mpi_obj.x.size),
+        "all_nan_grad": bool(np.all(np.isnan(g_val))),
+        "any_nan_grad": bool(np.any(np.isnan(g_val))),
+        "has_alias": alias_c0 in d_part.data,
+    }
+
+comm.Barrier()
+if rank == 0:
+    print(json.dumps(out, sort_keys=True))
+"""
+        env = dict(os.environ)
+        env.setdefault("OMPI_MCA_rmaps_base_oversubscribe", "1")
+        env.setdefault("OMPI_MCA_btl_vader_single_copy_mechanism", "none")
+        env.setdefault("PMIX_MCA_gds", "hash")
+        env.setdefault("HWLOC_COMPONENTS", "-gl")
+        env.setdefault("OMP_NUM_THREADS", "1")
+        env.setdefault("OPENBLAS_NUM_THREADS", "1")
+        env.setdefault("MKL_NUM_THREADS", "1")
+        proc = subprocess.run(
+            [mpirun, "-np", "2", sys.executable, "-c", mpi_script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"2-rank MPI probe failed (rc={proc.returncode}):\\nSTDOUT:\\n{proc.stdout}\\nSTDERR:\\n{proc.stderr}",
+        )
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip().startswith("{")]
+        self.assertEqual(len(lines), 1, f"Unexpected MPI output: {proc.stdout!r}")
+        summary = json.loads(lines[0])
+        self.assertEqual(summary["size"], 2)
+        cases = summary["cases"]
+
+        self.assertTrue(cases["br_subset"]["j_is_nan"])
+        self.assertEqual(cases["br_subset"]["n_keys"], 6)
+        self.assertEqual(cases["br_subset"]["grad_len"], cases["br_subset"]["expected_grad_len"])
+        self.assertTrue(cases["br_subset"]["any_nan_grad"])
+
+        for label in ("nqs_reordered_hetero", "nqs_field_sum"):
+            self.assertTrue(cases[label]["j_is_nan"], label)
+            self.assertEqual(cases[label]["n_keys"], 10, label)
+            self.assertEqual(cases[label]["grad_len"], cases[label]["expected_grad_len"], label)
+            self.assertTrue(cases[label]["all_nan_grad"], label)
+
+        self.assertTrue(cases["mixed_exact_mr"]["j_is_nan"])
+        self.assertTrue(cases["mixed_exact_mr"]["has_alias"])
+        self.assertEqual(cases["mixed_exact_mr"]["n_keys"], 7)
+        self.assertEqual(cases["mixed_exact_mr"]["grad_len"], cases["mixed_exact_mr"]["expected_grad_len"])
+        self.assertTrue(cases["mixed_exact_mr"]["all_nan_grad"])
 
 
 if __name__ == "__main__":
