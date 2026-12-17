@@ -1085,6 +1085,138 @@ class RealFieldTests(unittest.TestCase):
         self.assertGreater(errors[0], errors[-1])
         self.assertLess(errors[-1], 1.0e-3)
 
+    def test_refined_boozer_residual_missing_plu_contract(self):
+        problem, _settings = self._problem(single_stage_qs_weight=0.0)
+        residual = problem._terms["res"].objective
+        booz = problem.boozer_surface
+        # Recompute fresh partials before Derivative.__call__ mutates OptimizableDefaultDict.
+        residual.recompute_bell()
+        ref_val = residual.J()
+        ref_partial = residual.dJ(partials=True)
+        ref_keys = list(ref_partial.data.keys())
+        ref_grad = ref_partial(residual)
+        self.assertTrue(math.isfinite(ref_val))
+
+        orig_res = dict(booz.res)
+        # Failed solve with PLU=None returns NaN without caching stale finite values.
+        booz.res = dict(orig_res, success=False, PLU=None)
+        booz.need_to_run_code = False
+        residual.recompute_bell()
+        self.assertTrue(math.isnan(residual.J()))
+        self.assertTrue(math.isnan(residual.J()))
+        d_partial = residual.dJ(partials=True)
+        self.assertEqual(list(d_partial.data.keys()), ref_keys)
+        self.assertEqual(d_partial(problem.biot_savart).shape, problem.biot_savart.x.shape)
+        self.assertTrue(np.all(np.isnan(d_partial(problem.biot_savart))))
+        self.assertTrue(np.all(np.isnan(residual.dJ())))
+        self.assertIsNone(residual._J)
+        self.assertIsNone(residual._dJ)
+
+        # Successful solve lacking PLU raises RuntimeError loudly.
+        booz.res = {k: v for k, v in orig_res.items() if k != "PLU"}
+        booz.res["success"] = True
+        residual.recompute_bell()
+        with self.assertRaises(RuntimeError):
+            residual.J()
+        with self.assertRaises(RuntimeError):
+            residual.dJ()
+
+        # Recovery restores exact value and gradient.
+        booz.res = orig_res
+        residual.recompute_bell()
+        self.assertEqual(residual.J(), ref_val)
+        np.testing.assert_allclose(residual.dJ(), ref_grad, rtol=1e-14, atol=1e-15)
+
+    def test_refined_boozer_residual_distinct_biotsavart_and_exact_mode_missing_plu_parity(self):
+        problem, _settings = self._problem(single_stage_qs_weight=0.0)
+        booz = problem.boozer_surface
+        orig_res = dict(booz.res)
+        full_coils = list(problem.biot_savart.coils)
+        problem._terms["res"].objective.recompute_bell()
+        full_keys = list(problem._terms["res"].objective.dJ(partials=True).data.keys())
+
+        # 1. LS mode with reordered and subset distinct biot_savart matches converged keyset/order.
+        distinct_fields = [
+            ("reordered", BiotSavart(list(reversed(full_coils)))),
+            ("subset", BiotSavart(full_coils[:2])),
+        ]
+        for label, field in distinct_fields:
+            with self.subTest(mode="ls", field=label):
+                booz.res = dict(orig_res)
+                booz.need_to_run_code = False
+                res_obj = sso._RefinedBoozerResidual(booz, field, grid_multiplier=1)
+                conv_partial = res_obj.dJ(partials=True)
+                conv_keys = list(conv_partial.data.keys())
+                if label == "subset":
+                    self.assertLess(len(conv_keys), len(full_keys))
+                else:
+                    self.assertEqual(len(conv_keys), len(full_keys))
+                    self.assertNotEqual(conv_keys, full_keys)
+
+                booz.res = dict(orig_res, success=False, PLU=None)
+                booz.need_to_run_code = False
+                res_obj.recompute_bell()
+                self.assertTrue(math.isnan(res_obj.J()))
+                fail_partial = res_obj.dJ(partials=True)
+                self.assertEqual(list(fail_partial.data.keys()), conv_keys)
+                for key, ref_arr in conv_partial.data.items():
+                    self.assertEqual(fail_partial.data[key].shape, ref_arr.shape)
+                    self.assertTrue(np.all(np.isnan(fail_partial.data[key])))
+
+        # 2. Mixed exact mode (constraint_weight != None solved with exact Newton) with subset field + alias.
+        _, _, ma_n, nfp_n, bs_n = get_data("ncsx")
+        phis_n = np.linspace(0.0, 1.0 / nfp_n, 5, endpoint=False)
+        thetas_n = np.linspace(0.0, 1.0, 5, endpoint=False)
+        s_n = SurfaceXYZTensorFourier(
+            mpol=2,
+            ntor=2,
+            stellsym=True,
+            nfp=nfp_n,
+            quadpoints_phi=phis_n,
+            quadpoints_theta=thetas_n,
+        )
+        s_n.fit_to_curve(ma_n, 0.1, flip_theta=True)
+        base_curve0 = (
+            bs_n.coils[0].curve.curve
+            if hasattr(bs_n.coils[0].curve, "curve")
+            else bs_n.coils[0].curve
+        )
+        alias_curve = CurveXYZFourier(
+            base_curve0.quadpoints, base_curve0.order, dofs=base_curve0.dofs
+        )
+        vol_n = Volume(s_n)
+        booz_exact = BoozerSurface(bs_n, s_n, vol_n, vol_n.J(), constraint_weight=1.0)
+        G0_n = sum(abs(c.current.get_value()) for c in bs_n.coils) * simsoptpp.MU0
+        res_ex = booz_exact.solve_residual_equation_exactly_newton(
+            tol=1e-12, maxiter=20, iota=-0.406, G=G0_n
+        )
+        self.assertTrue(res_ex["success"])
+        self.assertEqual(res_ex["type"], "exact")
+
+        sub_bs_n = BiotSavart(list(bs_n.coils[1:2]))
+        refined_exact = sso._RefinedBoozerResidual(
+            booz_exact, sub_bs_n, grid_multiplier=1, weight_inv_modB=False
+        )
+        conv_exact = refined_exact.dJ(partials=True)
+        conv_exact_keys = list(conv_exact.data.keys())
+        self.assertIn(alias_curve, conv_exact_keys)
+        sub_curve = (
+            sub_bs_n.coils[0].curve.curve
+            if hasattr(sub_bs_n.coils[0].curve, "curve")
+            else sub_bs_n.coils[0].curve
+        )
+        self.assertIs(conv_exact_keys[0], sub_curve)
+
+        booz_exact.res = dict(res_ex, success=False, PLU=None)
+        booz_exact.need_to_run_code = False
+        refined_exact.recompute_bell()
+        self.assertTrue(math.isnan(refined_exact.J()))
+        fail_exact = refined_exact.dJ(partials=True)
+        self.assertEqual(list(fail_exact.data.keys()), conv_exact_keys)
+        for key, ref_arr in conv_exact.data.items():
+            self.assertEqual(fail_exact.data[key].shape, ref_arr.shape)
+            self.assertTrue(np.all(np.isnan(fail_exact.data[key])))
+
     @staticmethod
     def _trial_x(problem):
         x0 = problem.x.copy()
@@ -1878,6 +2010,81 @@ class KeepoutWiringTests(unittest.TestCase):
             plain_value, plain_gradient = problem.value_and_grad(x0)
             self.assertEqual(plain_value, value)
             self.assertTrue(np.array_equal(plain_gradient, gradient))
+
+    def test_single_stage_alm_and_hard_only_single_keepout_scan(self):
+        """Single-stage ALM runs one keep-out scan per eval; hard-only skips smooth work."""
+        with tempfile.TemporaryDirectory() as name:
+            directory = Path(name)
+            packet, volume = _real_packet(directory, banana_symmetry=True)
+            for backend in ("point_cloud", "sdf"):
+                with self.subTest(backend=backend):
+                    sub = directory / backend
+                    sub.mkdir()
+                    args, _ = (
+                        self._point_cloud_config(sub)
+                        if backend == "point_cloud"
+                        else self._sdf_config(sub)
+                    )
+                    args = argparse.Namespace(
+                        **{
+                            **vars(args),
+                            "nphi": 12,
+                            "ntheta": 12,
+                            "mpol": 3,
+                            "ntor": 3,
+                            "vol_target": volume,
+                        }
+                    )
+                    spec = _real_spec()
+                    config = keepout.keepout_config_from_args(
+                        args, stage="single_stage", device=spec
+                    )
+                    loaded = keepout.load_keepout(config, device=spec)
+                    settings = sso.single_stage_settings_from_args(
+                        args, packet, loaded, device=spec
+                    )
+                    problem = sso.build_single_stage_problem(packet, WOUT, settings)
+                    hw = problem.hardware_keepout_objective()
+                    self.assertIsNotNone(hw)
+                    fn_name = (
+                        "_point_cloud_shortest_distances"
+                        if backend == "point_cloud"
+                        else "_sdf_group_min_distances"
+                    )
+                    orig_scan = getattr(keepout, fn_name)
+                    calls = [0]
+
+                    def counted(*a, _orig=orig_scan, _calls=calls, **kw):
+                        _calls[0] += 1
+                        return _orig(*a, **kw)
+
+                    x0 = problem.x.copy()
+                    # ALM path: exactly 1 scan across _row_values + _diagnostics, smooth row active.
+                    with mock.patch.object(keepout, fn_name, side_effect=counted):
+                        raw = problem.evaluate_alm_raw(x0)
+                    self.assertFalse(raw.rejected)
+                    self.assertEqual(calls[0], 1)
+                    self.assertIn(
+                        "hardware_keepout_proxy_min_clearance_by_group_m", raw.diagnostics
+                    )
+
+                    # Hard-only path: 1 scan and zero smooth row work.
+                    calls[0] = 0
+                    x1 = x0.copy()
+                    x1[0] += 1.0e-5
+                    with (
+                        mock.patch.object(keepout, fn_name, side_effect=counted),
+                        mock.patch.object(
+                            hw,
+                            "_smooth_row_value",
+                            side_effect=AssertionError(
+                                "hard-only path must not compute smooth row"
+                            ),
+                        ),
+                    ):
+                        val, _grad = problem.value_and_grad(x1, with_hard_rows=True)
+                    self.assertTrue(math.isfinite(val))
+                    self.assertEqual(calls[0], 1)
 
 
 if __name__ == "__main__":

@@ -1093,6 +1093,11 @@ class _CheckedProblem:
     dof_scale: np.ndarray | None
     base_bounds: tuple[tuple[float | None, float | None], ...] | None
 
+    @property
+    def checkpoint_version(self) -> str:
+        """Keep multipliers and saved evaluations tied to the hardware row definition."""
+        return ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION + constraint_table.checkpoint_row_revision(self.rows)
+
 
 def _checked_problem(problem: AlmProblem) -> _CheckedProblem:
     """The checks of the valid-input contract, in order, before any DOF moves."""
@@ -1457,7 +1462,7 @@ class _Run:
         x = np.asarray(snapshot.x, dtype=np.float64)
         best = snapshot.best_feasible
         return {
-            "schema_version": ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION,
+            "schema_version": self.checked.checkpoint_version,
             "alm_schema_version": ALM_SCHEMA_VERSION,
             "stage": self.checked.stage,
             "constraint_names": list(self.checked.rows),
@@ -2420,7 +2425,7 @@ def _parsed_resume(
     extra = [key for key in resume if key not in _TOP_LEVEL_FIELDS]
     if missing or extra:
         raise ValueError(f"resume keys differ from the state file schema: missing {missing}, extra {extra}")
-    if resume["schema_version"] != ALM_TRANSITION_CHECKPOINT_SCHEMA_VERSION:
+    if resume["schema_version"] != checked.checkpoint_version:
         raise ValueError(f"resume schema_version {resume['schema_version']!r} is not supported")
     if resume["alm_schema_version"] != ALM_SCHEMA_VERSION:
         raise ValueError(f"resume alm_schema_version {resume['alm_schema_version']!r} is not supported")

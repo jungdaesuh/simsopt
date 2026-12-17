@@ -3066,6 +3066,38 @@ class SingleStageDriverTests(unittest.TestCase):
         agreement_path = _write_json_file(target / "agreement.json", agreement)
         return manifest, agreement_path
 
+    def test_sdf_penalty_resume_requires_same_sweep_quadrature(self):
+        root = self._temp_dir()
+        manifest, _ = self._write_synthetic_sdf_and_agreement(root)
+        extra = [
+            "--maxiter", "1", "--checkpoint-every", "1",
+            "--hardware-keepout-backend", "sdf",
+            "--hardware-keepout-sdf-manifest", str(manifest),
+        ]
+        output = root / "source"
+        digest = rss._resume_policy_digest
+        legacy_digests = []
+
+        def record_digests(policy):
+            current = digest(policy)
+            old_keepout = dict(policy["keepout"])
+            old_keepout.pop("sweep_quadrature", None)
+            legacy_digests.append(digest(dict(policy, keepout=old_keepout)))
+            return current
+
+        with mock.patch.object(rss, "_resume_policy_digest", side_effect=record_digests):
+            self.assertEqual(rss.main(self._build_argv(output, extra=extra)), 0)
+        checkpoint = output / "solver_state_checkpoint.json"
+        resume = [*extra, "--resume-solver-checkpoint", str(checkpoint)]
+        self.assertEqual(rss.main(self._build_argv(root / "current", extra=resume)), 0)
+
+        saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+        saved["resume_policy_digest"] = legacy_digests[0]
+        _write_json_file(checkpoint, saved)
+        with self.assertRaisesRegex(ValueError, "resume_policy_digest"):
+            rss.main(self._build_argv(root / "stale", extra=resume))
+        self.assertFalse((root / "stale").exists())
+
     def test_off_spec_sdf_measured_correction_requires_allow_flag(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

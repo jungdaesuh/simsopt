@@ -60,6 +60,7 @@ _REACH_ROUNDING_SLACK_M: Final[float] = 1.0e-9
 _OUT_OF_REACH_SHORTFALL: Final[float] = -1.0
 _DIAGNOSTIC_BLOCK_ROWS: Final[int] = 8192
 _MIN_STATION_BUCKET: Final[int] = 8
+_SDF_BLOCK_STRIDE: Final[int] = 8
 _VESSEL_EDGE_INTERVALS: Final[int] = 16
 _OPTIMIZER_SAFE_SDF_SIGN_METHODS: Final[frozenset[str]] = frozenset(
     {
@@ -101,6 +102,10 @@ class KeepoutTerm(Protocol):
     def alm_row(self) -> tuple[float, np.ndarray, float, float]: ...
 
     def row_values(self) -> tuple[float, float]: ...
+
+    def hard_row_value(self) -> float:
+        """Return the signed hard feasibility residual without smooth-row work [m]."""
+        ...
 
     def proxy_min_clearance_m(self) -> float: ...
 
@@ -298,6 +303,37 @@ def _bracket_frame(gammac: jnp.ndarray, winding_r0: float):
     radial = _normalize(jnp.cross(tangential, tangent))
     half_seg = 0.25 * jnp.linalg.norm(nxt - prv, axis=1)
     return tangent, tangential, radial, half_seg
+
+
+def _bracket_frame_arrays(
+    gammac: np.ndarray, winding_r0: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """NumPy float64 arrays from the canonical JAX :func:`_bracket_frame`."""
+    return tuple(
+        np.asarray(part, dtype=np.float64)
+        for part in _bracket_frame(jnp.asarray(gammac, dtype=np.float64), winding_r0)
+    )
+
+
+def _swept_station_points_numpy(
+    gammac: np.ndarray,
+    frame: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    stations: np.ndarray,
+    coefficients: np.ndarray,
+    half_w: float,
+    half_d: float,
+) -> np.ndarray:
+    """NumPy float64 swept-channel sample points for selected stations."""
+    tangent, tangential, radial, half_seg = frame
+    sweep = coefficients[None, :, 0, None]
+    width = coefficients[None, :, 1, None]
+    depth = coefficients[None, :, 2, None]
+    return (
+        gammac[stations, None, :]
+        + sweep * half_seg[stations, None, None] * tangent[stations, None, :]
+        + width * half_w * tangential[stations, None, :]
+        + depth * half_d * radial[stations, None, :]
+    )
 
 
 def _bracket_corners(
@@ -506,6 +542,36 @@ class _HardwareSdfData:
         return MappingProxyType({group.label: group.effective_margin_m for group in self.groups})
 
 
+def _half_seg_max_numpy(gamma: np.ndarray) -> float:
+    g = np.asarray(gamma, dtype=np.float64)
+    return float(0.25 * np.max(np.linalg.norm(np.roll(g, -1, axis=0) - np.roll(g, 1, axis=0), axis=1)))
+
+
+def _cloud_row_indices_within_reach(
+    cloud_tree: cKDTree,
+    gamma: np.ndarray,
+    half_seg_max: float,
+    half_w: float,
+    half_d: float,
+    clearance: float,
+    *,
+    group_bbox: tuple[np.ndarray, np.ndarray] | None = None,
+) -> np.ndarray:
+    radius = _keepout_reach(half_seg_max, half_w, half_d, clearance) + _REACH_ROUNDING_SLACK_M
+    query_points = gamma
+    if group_bbox is not None:
+        bbox_min, bbox_max = group_bbox
+        clamped = np.clip(gamma, bbox_min, bbox_max)
+        delta = gamma - clamped
+        dist_sq = np.einsum("ij,ij->i", delta, delta)
+        active = dist_sq <= radius * radius
+        if not np.any(active):
+            return np.empty(0, dtype=np.intp)
+        query_points = gamma[active]
+    hits = cloud_tree.query_ball_point(query_points, radius)
+    return np.unique(np.fromiter(itertools.chain.from_iterable(hits), dtype=np.intp))
+
+
 def _cloud_points_within_reach(
     cloud: np.ndarray,
     cloud_tree: cKDTree,
@@ -514,11 +580,14 @@ def _cloud_points_within_reach(
     half_w: float,
     half_d: float,
     clearance: float,
+    *,
+    half_seg_max: float | None = None,
+    group_bbox: tuple[np.ndarray, np.ndarray] | None = None,
 ) -> tuple[jnp.ndarray | None, int]:
-    half_seg = np.asarray(_bracket_frame(jnp.asarray(gamma, dtype=jnp.float64), winding_r0)[3])
-    reach = _keepout_reach(float(half_seg.max()), half_w, half_d, clearance)
-    hits = cloud_tree.query_ball_point(gamma, reach + _REACH_ROUNDING_SLACK_M)
-    rows = np.unique(np.fromiter(itertools.chain.from_iterable(hits), dtype=np.intp))
+    seg_max = _half_seg_max_numpy(gamma) if half_seg_max is None else float(half_seg_max)
+    rows = _cloud_row_indices_within_reach(
+        cloud_tree, gamma, seg_max, half_w, half_d, clearance, group_bbox=group_bbox
+    )
     if rows.size == 0:
         return None, 0
     bucket = max(_MIN_POINT_BUCKET, 1 << (int(rows.size) - 1).bit_length())
@@ -587,7 +656,10 @@ def _point_clearance_residuals(
     length_scale: float,
     valid_count: int,
 ) -> jnp.ndarray:
-    signed = jnp.min(_hardware_signed_distances(gamma, points, half_w, half_d, winding_r0), axis=0)
+    # Keep each station-point pair in the smooth maximum. A nearest-station
+    # reduction would make the gradient jump where two boxes compete and
+    # count fewer terms than the screened pairs in _part_values.
+    signed = _hardware_signed_distances(gamma, points, half_w, half_d, winding_r0)
     raw = (margin - signed) / length_scale
     clamped = jnp.maximum(raw, -1.0)
     valid = jnp.arange(points.shape[0])[None, :] < valid_count
@@ -643,10 +715,16 @@ _point_cloud_penalty_grad_jax = jit(grad(_point_cloud_penalty_jax, argnums=(0, 1
 
 
 def _point_cloud_signed_distance_numpy(
-    gammac: np.ndarray, points: np.ndarray, half_w: float, half_d: float, winding_r0: float
+    gammac: np.ndarray,
+    points: np.ndarray,
+    half_w: float,
+    half_d: float,
+    winding_r0: float,
+    *,
+    frame: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     tangent, tangential, radial, half_seg = (
-        np.asarray(value) for value in _bracket_frame(jnp.asarray(gammac, dtype=jnp.float64), winding_r0)
+        _bracket_frame_arrays(gammac, winding_r0) if frame is None else frame
     )
     dx = points[None, :, 0] - gammac[:, None, 0]
     dy = points[None, :, 1] - gammac[:, None, 1]
@@ -673,7 +751,13 @@ def _point_cloud_signed_distance_numpy(
 
 
 def _point_cloud_minimum_over_points(
-    gammac: np.ndarray, points: np.ndarray, half_w: float, half_d: float, winding_r0: float
+    gammac: np.ndarray,
+    points: np.ndarray,
+    half_w: float,
+    half_d: float,
+    winding_r0: float,
+    *,
+    frame: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
 ) -> float:
     """Exact minimum NumPy signed distance from ``points`` to one curve, m.
 
@@ -681,9 +765,12 @@ def _point_cloud_minimum_over_points(
     in-reach set never materializes a full station-by-point matrix.
     """
     best = np.inf
+    resolved_frame = _bracket_frame_arrays(gammac, winding_r0) if frame is None else frame
     for start in range(0, points.shape[0], _DIAGNOSTIC_BLOCK_ROWS):
         block = points[start : start + _DIAGNOSTIC_BLOCK_ROWS]
-        distances = _point_cloud_signed_distance_numpy(gammac, block, half_w, half_d, winding_r0)
+        distances = _point_cloud_signed_distance_numpy(
+            gammac, block, half_w, half_d, winding_r0, frame=resolved_frame
+        )
         best = min(best, float(np.min(distances)))
     return best
 
@@ -698,6 +785,8 @@ def _point_cloud_shortest_distances(
     margins: Sequence[float],
     length_scale_m: float,
     group_trees: Sequence[cKDTree],
+    *,
+    group_bboxes: Sequence[tuple[np.ndarray, np.ndarray]] | None = None,
 ) -> np.ndarray:
     """Per-group exact minimum signed cloud-to-channel distance over every station, m.
 
@@ -715,25 +804,35 @@ def _point_cloud_shortest_distances(
     labels = len(group_index.labels)
     if len(margins) != labels or len(group_trees) != labels:
         raise ValueError("margins and group_trees must hold one value per cloud group")
+    curve_data = []
+    for curve in curves:
+        gammac = np.asarray(curve.gamma(), dtype=np.float64)
+        frame = _bracket_frame_arrays(gammac, winding_r0)
+        curve_data.append((gammac, frame, float(frame[3].max())))
     minima = np.full(labels, np.inf)
     for group, (start, end) in enumerate(zip(group_index.starts, group_index.ends)):
         group_cloud = cloud[start:end]
         tree = group_trees[group]
+        bbox = None if group_bboxes is None else group_bboxes[group]
         clearance = float(margins[group]) + length_scale_m
         in_reach_min = np.inf
         in_reach_found = False
-        for curve in curves:
-            gammac = np.asarray(curve.gamma(), dtype=np.float64)
-            points, count = _cloud_points_within_reach(
-                group_cloud, tree, gammac, winding_r0, half_w, half_d, clearance
+        for gammac, frame, half_seg_max in curve_data:
+            rows = _cloud_row_indices_within_reach(
+                tree, gammac, half_seg_max, half_w, half_d, clearance, group_bbox=bbox
             )
-            if points is None or count == 0:
+            if rows.size == 0:
                 continue
             in_reach_found = True
             in_reach_min = min(
                 in_reach_min,
                 _point_cloud_minimum_over_points(
-                    gammac, np.asarray(points[:count], dtype=np.float64), half_w, half_d, winding_r0
+                    gammac,
+                    np.asarray(group_cloud[rows], dtype=np.float64),
+                    half_w,
+                    half_d,
+                    winding_r0,
+                    frame=frame,
                 ),
             )
         if in_reach_found and in_reach_min <= clearance:
@@ -741,9 +840,10 @@ def _point_cloud_shortest_distances(
             continue
         exact = in_reach_min
         upper = np.inf
-        for curve in curves:
-            gammac = np.asarray(curve.gamma(), dtype=np.float64)
-            _, nearest = tree.query(gammac, k=1)
+        nearest_dists = []
+        for gammac, frame, _half_seg_max in curve_data:
+            dists, nearest = tree.query(gammac, k=1)
+            nearest_dists.append(np.asarray(dists, dtype=np.float64))
             upper = min(
                 upper,
                 _point_cloud_minimum_over_points(
@@ -752,19 +852,27 @@ def _point_cloud_shortest_distances(
                     half_w,
                     half_d,
                     winding_r0,
+                    frame=frame,
                 ),
             )
-        for curve in curves:
-            gammac = np.asarray(curve.gamma(), dtype=np.float64)
-            points, count = _cloud_points_within_reach(
-                group_cloud, tree, gammac, winding_r0, half_w, half_d, upper
-            )
-            if points is None or count == 0:
+        for (gammac, frame, half_seg_max), dists in zip(curve_data, nearest_dists):
+            radius = _keepout_reach(half_seg_max, half_w, half_d, upper) + _REACH_ROUNDING_SLACK_M
+            active = dists <= radius
+            if not np.any(active):
+                continue
+            hits = tree.query_ball_point(gammac[active], radius)
+            rows = np.unique(np.fromiter(itertools.chain.from_iterable(hits), dtype=np.intp))
+            if rows.size == 0:
                 continue
             exact = min(
                 exact,
                 _point_cloud_minimum_over_points(
-                    gammac, np.asarray(points[:count], dtype=np.float64), half_w, half_d, winding_r0
+                    gammac,
+                    np.asarray(group_cloud[rows], dtype=np.float64),
+                    half_w,
+                    half_d,
+                    winding_r0,
+                    frame=frame,
                 ),
             )
         minima[group] = exact
@@ -1737,29 +1845,39 @@ def _sdf_trilinear_numpy(
     outside_value: float,
 ) -> np.ndarray:
     local = (points - origin_m) / spacing_m
-    shape = np.asarray(grid.shape, dtype=int)
-    valid = np.all((local >= 0.0) & (local <= (shape - 1)), axis=1)
-    lower = np.clip(np.floor(local).astype(int), 0, shape - 2)
-    frac = np.clip(local - lower, 0.0, 1.0)
+    shape = np.asarray(grid.shape, dtype=np.intp)
+    valid = (
+        (local[:, 0] >= 0.0)
+        & (local[:, 0] <= shape[0] - 1)
+        & (local[:, 1] >= 0.0)
+        & (local[:, 1] <= shape[1] - 1)
+        & (local[:, 2] >= 0.0)
+        & (local[:, 2] <= shape[2] - 1)
+    )
+    if not np.any(valid):
+        return np.full(points.shape[0], outside_value, dtype=np.float64)
+    all_valid = bool(np.all(valid))
+    v_local = local if all_valid else local[valid]
+    lower = np.clip(np.floor(v_local).astype(np.intp), 0, shape - 2)
+    frac = np.clip(v_local - lower, 0.0, 1.0)
     i0, j0, k0 = lower[:, 0], lower[:, 1], lower[:, 2]
     i1, j1, k1 = i0 + 1, j0 + 1, k0 + 1
     tx, ty, tz = frac[:, 0], frac[:, 1], frac[:, 2]
-    c000 = grid[i0, j0, k0]
-    c100 = grid[i1, j0, k0]
-    c010 = grid[i0, j1, k0]
-    c110 = grid[i1, j1, k0]
-    c001 = grid[i0, j0, k1]
-    c101 = grid[i1, j0, k1]
-    c011 = grid[i0, j1, k1]
-    c111 = grid[i1, j1, k1]
-    c00 = c000 * (1.0 - tx) + c100 * tx
-    c10 = c010 * (1.0 - tx) + c110 * tx
-    c01 = c001 * (1.0 - tx) + c101 * tx
-    c11 = c011 * (1.0 - tx) + c111 * tx
-    c0 = c00 * (1.0 - ty) + c10 * ty
-    c1 = c01 * (1.0 - ty) + c11 * ty
-    value = c0 * (1.0 - tz) + c1 * tz
-    return np.where(valid, value, outside_value)
+    omx = 1.0 - tx
+    omy = 1.0 - ty
+    omz = 1.0 - tz
+    c00 = grid[i0, j0, k0] * omx + grid[i1, j0, k0] * tx
+    c10 = grid[i0, j1, k0] * omx + grid[i1, j1, k0] * tx
+    c01 = grid[i0, j0, k1] * omx + grid[i1, j0, k1] * tx
+    c11 = grid[i0, j1, k1] * omx + grid[i1, j1, k1] * tx
+    c0 = c00 * omy + c10 * ty
+    c1 = c01 * omy + c11 * ty
+    vals = c0 * omz + c1 * tz
+    if all_valid:
+        return vals
+    out = np.full(points.shape[0], outside_value, dtype=np.float64)
+    out[valid] = vals
+    return out
 
 
 def _sdf_inside(values: np.ndarray | jnp.ndarray) -> np.ndarray | jnp.ndarray:
@@ -1774,10 +1892,19 @@ def _sdf_gridset_trilinear_numpy(
     value = _sdf_trilinear_numpy(base_grid, base_origin, base_spacing, points, outside_value)
     for patch_grid, patch_origin, patch_spacing in grid_fields[1:]:
         local = (points - patch_origin) / patch_spacing
-        shape = np.asarray(patch_grid.shape, dtype=int)
-        covered = np.all((local >= 0.0) & (local <= (shape - 1)), axis=1)
-        patch_value = _sdf_trilinear_numpy(patch_grid, patch_origin, patch_spacing, points, outside_value)
-        value = np.where(covered, patch_value, value)
+        shape = np.asarray(patch_grid.shape, dtype=np.intp)
+        covered = (
+            (local[:, 0] >= 0.0)
+            & (local[:, 0] <= shape[0] - 1)
+            & (local[:, 1] >= 0.0)
+            & (local[:, 1] <= shape[1] - 1)
+            & (local[:, 2] >= 0.0)
+            & (local[:, 2] <= shape[2] - 1)
+        )
+        if np.any(covered):
+            value[covered] = _sdf_trilinear_numpy(
+                patch_grid, patch_origin, patch_spacing, points[covered], outside_value
+            )
     return value
 
 
@@ -1844,6 +1971,59 @@ def _sdf_station_residuals(
     return jnp.where(valid[:, None], (margin - distances) / length_scale, -jnp.inf)
 
 
+@dataclasses.dataclass(frozen=True)
+class _SdfSweepOverlap:
+    """Adjacent sweep grid and its smooth weight near a subdivision boundary."""
+
+    adjacent: np.ndarray | None = None
+    extra: np.ndarray | None = None
+    weight: float = 0.0
+    gradient: np.ndarray | float = 0.0
+
+    def sample_count(self, base: int) -> tuple[float, float]:
+        """Effective samples per station and derivative with respect to the blend.
+
+        Interpolating log-sums at a constant residual interpolates log counts.
+        Use that same count for screened stations and the global temperature.
+        """
+        if self.extra is None:
+            return float(base), 0.0
+        ratio = np.log1p(len(self.extra) / base)
+        count = base * np.exp(self.weight * ratio)
+        return count, count * ratio
+
+
+def _sdf_sweep_overlap(counts, frame, covering_radius_m):
+    """Blend adjacent sweep grids by quintic Hermite interpolation.
+
+    The half-grid has ceil(q) intervals. For u equal to four times the
+    distance to the nearest positive integer, the unique quintic with
+    w(0) = 1, w(1) = 0 and zero slopes and curvatures at both ends gives
+    both sides the same limiting quadrature. The gradient is with respect
+    to the (n, 3) centreline positions in metres.
+    """
+    tangent, _, _, half_seg = frame
+    spacing = np.sqrt(2.0) * covering_radius_m
+    q = half_seg.max() / spacing
+    boundary = round(q)
+    u = 4.0 * abs(q - boundary)
+    if boundary < 1 or u >= 1.0:
+        return _SdfSweepOverlap()
+    intervals = 2 * (2 * boundary + 1) - counts[0]
+    adjacent = np.asarray(_swept_surface_sample_coefficients(intervals, *counts[1:]))
+    # Consecutive half-grid counts are coprime, sharing just the end and
+    # centre sections. Count each of those only once in the smooth maximum.
+    rings = adjacent.reshape(intervals + 1, -1, 3)
+    extra = np.delete(rings, [0, intervals // 2, intervals], axis=0).reshape(-1, 3)
+    weight = (1.0 - u)**3 * (1.0 + 3.0 * u + 6.0 * u**2)
+    slope = -120.0 * np.sign(q - boundary) * u**2 * (1.0 - u)**2
+    # half_seg[i] = |gamma[i+1] - gamma[i-1]| / 4. Split max ties evenly.
+    longest = half_seg == half_seg.max()
+    partial = tangent * longest[:, None] * (slope / (4.0 * spacing * longest.sum()))
+    gradient = np.roll(partial, 1, axis=0) - np.roll(partial, -1, axis=0)
+    return _SdfSweepOverlap(adjacent, extra, weight, gradient)
+
+
 def _sdf_part_value(
     gamma: jnp.ndarray,
     winding_r0: float,
@@ -1858,15 +2038,44 @@ def _sdf_part_value(
     half_d: float,
     length_scale: float,
     temperature: float,
+    extra,
+    blend,
+    floor,
 ) -> jnp.ndarray:
+    samples = coefficients if extra is None else jnp.concatenate((coefficients, extra))
     residuals = _sdf_station_residuals(
-        gamma, winding_r0, stations, valid, coefficients, witnesses, fields, margin, band, half_w, half_d, length_scale
+        gamma, winding_r0, stations, valid, samples, witnesses, fields,
+        margin, band, half_w, half_d, length_scale
     )
-    return temperature * logsumexp(residuals / temperature)
+    if floor is not None:
+        # At the screen boundary every surface sample is at or below
+        # the same shortfall floor as an omitted sample. The last column
+        # holds an optional reverse witness, not a swept sample.
+        swept = jnp.maximum(residuals[:, :-1], floor)
+        residuals = jnp.column_stack((jnp.where(valid[:, None], swept, -jnp.inf), residuals[:, -1]))
+    # The shared reciprocal preserves the constant-temperature JIT rounding.
+    if blend is None:
+        return temperature * logsumexp(residuals * (1.0 / temperature))
+    # With variable temperature keep -inf out of its derivative.
+    present = residuals != -jnp.inf
+    finite = jnp.where(present, residuals, 0.0)
+    scaled = jnp.where(present, finite * (1.0 / temperature), -jnp.inf)
+    if extra is None:
+        return temperature * logsumexp(scaled)
+    # Blend each station independently. Otherwise removing a station at
+    # the floor changes the blend for all remaining stations. Avoid an
+    # all-minus-infinity reduction on padded rows in the derivative.
+    scaled = jnp.where(valid[:, None], scaled, 0.0)
+    active = jnp.column_stack((scaled[:, :coefficients.shape[0]], scaled[:, -1]))
+    current = logsumexp(active, axis=1)
+    union = logsumexp(scaled, axis=1)
+    stations_log = (1.0 - blend) * current + blend * union
+    return temperature * logsumexp(jnp.where(valid, stations_log, -jnp.inf))
 
 
 _sdf_part_value_jax = jit(_sdf_part_value)
 _sdf_part_grad_jax = jit(grad(_sdf_part_value_jax, argnums=(0, 1)))
+_sdf_overlap_grad_jax = jit(grad(_sdf_part_value_jax, argnums=(0, 1, 12, 14)))
 
 
 def _sdf_station_hinge_sum(
@@ -1881,21 +2090,28 @@ def _sdf_station_hinge_sum(
     half_w: float,
     half_d: float,
     length_scale: float,
+    adjacent,
+    blend,
 ) -> jnp.ndarray:
-    """Replace each station's largest squared hinge if the reverse check is worse."""
-    residuals = _sdf_station_residuals(
-        gamma, winding_r0, stations, valid, coefficients, witnesses, fields,
-        margin, margin, half_w, half_d, length_scale
-    )
-    hinges = jnp.maximum(residuals, 0.0) ** 2
-    sampled = hinges[:, :-1]
-    # Avoid double-counting a collision already seen by the swept samples.
-    extra = jnp.maximum(hinges[:, -1] - jnp.max(sampled, axis=1), 0.0)
-    return jnp.sum(sampled) + jnp.sum(extra)
+    """Sum per-station mean hinges, replacing the worst if the reverse check is worse."""
+    def station_means(samples):
+        residuals = _sdf_station_residuals(
+            gamma, winding_r0, stations, valid, samples, witnesses, fields,
+            margin, margin, half_w, half_d, length_scale
+        )
+        hinges = jnp.maximum(residuals, 0.0) ** 2
+        sampled = hinges[:, :-1]
+        extra = jnp.maximum(hinges[:, -1] - jnp.max(sampled, axis=1), 0.0)
+        return (jnp.sum(sampled) + jnp.sum(extra)) / samples.shape[0]
+
+    current = station_means(coefficients)
+    if adjacent is None:
+        return current
+    return (1.0 - 0.5 * blend) * current + 0.5 * blend * station_means(adjacent)
 
 
 _sdf_station_hinge_sum_jax = jit(_sdf_station_hinge_sum)
-_sdf_station_hinge_grad_jax = jit(grad(_sdf_station_hinge_sum_jax, argnums=(0, 1)))
+_sdf_station_hinge_grad_jax = jit(grad(_sdf_station_hinge_sum_jax, argnums=(0, 1, 12)))
 
 
 def _box_signed_distance(overhang, xp):
@@ -1923,9 +2139,22 @@ class _SdfStationScreen:
 
 
 class _SdfBandNodes:
-    """Grid nodes below the margin, KD-indexed to find scoring stations."""
+    """Index all nodes that could raise the smooth row above its clear bound."""
 
-    def __init__(self, numpy_fields, threshold: float) -> None:
+    def __init__(self, numpy_fields, group, length_scale: float) -> None:
+        margin = group.effective_margin_m
+        # Trilinear interpolation is bounded below by the cell minimum.
+        # Cap the threshold so neither sparse fill nor off-grid samples
+        # can undercut it. Avoid indexing the entire unstored region.
+        threshold = min(margin + length_scale, group.narrow_band_m)
+        for field in (group, *group.patches):
+            if field.fill_value_m is not None:
+                threshold = min(threshold, field.fill_value_m)
+        bound = (margin - threshold) / length_scale
+        # T <= 0.01 and T log(N) <= 0.01, so even N omitted samples
+        # contribute at most exp(-60) at contact. A tighter band requires
+        # explicit evaluation. Eligibility must be independent of geometry.
+        self.outside_shortfall = bound if bound <= -0.61 else None
         positions = []
         values = []
         inside = []
@@ -1942,13 +2171,20 @@ class _SdfBandNodes:
             positions.append(points)
             values.append(distances)
             inside.append(visible_inside)
+        self.threshold = float(threshold)
         self.positions = np.concatenate(positions)
         self.values = np.concatenate(values)
         self.inside = np.concatenate(inside)
+        if self.positions.shape[0] > 0:
+            self._pos_min: np.ndarray | None = np.min(self.positions, axis=0)
+            self._pos_max: np.ndarray | None = np.max(self.positions, axis=0)
+        else:
+            self._pos_min = None
+            self._pos_max = None
         self.reach = (
             np.sqrt(3.0) * max(spacing for _, _, spacing in numpy_fields) + _REACH_ROUNDING_SLACK_M
         )
-        self.witness_reach = threshold + self.reach
+        self.witness_reach = margin + self.reach
         self.tree = cKDTree(self.positions)
 
     def station_screen(
@@ -1958,28 +2194,192 @@ class _SdfBandNodes:
         halo beyond the margin so a witness remains active through contact.
         """
         tangent, tangential, radial, half_seg = frame
-        radii = np.sqrt(half_seg**2 + half_w**2 + half_d**2) + self.witness_reach
-        minima = np.full(len(gamma), np.inf)
+        n_stations = len(gamma)
+        minima = np.full(n_stations, np.inf)
         positions = np.zeros_like(gamma)
-        box_distances = np.full(len(gamma), np.inf)
+        box_distances = np.full(n_stations, np.inf)
+        if self._pos_min is None or n_stations == 0:
+            return _SdfStationScreen(minima, positions, box_distances)
+        radii = np.sqrt(half_seg**2 + half_w**2 + half_d**2) + self.witness_reach
+        clamped = np.clip(gamma, self._pos_min, self._pos_max)
+        delta = gamma - clamped
+        aabb_dist_sq = np.einsum("ij,ij->i", delta, delta)
+        cand_idx = np.flatnonzero(aabb_dist_sq <= (radii + _REACH_ROUNDING_SLACK_M) ** 2)
+        if cand_idx.size == 0:
+            return _SdfStationScreen(minima, positions, box_distances)
+        hits_list = self.tree.query_ball_point(gamma[cand_idx], radii[cand_idx])
         # Bound temporary storage by one station's candidates.
-        for i, center in enumerate(gamma):
-            nodes = np.asarray(self.tree.query_ball_point(center, radii[i]), dtype=np.intp)
-            if not nodes.size:
+        for i, raw_nodes in zip(cand_idx.tolist(), hits_list):
+            if not raw_nodes:
                 continue
+            nodes = np.asarray(raw_nodes, dtype=np.intp)
+            center = gamma[i]
             axes = np.stack((tangent[i], tangential[i], radial[i]))
-            overhang = np.abs((self.positions[nodes] - center) @ axes.T) - (half_seg[i], half_w, half_d)
+            overhang = np.abs((self.positions[nodes] - center) @ axes.T) - (
+                half_seg[i],
+                half_w,
+                half_d,
+            )
             distances = _box_signed_distance(overhang, np)
             near = distances <= self.reach
             if np.any(near):
                 minima[i] = np.min(self.values[nodes[near]])
             distances[~self.inside[nodes]] = np.inf
-            closest = np.argmin(distances)
+            closest = int(np.argmin(distances))
             if distances[closest] <= self.witness_reach:
                 positions[i] = self.positions[nodes[closest]]
                 box_distances[i] = distances[closest]
                 minima[i] = min(minima[i], self.values[nodes[closest]])
         return _SdfStationScreen(minima, positions, box_distances)
+
+
+def _build_sdf_block_min_grid(
+    grid: np.ndarray, stride: int = _SDF_BLOCK_STRIDE
+) -> np.ndarray:
+    """Coarse cell-block minimum array bounding every trilinear cell in ``grid``.
+
+    Cell ``(i0, j0, k0)`` with ``0 <= i0 <= nx - 2`` belongs to block
+    ``(i0 // stride, j0 // stride, k0 // stride)``. Taking the minimum over
+    nodes ``[bi*stride .. min((bi+1)*stride, nx-1)]`` along each axis includes
+    all eight corners of every cell in the block, guaranteeing
+    ``trilinear(p) >= block_min[bi, bj, bk]`` for every point ``p`` in it.
+    Computes one x-slab at a time to keep peak temporary memory minimal.
+    """
+    nx, ny, nz = grid.shape
+    cx, cy, cz = nx - 1, ny - 1, nz - 1
+    bx = (cx + stride - 1) // stride
+    by = (cy + stride - 1) // stride
+    bz = (cz + stride - 1) // stride
+    py = by * stride - cy
+    pz = bz * stride - cz
+    out = np.empty((bx, by, bz), dtype=np.float64)
+    for bi in range(bx):
+        i0 = bi * stride
+        i1 = min(i0 + stride, cx)
+        slab = grid[i0 : i1 + 1, :, :].min(axis=0)
+        cell = np.minimum(slab[:-1, :], slab[1:, :])
+        cell = np.minimum(cell[:, :-1], cell[:, 1:])
+        if py or pz:
+            cell = np.pad(
+                cell, ((0, py), (0, pz)), mode="constant", constant_values=np.inf
+            )
+        out[bi] = cell.reshape(by, stride, bz, stride).min(axis=(1, 3))
+    return out
+
+
+def _station_box_half_extents(
+    frame: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    half_w: float,
+    half_d: float,
+) -> np.ndarray:
+    """World-axis AABB half-extents of each station's swept box, shape (N, 3)."""
+    tangent, tangential, radial, half_seg = frame
+    return (
+        np.abs(tangent) * half_seg[:, None]
+        + np.abs(tangential) * half_w
+        + np.abs(radial) * half_d
+        + _REACH_ROUNDING_SLACK_M
+    )
+
+
+def _station_gridset_lower_bounds(
+    gamma: np.ndarray,
+    half_extents: np.ndarray,
+    block_fields,
+    band: float,
+    stride: int = _SDF_BLOCK_STRIDE,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Provable per-station lower bound on trilinear values and in-grid mask."""
+    n_stations = len(gamma)
+    lb = np.full(n_stations, np.inf, dtype=np.float64)
+    in_any_grid = np.zeros(n_stations, dtype=bool)
+    p_lo = gamma - half_extents
+    p_hi = gamma + half_extents
+    for idx_field, (block_min, shape, origin, spacing) in enumerate(block_fields):
+        max_idx = np.asarray(shape, dtype=np.float64) - 1.0
+        local_lo = (p_lo - origin) / spacing
+        local_hi = (p_hi - origin) / spacing
+        overlaps = (
+            (local_hi[:, 0] >= 0.0)
+            & (local_lo[:, 0] <= max_idx[0])
+            & (local_hi[:, 1] >= 0.0)
+            & (local_lo[:, 1] <= max_idx[1])
+            & (local_hi[:, 2] >= 0.0)
+            & (local_lo[:, 2] <= max_idx[2])
+        )
+        in_any_grid |= overlaps
+        if idx_field == 0:
+            fully_inside = (
+                (local_lo[:, 0] >= 0.0)
+                & (local_hi[:, 0] <= max_idx[0])
+                & (local_lo[:, 1] >= 0.0)
+                & (local_hi[:, 1] <= max_idx[1])
+                & (local_lo[:, 2] >= 0.0)
+                & (local_hi[:, 2] <= max_idx[2])
+            )
+            lb[~fully_inside] = np.minimum(lb[~fully_inside], band)
+        hit_idx = np.flatnonzero(overlaps)
+        if hit_idx.size == 0:
+            continue
+        max_cell = np.asarray(shape, dtype=np.float64) - 2.0
+        c_lo = np.clip(np.floor(local_lo[hit_idx]), 0.0, max_cell).astype(np.intp)
+        c_hi = np.clip(np.floor(local_hi[hit_idx]), 0.0, max_cell).astype(np.intp)
+        b_lo = c_lo // stride
+        b_hi = c_hi // stride
+        for pos, st in enumerate(hit_idx.tolist()):
+            val = float(
+                np.min(
+                    block_min[
+                        b_lo[pos, 0] : b_hi[pos, 0] + 1,
+                        b_lo[pos, 1] : b_hi[pos, 1] + 1,
+                        b_lo[pos, 2] : b_hi[pos, 2] + 1,
+                    ]
+                )
+            )
+            if val < lb[st]:
+                lb[st] = val
+    lb[~in_any_grid] = band
+    return lb, in_any_grid
+
+
+def _station_intersects_any_grid(
+    gamma: np.ndarray,
+    radii: np.ndarray,
+    fields,
+) -> np.ndarray:
+    """True for each station whose bounding sphere intersects at least one grid AABB."""
+    hit = np.zeros(len(gamma), dtype=bool)
+    padded_sq = (radii + _REACH_ROUNDING_SLACK_M) ** 2
+    for grid, origin, spacing in fields:
+        hi = origin + (np.asarray(grid.shape, dtype=np.float64) - 1.0) * spacing
+        clamped = np.clip(gamma, origin, hi)
+        delta = gamma - clamped
+        dist_sq = np.einsum("ij,ij->i", delta, delta)
+        hit |= dist_sq <= padded_sq
+    return hit
+
+
+def _sdf_eval_stations_min(
+    gamma: np.ndarray,
+    frame: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    coefficients: np.ndarray,
+    station_indices: np.ndarray,
+    fields,
+    band: float,
+    half_w: float,
+    half_d: float,
+    chunk: int,
+) -> float:
+    best = np.inf
+    count = int(station_indices.size)
+    for start in range(0, count, chunk):
+        batch = station_indices[start : start + chunk]
+        points = _swept_station_points_numpy(
+            gamma, frame, batch, coefficients, half_w, half_d
+        ).reshape((-1, 3))
+        values = _sdf_gridset_trilinear_numpy(fields, points, outside_value=band)
+        best = min(best, float(np.min(values)))
+    return best
 
 
 def _sdf_group_min_distances(
@@ -1990,32 +2390,169 @@ def _sdf_group_min_distances(
     half_w: float,
     half_d: float,
     samples_by_curve,
+    *,
+    thresholds: Sequence[float] | None = None,
+    frames_by_curve: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] | None = None,
+    block_fields_by_group=None,
 ) -> np.ndarray:
     """Per-group minimum of the swept samples and reverse box distances, m.
 
     Samples outside every grid of a group read that group's narrow band, the
-    single finite out-of-grid sentinel used by the smooth row. The scan is
-    blocked over stations and never separates the value used for the row from
-    the value reported as the proxy clearance.
+    single finite out-of-grid sentinel used by the smooth row. When screening
+    thresholds or coarse block-minimum bounds are supplied, stations are
+    pruned only using provable trilinear-convexity lower bounds; any group
+    whose active minimum does not beat its threshold falls back conservatively
+    over all unscreened stations so clear-side distances and multiplier updates
+    remain exact.
     """
+    curve_data = []
+    for idx, (curve, (coefficients, screens)) in enumerate(zip(curves, samples_by_curve)):
+        gammac = np.asarray(curve.gamma(), dtype=np.float64)
+        frame = (
+            _bracket_frame_arrays(gammac, winding_r0)
+            if frames_by_curve is None
+            else frames_by_curve[idx]
+        )
+        coeffs_np = np.asarray(coefficients, dtype=np.float64)
+        chunk = max(1, _DIAGNOSTIC_BLOCK_ROWS // max(int(coeffs_np.shape[0]), 1))
+        radii = np.sqrt(frame[3] ** 2 + half_w**2 + half_d**2)
+        half_extents = _station_box_half_extents(frame, half_w, half_d)
+        curve_data.append((gammac, frame, coeffs_np, chunk, radii, half_extents, screens))
+
     minima = np.full(len(fields_by_group), np.inf)
-    for curve, (coefficients, screens) in zip(curves, samples_by_curve):
-        gammac = jnp.asarray(np.asarray(curve.gamma(), dtype=np.float64))
-        station_count = int(gammac.shape[0])
-        chunk = max(1, _DIAGNOSTIC_BLOCK_ROWS // max(int(coefficients.shape[0]), 1))
-        for group, (fields, band) in enumerate(zip(fields_by_group, bands)):
-            group_min = float(np.min(screens[group].box_distances))
-            for start in range(0, station_count, chunk):
-                stations = jnp.arange(start, min(station_count, start + chunk))
-                points = np.asarray(
-                    _swept_station_points(
-                        gammac, winding_r0, stations, coefficients, half_w, half_d
-                    )
-                ).reshape((-1, 3))
-                values = _sdf_gridset_trilinear_numpy(fields, points, outside_value=band)
-                group_min = min(group_min, float(np.min(values)))
-            if group_min < minima[group]:
+    for group, (fields, band) in enumerate(zip(fields_by_group, bands)):
+        band_f = float(band)
+        threshold = None if thresholds is None else float(thresholds[group])
+        block_fields = (
+            None if block_fields_by_group is None else block_fields_by_group[group]
+        )
+        group_min = min(
+            float(np.min(screens[group].box_distances))
+            for _, _, _, _, _, _, screens in curve_data
+        )
+        if threshold is not None:
+            # Pass 1: evaluate screened stations (lb < threshold) ordered so the
+            # tightest lower-bound station immediately shrinks group_min.
+            screened_by_curve: list[tuple[int, np.ndarray, np.ndarray]] = []
+            best_cand: tuple[float, int, int] | None = None
+            for c_idx, (_g, _f, _c, _ch, _r, _he, screens) in enumerate(curve_data):
+                smin = screens[group].minima
+                fin_idx = np.flatnonzero(np.isfinite(smin))
+                if fin_idx.size > 0:
+                    lbs = smin[fin_idx]
+                    screened_by_curve.append((c_idx, fin_idx, lbs))
+                    local_pos = int(np.argmin(lbs))
+                    local_lb = float(lbs[local_pos])
+                    if best_cand is None or local_lb < best_cand[0]:
+                        best_cand = (local_lb, c_idx, int(fin_idx[local_pos]))
+            if best_cand is not None and best_cand[0] <= group_min + _REACH_ROUNDING_SLACK_M:
+                _, bc_idx, bs_idx = best_cand
+                gammac, frame, coeffs_np, chunk, _radii, _he, _screens = curve_data[bc_idx]
+                seed_val = _sdf_eval_stations_min(
+                    gammac,
+                    frame,
+                    coeffs_np,
+                    np.array([bs_idx], dtype=np.intp),
+                    fields,
+                    band_f,
+                    half_w,
+                    half_d,
+                    chunk,
+                )
+                group_min = min(group_min, seed_val)
+            for c_idx, fin_idx, lbs in screened_by_curve:
+                keep = lbs <= group_min + _REACH_ROUNDING_SLACK_M
+                if not np.any(keep):
+                    continue
+                gammac, frame, coeffs_np, chunk, _radii, _he, _screens = curve_data[c_idx]
+                selected = fin_idx[keep]
+                val = _sdf_eval_stations_min(
+                    gammac, frame, coeffs_np, selected, fields, band_f, half_w, half_d, chunk
+                )
+                group_min = min(group_min, val)
+            if group_min < threshold - _REACH_ROUNDING_SLACK_M:
                 minima[group] = group_min
+                continue
+        # Pass 2: provably conservative fallback over all unscreened stations
+        # (or all stations when thresholds were not provided).
+        if block_fields is not None:
+            fallback_by_curve: list[tuple[int, np.ndarray, np.ndarray]] = []
+            best_fb: tuple[float, int, int] | None = None
+            for c_idx, (gammac, _f, _c, _ch, _r, half_extents, screens) in enumerate(curve_data):
+                rem = (
+                    np.flatnonzero(~np.isfinite(screens[group].minima))
+                    if threshold is not None
+                    else np.arange(len(gammac), dtype=np.intp)
+                )
+                if rem.size == 0:
+                    continue
+                lb_rem, in_grid = _station_gridset_lower_bounds(
+                    gammac[rem], half_extents[rem], block_fields, band_f
+                )
+                if not np.all(in_grid):
+                    group_min = min(group_min, band_f)
+                eval_mask = in_grid
+                if threshold is not None:
+                    lb_rem = np.maximum(lb_rem, threshold)
+                eval_pos = np.flatnonzero(eval_mask)
+                if eval_pos.size == 0:
+                    continue
+                st_idx = rem[eval_pos]
+                st_lb = lb_rem[eval_pos]
+                fallback_by_curve.append((c_idx, st_idx, st_lb))
+                local_pos = int(np.argmin(st_lb))
+                local_lb = float(st_lb[local_pos])
+                if best_fb is None or local_lb < best_fb[0]:
+                    best_fb = (local_lb, c_idx, int(st_idx[local_pos]))
+            if best_fb is not None and best_fb[0] <= group_min + _REACH_ROUNDING_SLACK_M:
+                _, bc_idx, bs_idx = best_fb
+                gammac, frame, coeffs_np, chunk, _r, _he, _s = curve_data[bc_idx]
+                seed_val = _sdf_eval_stations_min(
+                    gammac,
+                    frame,
+                    coeffs_np,
+                    np.array([bs_idx], dtype=np.intp),
+                    fields,
+                    band_f,
+                    half_w,
+                    half_d,
+                    chunk,
+                )
+                group_min = min(group_min, seed_val)
+            for c_idx, st_idx, st_lb in fallback_by_curve:
+                keep = st_lb <= group_min + _REACH_ROUNDING_SLACK_M
+                if not np.any(keep):
+                    continue
+                gammac, frame, coeffs_np, chunk, _r, _he, _s = curve_data[c_idx]
+                order = np.argsort(st_lb[keep])
+                sorted_idx = st_idx[keep][order]
+                sorted_lb = st_lb[keep][order]
+                for start in range(0, int(sorted_idx.size), chunk):
+                    if float(sorted_lb[start]) > group_min + _REACH_ROUNDING_SLACK_M:
+                        break
+                    batch = sorted_idx[start : start + chunk]
+                    val = _sdf_eval_stations_min(
+                        gammac, frame, coeffs_np, batch, fields, band_f, half_w, half_d, chunk
+                    )
+                    group_min = min(group_min, val)
+        else:
+            for gammac, frame, coeffs_np, chunk, radii, _he, screens in curve_data:
+                if threshold is not None:
+                    rem = np.flatnonzero(~np.isfinite(screens[group].minima))
+                else:
+                    rem = np.arange(len(gammac), dtype=np.intp)
+                if rem.size == 0:
+                    continue
+                in_grid = _station_intersects_any_grid(gammac[rem], radii[rem], fields)
+                if not np.all(in_grid):
+                    group_min = min(group_min, band_f)
+                eval_idx = rem[in_grid]
+                if eval_idx.size > 0:
+                    val = _sdf_eval_stations_min(
+                        gammac, frame, coeffs_np, eval_idx, fields, band_f, half_w, half_d, chunk
+                    )
+                    group_min = min(group_min, val)
+        minima[group] = group_min
     return minima
 
 
@@ -2251,8 +2788,8 @@ class CurveHardwareKeepout(Optimizable):
     ``J``/``dJ`` are the donor's soft penalty: the area-weighted sum of squared
     normalized shortfalls of the cloud points to the swept channel, exactly 0
     with a zero gradient when every point clears its margin. ``alm_row`` carries
-    the smooth signed ALM row and the donor ``hard_J`` map of the exact per-group
-    minima, floored at -1 for pairs beyond the reach test.
+    the log-sum-exp of signed shortfalls over station-point pairs and the
+    exact hard maximum, with each shortfall floored at -1 beyond reach.
 
     Parameters
     ----------
@@ -2343,6 +2880,10 @@ class CurveHardwareKeepout(Optimizable):
             self._cloud[start:end]
             for start, end in zip(self._group_index.starts, self._group_index.ends)
         )
+        self._group_bboxes = tuple(
+            (np.min(group_cloud, axis=0), np.max(group_cloud, axis=0))
+            for group_cloud in self._group_clouds
+        )
         self._group_trees = tuple(cKDTree(group_cloud) for group_cloud in self._group_clouds)
         self._group_margins = {label: self.margin for label in self._group_index.labels}
         total_pairs = sum(len(curve.gamma()) * len(cloud) for curve in self.curves)
@@ -2350,6 +2891,7 @@ class CurveHardwareKeepout(Optimizable):
         self._parts = None
         self._value = None
         self._penalty_cache = None
+        self._per_group_minima_cache = None
         super().__init__(depends_on=list(self.curves))
 
     @property
@@ -2364,9 +2906,11 @@ class CurveHardwareKeepout(Optimizable):
         return live_winding_r0(self.curves, self._winding_r0_fallback)
 
     def recompute_bell(self, parent=None) -> None:
+        """Invalidate cached point-cloud objective, penalty, and per-group minima."""
         self._parts = None
         self._value = None
         self._penalty_cache = None
+        self._per_group_minima_cache = None
 
     def _part_values(self):
         if self._parts is None:
@@ -2376,6 +2920,7 @@ class CurveHardwareKeepout(Optimizable):
             out_pairs = 0
             for index, curve in enumerate(self.curves):
                 gamma = np.asarray(curve.gamma(), dtype=np.float64)
+                half_seg_max = _half_seg_max_numpy(gamma)
                 for group, (start, end) in enumerate(zip(self._group_index.starts, self._group_index.ends)):
                     group_cloud = self._group_clouds[group]
                     group_tree = self._group_trees[group]
@@ -2387,6 +2932,8 @@ class CurveHardwareKeepout(Optimizable):
                         self.half_w,
                         self.half_d,
                         self.margin + self.length_scale_m,
+                        half_seg_max=half_seg_max,
+                        group_bbox=self._group_bboxes[group],
                     )
                     out_pairs += len(gamma) * (len(group_cloud) - count)
                     parts.append((index, group, points, count))
@@ -2453,6 +3000,7 @@ class CurveHardwareKeepout(Optimizable):
             values = []
             for index, curve in enumerate(self.curves):
                 gamma = np.asarray(curve.gamma(), dtype=np.float64)
+                half_seg_max = _half_seg_max_numpy(gamma)
                 for group, (start, end) in enumerate(zip(self._group_index.starts, self._group_index.ends)):
                     margin = self._group_margins[self._group_index.labels[group]]
                     points, count = _cloud_points_within_reach(
@@ -2463,6 +3011,8 @@ class CurveHardwareKeepout(Optimizable):
                         self.half_w,
                         self.half_d,
                         margin,
+                        half_seg_max=half_seg_max,
+                        group_bbox=self._group_bboxes[group],
                     )
                     parts.append((index, points, count, margin))
                     values.append(
@@ -2512,9 +3062,20 @@ class CurveHardwareKeepout(Optimizable):
         return _assemble_gradient(self.curves, gamma_partials, frame_partial)
 
     def per_group_proxy_min_clearance_m(self) -> Mapping[str, float]:
-        minima = _point_cloud_shortest_distances(
+        """Return cached worst signed proxy clearance per hardware group [m].
+
+        Returns:
+            Mapping[str, float]: Read-only mapping from group label to minimum
+            swept-box-to-point-cloud signed clearance in metres.
+        """
+        winding = self.live_winding_r0()
+        scan_fn = _point_cloud_shortest_distances
+        cached = self._per_group_minima_cache
+        if cached is not None and cached[0] == winding and cached[1] is scan_fn:
+            return cached[2]
+        minima = scan_fn(
             self.curves,
-            self.live_winding_r0(),
+            winding,
             self._cloud,
             self._group_index,
             self.half_w,
@@ -2522,12 +3083,15 @@ class CurveHardwareKeepout(Optimizable):
             tuple(self._group_margins[label] for label in self._group_index.labels),
             self.length_scale_m,
             self._group_trees,
+            group_bboxes=self._group_bboxes,
         )
         if minima.shape != (len(self._group_index.labels),):
             raise ValueError("shortest-distance function returned the wrong group count")
-        return MappingProxyType(
+        result = MappingProxyType(
             {label: float(value) for label, value in zip(self._group_index.labels, minima)}
         )
+        self._per_group_minima_cache = (winding, scan_fn, result)
+        return result
 
     def proxy_min_clearance_m(self) -> float:
         return float(min(self.per_group_proxy_min_clearance_m().values()))
@@ -2546,6 +3110,10 @@ class CurveHardwareKeepout(Optimizable):
             for label, margin in self._group_margins.items()
         )
         return float(max(_OUT_OF_REACH_SHORTFALL, worst))
+
+    def hard_row_value(self) -> float:
+        """Hard signed row value from measured proxy minima (no smooth row or gradient)."""
+        return self._row_value(self.per_group_proxy_min_clearance_m())
 
     def row_values(self) -> tuple[float, float]:
         """Smooth and hard signed row values from the measured proxy minima (no gradient)."""
@@ -2579,7 +3147,10 @@ class CurveHardwareSdfKeepout(Optimizable):
     away from ties. ``alm_row`` carries the smooth signed row (log-sum-exp of
     the normalized shortfalls with the narrow band as the out-of-grid sentinel)
     and the full scan of station samples and nearby witnesses for both its
-    hard and dual-update values.
+    hard and dual-update values. Near a change in sweep resolution, the
+    penalty blends the two grid means and the smooth row approaches the
+    log-sum-exp on their union. The hard scan always uses the grid required
+    by the covering radius.
     """
 
     def __init__(
@@ -2613,29 +3184,33 @@ class CurveHardwareSdfKeepout(Optimizable):
         self.covering_radius_m = _checked_positive(
             "error_budget_m.e_sweep_sample_m", sdf_data.error_budget_m["e_sweep_sample_m"]
         )
-        self.group_fields = tuple(
-            {
+        fields = []
+        for group in sdf_data.groups:
+            numpy_fields = _sdf_group_numpy_fields(group)
+            scale = self.length_scale_m if clearance_contract is not None else float(group.effective_margin_m)
+            fields.append({
                 "group": group,
                 "fields": _sdf_group_jax_fields(group),
-                "numpy_fields": _sdf_group_numpy_fields(group),
+                "numpy_fields": numpy_fields,
+                "block_fields": tuple(
+                    (_build_sdf_block_min_grid(grid), grid.shape, origin, spacing)
+                    for grid, origin, spacing in numpy_fields
+                ),
                 "margin": float(group.effective_margin_m),
                 "band": float(group.narrow_band_m),
-                # The donor normalizes each group by its own effective margin
-                # without a contract, and by the contract's fixed scale with one.
-                "length_scale": (
-                    self.length_scale_m
-                    if clearance_contract is not None
-                    else float(group.effective_margin_m)
-                ),
-                "band_nodes": _SdfBandNodes(_sdf_group_numpy_fields(group), group.effective_margin_m),
-            }
-            for group in sdf_data.groups
-        )
+                "length_scale": scale,
+                "band_nodes": _SdfBandNodes(numpy_fields, group, scale),
+            })
+        self.group_fields = tuple(fields)
         self._screens = {}
+        self._frames = {}
+        self._screens_winding_r0: float | None = None
+        self._overlaps = {}
         self._parts = None
         self._value = None
         self._temperature = 0.01
         self._penalty_cache = None
+        self._per_group_minima_cache = None
         super().__init__(depends_on=list(self.curves))
 
     @property
@@ -2650,23 +3225,31 @@ class CurveHardwareSdfKeepout(Optimizable):
         return live_winding_r0(self.curves, self._winding_r0_fallback)
 
     def recompute_bell(self, parent=None) -> None:
+        """Discard the sweep grids, screens and objective caches after a geometry change."""
         self._screens = {}
+        self._frames = {}
+        self._screens_winding_r0 = None
+        self._overlaps = {}
         self._parts = None
         self._value = None
         self._penalty_cache = None
+        self._per_group_minima_cache = None
 
     def screen(self, index: int):
         """Return sample coefficients and per-group station screening minima [m]."""
-        coefficients, screens = self._station_samples(index)
+        coefficients, screens = self._station_samples(range(len(self.curves))[index])
         return coefficients, tuple(screen.minima for screen in screens)
 
     def _station_samples(self, index: int):
+        winding = self.live_winding_r0()
+        if self._screens_winding_r0 != winding:
+            self._screens = {}
+            self._frames = {}
+            self._overlaps = {}
+            self._screens_winding_r0 = winding
         if index not in self._screens:
             gamma = np.asarray(self.curves[index].gamma(), dtype=np.float64)
-            winding = self.live_winding_r0()
-            frame = tuple(
-                np.asarray(value) for value in _bracket_frame(jnp.asarray(gamma), winding)
-            )
+            frame = _bracket_frame_arrays(gamma, winding)
             counts = _swept_surface_sample_counts(
                 self.covering_radius_m, self.half_w, self.half_d, frame[3].max()
             )
@@ -2675,28 +3258,42 @@ class CurveHardwareSdfKeepout(Optimizable):
                 term["band_nodes"].station_screen(gamma, frame, self.half_w, self.half_d)
                 for term in self.group_fields
             )
+            self._overlaps[index] = _sdf_sweep_overlap(counts, frame, self.covering_radius_m)
+            self._frames[index] = frame
             self._screens[index] = (coefficients, screens)
         return self._screens[index]
 
     def _part_values(self):
         if self._parts is None:
             winding = self.live_winding_r0()
-            sample_count = sum(
-                len(curve.gamma()) * (self._station_samples(index)[0].shape[0] + 1)
-                for index, curve in enumerate(self.curves)
-            ) * len(self.group_fields)
-            self._temperature = 0.01 / max(np.log(max(sample_count, 1)), 1.0)
+            # Only swept samples set the temperature. A reserved witness
+            # slot is not a sample and may be absent entirely.
+            sample_count = 0
+            for index, curve in enumerate(self.curves):
+                coefficients, _ = self._station_samples(index)
+                overlap = self._overlaps[index]
+                count, _ = overlap.sample_count(len(coefficients))
+                sample_count += len(curve.gamma()) * count
+            self._variable_temperature = any(item.extra is not None for item in self._overlaps.values())
+            self._sample_count = sample_count * len(self.group_fields)
+            self._temperature = 0.01 / max(np.log(self._sample_count), 1.0)
             parts = []
             values = []
             for index, curve in enumerate(self.curves):
                 coefficients, screens = self._station_samples(index)
+                overlap = self._overlaps[index]
                 gamma = jnp.asarray(curve.gamma())
                 for group_index, (term, screen) in enumerate(zip(self.group_fields, screens)):
-                    bucket = _station_bucket(screen.minima < term["margin"])
-                    parts.append((index, group_index, bucket))
-                    if bucket is None:
-                        values.append(-np.inf)
-                    else:
+                    bound = term["band_nodes"].outside_shortfall
+                    reach = np.isfinite(screen.minima) if bound is not None else np.ones(len(gamma), dtype=bool)
+                    omitted = np.count_nonzero(~reach)
+                    if omitted:
+                        count, _ = overlap.sample_count(len(coefficients))
+                        parts.append((index, group_index, None))
+                        values.append(bound + self._temperature * np.log(omitted * count))
+                    bucket = _station_bucket(reach)
+                    if bucket is not None:
+                        parts.append((index, group_index, bucket))
                         stations, valid = bucket
                         values.append(
                             float(
@@ -2714,6 +3311,9 @@ class CurveHardwareSdfKeepout(Optimizable):
                                     self.half_d,
                                     term["length_scale"],
                                     self._temperature,
+                                    overlap.extra,
+                                    overlap.weight if self._variable_temperature else None,
+                                    bound,
                                 )
                             )
                         )
@@ -2740,13 +3340,25 @@ class CurveHardwareSdfKeepout(Optimizable):
         winding = self.live_winding_r0()
         gamma_partials = [np.zeros_like(curve.gamma()) for curve in self.curves]
         frame_partial = 0.0
-        for weight, (index, group_index, bucket) in zip(weights, parts):
-            if bucket is None or weight == 0.0:
+        temperature_partial = 0.0
+        for weight, part_value, (index, group_index, bucket) in zip(weights, values, parts):
+            if weight == 0.0:
                 continue
             term = self.group_fields[group_index]
-            stations, valid = bucket
             coefficients, screens = self._station_samples(index)
-            gamma_partial, r0_partial = _sdf_part_grad_jax(
+            overlap = self._overlaps[index]
+            if bucket is None:
+                # Differentiate the omitted mass exp(bound / T) * n.
+                # The outer log-sum-exp contributes (value - part_value) / T.
+                bound = term["band_nodes"].outside_shortfall
+                temperature_partial += weight * (value - bound) / self._temperature
+                samples, slope = overlap.sample_count(len(coefficients))
+                blend_partial = self._temperature * slope / samples
+                gamma_partials[index] += weight * blend_partial * overlap.gradient
+                continue
+            stations, valid = bucket
+            gradient = _sdf_overlap_grad_jax if self._variable_temperature else _sdf_part_grad_jax
+            gamma_partial, r0_partial, *grid_partials = gradient(
                 jnp.asarray(self.curves[index].gamma()),
                 winding,
                 stations,
@@ -2760,9 +3372,27 @@ class CurveHardwareSdfKeepout(Optimizable):
                 self.half_d,
                 term["length_scale"],
                 self._temperature,
+                overlap.extra,
+                overlap.weight if self._variable_temperature else None,
+                term["band_nodes"].outside_shortfall,
             )
             gamma_partials[index] += weight * np.asarray(gamma_partial)
             frame_partial += weight * float(r0_partial)
+            if self._variable_temperature:
+                temp_partial, blend_partial = grid_partials
+                gamma_partials[index] += weight * float(blend_partial) * overlap.gradient
+                # Include the entropy derivative of the outer log-sum-exp.
+                temperature_partial += weight * (float(temp_partial) + (value - part_value) / self._temperature)
+        # The global temperature couples every changing grid to every part,
+        # including curves with no stations inside the active band.
+        dtemp_dn = -self._temperature / (self._sample_count * np.log(self._sample_count))
+        for index, curve in enumerate(self.curves):
+            overlap = self._overlaps[index]
+            if overlap.extra is not None:
+                coefficients, _ = self._station_samples(index)
+                _, slope = overlap.sample_count(len(coefficients))
+                dn_dw = len(curve.gamma()) * len(self.group_fields) * slope
+                gamma_partials[index] += temperature_partial * dtemp_dn * dn_dw * overlap.gradient
         return _assemble_gradient(self.curves, gamma_partials, frame_partial)
 
     def _penalty_parts(self):
@@ -2773,7 +3403,7 @@ class CurveHardwareSdfKeepout(Optimizable):
             for index, curve in enumerate(self.curves):
                 coefficients, screens = self._station_samples(index)
                 gamma = jnp.asarray(curve.gamma())
-                normalizer = 1.0 / (coefficients.shape[0] * int(gamma.shape[0]))
+                normalizer = 1.0 / int(gamma.shape[0])
                 for group_index, (term, screen) in enumerate(zip(self.group_fields, screens)):
                     bucket = _station_bucket(screen.minima < term["margin"])
                     if bucket is None:
@@ -2794,6 +3424,8 @@ class CurveHardwareSdfKeepout(Optimizable):
                                 self.half_w,
                                 self.half_d,
                                 term["length_scale"],
+                                self._overlaps[index].adjacent,
+                                self._overlaps[index].weight,
                             )
                         )
                     )
@@ -2816,7 +3448,8 @@ class CurveHardwareSdfKeepout(Optimizable):
                 continue
             term = self.group_fields[group_index]
             coefficients, screens = self._station_samples(index)
-            gamma_partial, r0_partial = _sdf_station_hinge_grad_jax(
+            overlap = self._overlaps[index]
+            gamma_partial, r0_partial, blend_partial = _sdf_station_hinge_grad_jax(
                 jnp.asarray(self.curves[index].gamma()),
                 winding,
                 stations,
@@ -2828,31 +3461,46 @@ class CurveHardwareSdfKeepout(Optimizable):
                 self.half_w,
                 self.half_d,
                 term["length_scale"],
+                overlap.adjacent,
+                overlap.weight,
             )
-            gamma_partials[index] += normalizer * np.asarray(gamma_partial)
+            gamma_partials[index] += normalizer * (
+                np.asarray(gamma_partial) + float(blend_partial) * overlap.gradient
+            )
             frame_partial += normalizer * float(r0_partial)
         return _assemble_gradient(self.curves, gamma_partials, frame_partial)
 
     def per_group_proxy_min_clearance_m(self) -> Mapping[str, float]:
         """Return minimum signed proxy distances [m] over both checks per group."""
+        winding = self.live_winding_r0()
+        scan_fn = _sdf_group_min_distances
+        cached = self._per_group_minima_cache
+        if cached is not None and cached[0] == winding and cached[1] is scan_fn:
+            return cached[2]
         samples = [self._station_samples(index) for index in range(len(self.curves))]
-        minima = _sdf_group_min_distances(
+        frames = [self._frames[index] for index in range(len(self.curves))]
+        minima = scan_fn(
             self.curves,
-            self.live_winding_r0(),
+            winding,
             [term["numpy_fields"] for term in self.group_fields],
             [term["band"] for term in self.group_fields],
             self.half_w,
             self.half_d,
             samples,
+            thresholds=[term["band_nodes"].threshold for term in self.group_fields],
+            frames_by_curve=frames,
+            block_fields_by_group=[term["block_fields"] for term in self.group_fields],
         )
         if minima.shape != (len(self.group_fields),):
             raise ValueError("shortest-distance function returned the wrong group count")
-        return MappingProxyType(
+        result = MappingProxyType(
             {
                 term["group"].label: float(value)
                 for term, value in zip(self.group_fields, minima)
             }
         )
+        self._per_group_minima_cache = (winding, scan_fn, result)
+        return result
 
     def proxy_min_clearance_m(self) -> float:
         return float(min(self.per_group_proxy_min_clearance_m().values()))
@@ -2873,6 +3521,10 @@ class CurveHardwareSdfKeepout(Optimizable):
                 for term in self.group_fields
             )
         )
+
+    def hard_row_value(self) -> float:
+        """Hard signed row value from measured proxy minima (no smooth row or gradient)."""
+        return self._row_value(self.per_group_proxy_min_clearance_m())
 
     def row_values(self) -> tuple[float, float]:
         """Smooth and hard signed row values from the measured proxy minima (no gradient)."""
@@ -2967,6 +3619,7 @@ class CurveVesselWallBand(Optimizable):
         self._value = None
         self._temperature = 0.01
         self._penalty_cache = None
+        self._per_group_minima_cache = None
         super().__init__(depends_on=list(self.curves))
 
     @property
@@ -2977,9 +3630,11 @@ class CurveVesselWallBand(Optimizable):
         return live_winding_r0(self.curves, self._winding_r0_fallback)
 
     def recompute_bell(self, parent=None) -> None:
+        """Invalidate cached vessel-wall objective, penalty, and per-group minima."""
         self._parts = None
         self._value = None
         self._penalty_cache = None
+        self._per_group_minima_cache = None
 
     def _part_values(self):
         if self._parts is None:
@@ -3093,9 +3748,20 @@ class CurveVesselWallBand(Optimizable):
         return _assemble_gradient(self.curves, gamma_partials, frame_partial)
 
     def per_group_proxy_min_clearance_m(self) -> Mapping[str, float]:
-        minima = _vessel_group_min_distances(
+        """Return cached worst signed proxy clearance to the vessel wall [m].
+
+        Returns:
+            Mapping[str, float]: Single-entry read-only mapping from the
+            vessel group label to minimum signed clearance in metres.
+        """
+        winding = self.live_winding_r0()
+        scan_fn = _vessel_group_min_distances
+        cached = self._per_group_minima_cache
+        if cached is not None and cached[0] == winding and cached[1] is scan_fn:
+            return cached[2]
+        minima = scan_fn(
             self.curves,
-            self.live_winding_r0(),
+            winding,
             self.half_w,
             self.half_d,
             self.vessel_r0,
@@ -3104,13 +3770,19 @@ class CurveVesselWallBand(Optimizable):
         )
         if minima.shape != (1,):
             raise ValueError("shortest-distance function returned the wrong group count")
-        return MappingProxyType({"vessel": float(minima[0])})
+        result = MappingProxyType({"vessel": float(minima[0])})
+        self._per_group_minima_cache = (winding, scan_fn, result)
+        return result
 
     def proxy_min_clearance_m(self) -> float:
         return self.per_group_proxy_min_clearance_m()["vessel"]
 
     def _row_value(self, minima: Mapping[str, float]) -> float:
         return float((self.margin - minima["vessel"]) / self.length_scale_m)
+
+    def hard_row_value(self) -> float:
+        """Hard signed row value from measured proxy minima (no smooth row or gradient)."""
+        return self._row_value(self.per_group_proxy_min_clearance_m())
 
     def row_values(self) -> tuple[float, float]:
         """Smooth and hard signed row values from the measured proxy minima (no gradient)."""

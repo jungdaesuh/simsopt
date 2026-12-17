@@ -532,6 +532,28 @@ def _stage2_settings_from_args(args: argparse.Namespace) -> _Stage2Settings:
         "winding_minor_radius_m",
         "--banana-surf-radius",
     )
+    if device is not None and seed_path is None:
+        if not (
+            device.winding_minor_radius_min_m
+            <= banana_surf_radius
+            <= device.winding_minor_radius_max_m
+        ):
+            raise ValueError(
+                f"--banana-surf-radius={banana_surf_radius} m is outside "
+                f"DeviceSpec bounds [{device.winding_minor_radius_min_m}, "
+                f"{device.winding_minor_radius_max_m}] m"
+            )
+        if not (
+            device.winding_surface_major_radius_min_m
+            <= device.winding_surface_major_radius_m
+            <= device.winding_surface_major_radius_max_m
+        ):
+            raise ValueError(
+                "DeviceSpec winding_surface_major_radius_m="
+                f"{device.winding_surface_major_radius_m} m is outside "
+                f"DeviceSpec bounds [{device.winding_surface_major_radius_min_m}, "
+                f"{device.winding_surface_major_radius_max_m}] m"
+            )
     tf_current = _real(
         "--tf-current-A", _device_default(args, "tf_current_A", device, "tf_current_default_a", "--tf-current-A")
     )
@@ -878,11 +900,14 @@ def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
             os.close(dir_fd)
 
 
+_gson_ready = stage2_objectives.gson_ready
+
+
 def _canonical_gson_payload(payload: Mapping[str, object]) -> dict[str, object]:
     """A GSON payload with process-local object names replaced in creation order."""
     objects = payload.get("simsopt_objs")
     if not isinstance(objects, Mapping):
-        return _json_ready(payload)
+        return _gson_ready(payload)
     mapping = {str(old): f"object_{index:04d}" for index, old in enumerate(objects)}
 
     def rewrite(value: object):
@@ -895,7 +920,7 @@ def _canonical_gson_payload(payload: Mapping[str, object]) -> dict[str, object]:
             return result
         if isinstance(value, (list, tuple)):
             return [rewrite(item) for item in value]
-        return _json_ready(value)
+        return _gson_ready(value)
 
     rewritten_objects = {}
     for old_name, obj in objects.items():
@@ -932,7 +957,7 @@ def _save_optimizable_atomic(optimizable, path: Path) -> None:
                     canonical,
                     indent=2,
                     sort_keys=True,
-                    allow_nan=False,
+                    allow_nan=True,
                     ensure_ascii=True,
                 )
                 + "\n"
@@ -1102,6 +1127,7 @@ def _maybe_write_packet(
     if not solved.success:
         return False, solved.reason
     try:
+        problem.validate_export_winding_bounds()
         major, minor, r0 = problem._winding_geometry_radii()
         fields = handoff.ResumePacketFields(
             tf_current_A=float(problem._tf_current_A),
@@ -1509,10 +1535,10 @@ def _results_payload(
         "banana_surf_radius": float(settings.banana_surf_radius),
         "WINDING_SURFACE_MPOL": int(problem._winding_surface.mpol),
         "WINDING_SURFACE_NTOR": int(problem._winding_surface.ntor),
-        "WINDING_SURFACE_FREE_MPOL": int(settings.winding_surface_free_mpol),
-        "WINDING_SURFACE_FREE_NTOR": int(settings.winding_surface_free_ntor),
-        "WINDING_SURFACE_FREE_R0": bool(settings.winding_surface_free_r0),
-        "WINDING_SURFACE_FREE_MINOR": bool(settings.winding_surface_free_minor),
+        "WINDING_SURFACE_FREE_MPOL": int(problem.actual_winding_surface_free_mpol),
+        "WINDING_SURFACE_FREE_NTOR": int(problem.actual_winding_surface_free_ntor),
+        "WINDING_SURFACE_FREE_R0": bool(problem.actual_winding_surface_free_r0),
+        "WINDING_SURFACE_FREE_MINOR": bool(problem.actual_winding_surface_free_minor),
         "WINDING_SURFACE_FREE_DOF_NAMES": list(
             problem._winding_surface_free_dof_names
         ),
@@ -1521,6 +1547,9 @@ def _results_payload(
         ),
         "WINDING_SURFACE_SHAPE_DOF_ENABLED": bool(
             problem._winding_surface_free_dof_names
+        ),
+        "WINDING_SURFACE_SUPERSEDED_BOUNDS": dict(
+            problem.winding_surface_superseded_bounds
         ),
         "BANANA_WINDING_SURFACE_MAJOR_RADIUS_M": float(winding_major),
         "BANANA_CWS_EMBEDDED_WINDING_MINOR_RADIUS_M": float(winding_minor),
@@ -1724,6 +1753,24 @@ def _results_payload(
     return result
 
 
+def _check_initial_dofs_in_bounds(
+    dof_names: Sequence[str],
+    x0: np.ndarray,
+    bounds: Sequence[tuple[float | None, float | None]] | None,
+    *,
+    loaded_seed: bool,
+) -> None:
+    """Reject initial DOFs outside optimizer bounds instead of silently clipping."""
+    if bounds is None:
+        return
+    label = "loaded Stage-2 seed DOF" if loaded_seed else "Stage-2 initial DOF"
+    for name, value, (lo, hi) in zip(dof_names, x0, bounds):
+        if (lo is not None and value < lo) or (hi is not None and value > hi):
+            raise ValueError(
+                f"{label} {name!r}={value} is outside optimizer bounds [{lo}, {hi}]"
+            )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run Stage 2; returns 0 on a completed run (feasible or not).
 
@@ -1769,6 +1816,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif method == "penalty":
         bounds = problem._penalty_bounds()
         x0 = problem.x.copy()
+        _check_initial_dofs_in_bounds(
+            problem.dof_names,
+            x0,
+            bounds,
+            loaded_seed=settings.stage2_bs_path is not None,
+        )
         options = {
             "maxiter": int(settings.maxiter),
             "maxcor": int(settings.alm_controls.maxcor),
@@ -1793,15 +1846,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         controls = alm_adapter.alm_controls_from_args(args, stage="stage2")
         bounds = problem._alm_base_bounds()
         x0 = problem.x.copy()
-        if bounds is not None:
-            lower = np.array(
-                [-np.inf if pair[0] is None else pair[0] for pair in bounds]
-            )
-            upper = np.array(
-                [np.inf if pair[1] is None else pair[1] for pair in bounds]
-            )
-            x0 = np.clip(x0, lower, upper)
-            problem.set_x(x0)
+        _check_initial_dofs_in_bounds(
+            problem.dof_names,
+            x0,
+            bounds,
+            loaded_seed=settings.stage2_bs_path is not None,
+        )
         widths = controls.smoothing
         smoothing_state = stage2_objectives.AlmSmoothingState(
             distance_smoothing=float(widths["distance"]),
@@ -1869,6 +1919,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             termination_message = "evaluation_failed"
 
+    problem.validate_export_winding_bounds()
     bs_path = output_root / "biot_savart_opt.json"
     _save_optimizable_atomic(problem._biot_savart, bs_path)
     output_bs_sha256 = _sha256_file(bs_path)

@@ -1,3 +1,5 @@
+from collections.abc import Mapping
+
 import numpy as np
 from scipy import constants
 
@@ -29,6 +31,93 @@ def _boozer_residual_dJ_by_dB(r, r_dB, sqrt_num_components):
     scaled_r = r / sqrt_num_components
     scaled_r_dB = r_dB / sqrt_num_components
     return np.sum((scaled_r[:, None] * scaled_r_dB).reshape((-1, 3, 3)), axis=1)
+
+
+def _boozer_plu_or_none(res):
+    """Return ``res['PLU']`` for adjoint evaluation, or ``None`` for a failed solve without factors.
+
+    Failed solves (``res['success']`` false) may clear or omit ``'PLU'`` on rollback,
+    non-finite Jacobians, or iota collapse; returning ``None`` lets callers emit NaN
+    and reach downstream ``res['success']`` checks. A successful solve missing ``'PLU'``
+    raises ``RuntimeError``.
+    """
+    plu = res.get('PLU')
+    if plu is not None:
+        return plu
+    if not res.get('success', False):
+        return None
+    raise RuntimeError(
+        "Boozer surface result has no 'PLU' factorization; run a Newton or exact Boozer solve "
+        "before evaluating Boozer adjoint objectives."
+    )
+
+
+def _boozer_solve_type(booz_surf):
+    """Return the active solve mode (``'ls'`` or ``'exact'``) for ``booz_surf``."""
+    res = getattr(booz_surf, 'res', None)
+    if isinstance(res, Mapping):
+        solve_type = res.get('type')
+        if solve_type is not None:
+            return solve_type
+    return getattr(booz_surf, 'boozer_type', None)
+
+
+def _zero_field_derivative(biotsavart):
+    """Return a zero-valued ``Derivative`` matching ``biotsavart.B_vjp`` keyset and order."""
+    bfields = getattr(biotsavart, 'Bfields', None)
+    if bfields is not None:
+        return sum(
+            (
+                _zero_field_derivative(bf)
+                for bf in bfields
+                if np.any(bf.dofs_free_status)
+            ),
+            Derivative({}),
+        )
+    coils = getattr(biotsavart, '_coils', None)
+    if coils is None:
+        candidate = getattr(biotsavart, 'coils', None)
+        if candidate is not None and not callable(candidate):
+            coils = candidate
+    if coils is None:
+        return Derivative({})(biotsavart, as_derivative=True)
+    return sum(
+        (
+            coil.vjp(
+                np.zeros_like(coil.curve.gamma()),
+                np.zeros_like(coil.curve.gammadash()),
+                np.asarray([0.0]),
+            )
+            for coil in coils
+        ),
+        Derivative({}),
+    )
+
+
+def _nan_boozer_derivative(booz_surf, extra_biotsavart=None, *, ls_adjoint_uses_extra=False):
+    """Return an all-NaN ``Derivative`` matching converged ``compute()`` keyset and order.
+
+    ``extra_biotsavart``, when given, is ordered first (direct term) before the
+    surface adjoint. When ``ls_adjoint_uses_extra`` is True in ``'ls'`` mode,
+    only ``extra_biotsavart`` contributes, matching ``BoozerResidual``'s LS path.
+    """
+    solve_type = _boozer_solve_type(booz_surf)
+    surface_biotsavart = booz_surf.biotsavart
+    if extra_biotsavart is None:
+        zero_deriv = _zero_field_derivative(surface_biotsavart)
+        adjoint_biotsavart = surface_biotsavart
+    else:
+        zero_deriv = _zero_field_derivative(extra_biotsavart)
+        adjoint_biotsavart = (
+            extra_biotsavart
+            if (ls_adjoint_uses_extra and solve_type == 'ls')
+            else surface_biotsavart
+        )
+        if adjoint_biotsavart is not extra_biotsavart:
+            zero_deriv = zero_deriv + _zero_field_derivative(adjoint_biotsavart)
+    if solve_type == 'exact':
+        zero_deriv = zero_deriv + Derivative({})(adjoint_biotsavart, as_derivative=True)
+    return Derivative({k: np.full_like(v, np.nan, dtype=float) for k, v in zero_deriv.data.items()})
 
 
 def _boozer_residual_inputs(surface, iota, G, biotsavart):
@@ -812,27 +901,65 @@ class MajorRadius(Optimizable):
         self.recompute_bell()
 
     def J(self):
+        """Return the major radius of the solved Boozer surface [m].
+
+        Returns:
+            float: Major radius in metres, or ``float('nan')`` when the
+            underlying Boozer solve failed and omitted LU factors ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
+        """Return the adjoint gradient of the major radius w.r.t. coil DOFs.
+
+        Returns:
+            Derivative: Mapping from coil/current optimizables to 1-D arrays of
+            shape ``(n_dofs,)`` (flattened to shape ``(n_free_dofs,)`` by
+            ``@derivative_dec`` unless ``partials=True``), in units of metres
+            per DOF. Returns an all-NaN ``Derivative`` preserving the exact
+            keyset and ordering when the Boozer solve failed without ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return _nan_boozer_derivative(self.boozer_surface) if self._dJ is None else self._dJ
 
     def recompute_bell(self, parent=None):
         self._J = None
         self._dJ = None
 
     def compute(self):
+        """Evaluate and cache the major radius [m] and its coil-DOF adjoint gradient.
+
+        Leaves ``self._J`` and ``self._dJ`` uncached (``None``) when the Boozer
+        solve failed without LU factors ``PLU``, so :meth:`J` and :meth:`dJ`
+        return ``NaN`` without caching stale state.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         res = self.boozer_surface.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         booz_surf = self.boozer_surface
         iota = res['iota']
         G = res['G']
-        P, L, U = res['PLU']
+        P, L, U = plu
         dconstraint_dcoils_vjp = res['vjp']
 
         surface = self.surface
@@ -864,27 +991,69 @@ class _BoozerSurfaceGeometry(Optimizable):
         self.recompute_bell()
 
     def J(self):
+        """Return the geometric quantity of the solved Boozer surface.
+
+        Units depend on the concrete subclass (e.g. ``m^3`` for
+        :class:`VolumeBoozer`, ``m`` for :class:`MinorRadius`).
+
+        Returns:
+            float: Evaluated surface quantity, or ``float('nan')`` when the
+            underlying Boozer solve failed and omitted LU factors ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
+        """Return the adjoint gradient of the geometric quantity w.r.t. coil DOFs.
+
+        Returns:
+            Derivative: Mapping from coil/current optimizables to 1-D arrays of
+            shape ``(n_dofs,)`` (flattened to shape ``(n_free_dofs,)`` by
+            ``@derivative_dec`` unless ``partials=True``), in subclass quantity
+            units per DOF. Returns an all-NaN ``Derivative`` preserving the
+            exact keyset and ordering when the Boozer solve failed without
+            ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return _nan_boozer_derivative(self.boozer_surface) if self._dJ is None else self._dJ
 
     def recompute_bell(self, parent=None):
         self._J = None
         self._dJ = None
 
     def compute(self):
+        """Evaluate and cache the surface quantity and its coil-DOF adjoint gradient.
+
+        Leaves ``self._J`` and ``self._dJ`` uncached (``None``) when the Boozer
+        solve failed without LU factors ``PLU``, so :meth:`J` and :meth:`dJ`
+        return ``NaN`` without caching stale state.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         res = self.boozer_surface.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         booz_surf = self.boozer_surface
         iota = res['iota']
         G = res['G']
-        P, L, U = res['PLU']
+        P, L, U = plu
         dconstraint_dcoils_vjp = res['vjp']
 
         value, dj_ds = self._value_and_surface_gradient()
@@ -980,18 +1149,62 @@ class NonQuasiSymmetricRatio(Optimizable):
         self._dJ = None
 
     def J(self):
+        """Return the dimensionless non-quasisymmetric field ratio on the Boozer surface.
+
+        Returns:
+            float: Non-quasisymmetric ratio (dimensionless), or
+            ``float('nan')`` when the Boozer solve failed without ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
+        """Return the total gradient of the non-quasisymmetry ratio w.r.t. coil DOFs.
+
+        Returns:
+            Derivative: Mapping from coil/current optimizables to 1-D arrays of
+            shape ``(n_dofs,)`` (flattened to shape ``(n_free_dofs,)`` by
+            ``@derivative_dec`` unless ``partials=True``), in dimensionless
+            ratio units per DOF. Returns an all-NaN ``Derivative`` preserving
+            the exact keyset and ordering (including ``self.biotsavart``) when
+            the Boozer solve failed without ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return (
+            _nan_boozer_derivative(self.boozer_surface, extra_biotsavart=self.biotsavart)
+            if self._dJ is None
+            else self._dJ
+        )
 
     def compute(self):
-        self.boozer_surface.run_code_from_last_solution()
+        """Evaluate and cache the non-quasisymmetry ratio and its coil-DOF gradient.
+
+        Leaves ``self._J`` and ``self._dJ`` uncached (``None``) when the Boozer
+        solve failed without LU factors ``PLU``, so :meth:`J` and :meth:`dJ`
+        return ``NaN`` without caching stale state.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
+        booz_surf = self.boozer_surface
+        res = booz_surf.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         self.biotsavart.set_points(self.surface.gamma().reshape((-1, 3)))
         axis = self.axis
@@ -1018,11 +1231,10 @@ class NonQuasiSymmetricRatio(Optimizable):
         B_nonQS = modB - B_QS
         value = np.mean(dS * B_nonQS**2) / np.mean(dS * B_QS**2)
 
-        booz_surf = self.boozer_surface
-        iota = booz_surf.res['iota']
-        G = booz_surf.res['G']
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = self.boozer_surface.res['vjp']
+        iota = res['iota']
+        G = res['G']
+        P, L, U = plu
+        dconstraint_dcoils_vjp = res['vjp']
 
         dJ_by_dB = self.dJ_by_dB().reshape((-1, 3))
         dJ_by_dcoils = self.biotsavart.B_vjp(dJ_by_dB)
@@ -1138,15 +1350,39 @@ class Iotas(Optimizable):
         self.recompute_bell()
 
     def J(self):
+        """Return the dimensionless rotational transform ``iota`` of the Boozer surface.
+
+        Returns:
+            float: Rotational transform ``iota`` (dimensionless), or
+            ``float('nan')`` when the Boozer solve failed without ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
+        """Return the adjoint gradient of ``iota`` w.r.t. coil DOFs.
+
+        Returns:
+            Derivative: Mapping from coil/current optimizables to 1-D arrays of
+            shape ``(n_dofs,)`` (flattened to shape ``(n_free_dofs,)`` by
+            ``@derivative_dec`` unless ``partials=True``), in dimensionless
+            ``iota`` per DOF. Returns an all-NaN ``Derivative`` preserving the
+            exact keyset and ordering when the Boozer solve failed without
+            ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return _nan_boozer_derivative(self.boozer_surface) if self._dJ is None else self._dJ
 
     def recompute_bell(self, parent=None):
         self._J = None
@@ -1155,12 +1391,27 @@ class Iotas(Optimizable):
         self._dJ_by_dcoilcurrents = None
 
     def compute(self):
+        """Evaluate and cache ``iota`` and its coil-DOF adjoint gradient.
+
+        Leaves ``self._J`` and ``self._dJ`` uncached (``None``) when the Boozer
+        solve failed without LU factors ``PLU``, so :meth:`J` and :meth:`dJ`
+        return ``NaN`` without caching stale state.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         res = self.boozer_surface.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         booz_surf = self.boozer_surface
         iota = res['iota']
         G = res['G']
-        P, L, U = res['PLU']
+        P, L, U = plu
         dconstraint_dcoils_vjp = res['vjp']
 
         dJ_ds = np.zeros(L.shape[0])
@@ -1211,31 +1462,71 @@ class BoozerResidual(Optimizable):
         self.recompute_bell()
 
     def J(self):
-        """
-        Return the value of the penalty function.
-        """
+        """Return the Boozer residual penalty objective value.
 
+        Returns:
+            float: Mean-squared Boozer residual plus label penalty (``m^2 T^2``
+            when ``weight_inv_modB=False``, ``m^2`` when ``weight_inv_modB=True``),
+            or ``float('nan')`` when the Boozer solve failed without ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
-        """
-        Return the derivative of the penalty function with respect to the coil degrees of freedom.
-        """
+        """Return the total gradient of the Boozer residual penalty w.r.t. coil DOFs.
 
+        Returns:
+            Derivative: Mapping from coil/current optimizables to 1-D arrays of
+            shape ``(n_dofs,)`` (flattened to shape ``(n_free_dofs,)`` by
+            ``@derivative_dec`` unless ``partials=True``). Returns an all-NaN
+            ``Derivative`` preserving the exact keyset and ordering (matching
+            ``self.biotsavart`` in least-squares mode and including the solve
+            field in exact mode) when the Boozer solve failed without ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return (
+            _nan_boozer_derivative(
+                self.boozer_surface,
+                extra_biotsavart=self.biotsavart,
+                ls_adjoint_uses_extra=True,
+            )
+            if self._dJ is None
+            else self._dJ
+        )
 
     def recompute_bell(self, parent=None):
         self._J = None
         self._dJ = None
 
     def compute(self):
+        """Evaluate and cache the Boozer residual penalty and its coil-DOF gradient.
+
+        Leaves ``self._J`` and ``self._dJ`` uncached (``None``) when the Boozer
+        solve failed without LU factors ``PLU``, so :meth:`J` and :meth:`dJ`
+        return ``NaN`` without caching stale state.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         booz_surf = self.boozer_surface
         res = booz_surf.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         self.surface.set_dofs(self.in_surface.get_dofs())
 
@@ -1254,7 +1545,7 @@ class BoozerResidual(Optimizable):
         rtil = np.concatenate((r/sqrt_num_points, [constraint_scale*(booz_surf.label.J()-booz_surf.targetlabel)]))
         value = 0.5*np.sum(rtil**2)
 
-        P, L, U = res['PLU']
+        P, L, U = plu
 
         dJ_by_dB = _boozer_residual_dJ_by_dB(r, r_dB, sqrt_num_points)
         dJ_by_dcoils = self.biotsavart.B_vjp(dJ_by_dB)
