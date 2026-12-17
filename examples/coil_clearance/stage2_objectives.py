@@ -1689,7 +1689,9 @@ class Stage2Problem:
             net_current = _net_banana_current(banana_coils[0])
             built_coils, net_current = _build_finite_build_banana_coils(
                 master,
-                float(net_current.get_value()),
+                _real_value(
+                    "loaded Stage-2 banana current", net_current.get_value()
+                ),
                 self._finite_build,
                 self._winding_surface,
             )
@@ -1739,20 +1741,34 @@ class Stage2Problem:
             ) = _reconcile_inherited_winding_surface_bounds(
                 self._winding_surface, self._device
             )
-        self._initial_banana_current_A = float(
-            self._banana_current_optimizable.get_value()
+        self._initial_banana_current_A = _real_value(
+            "loaded Stage-2 banana current",
+            self._banana_current_optimizable.get_value(),
         )
         self._biot_savart = BiotSavart(
             list(self._tf_coils) + list(self._banana_coils)
         )
-        for name, lo, hi in zip(
-            self._biot_savart.dof_names,
-            np.asarray(self._biot_savart.lower_bounds, dtype=float),
-            np.asarray(self._biot_savart.upper_bounds, dtype=float),
+        for name, val, lo, hi in zip(
+            self._biot_savart.full_dof_names,
+            np.asarray(self._biot_savart.full_x, dtype=float),
+            np.asarray(self._biot_savart.full_lower_bounds, dtype=float),
+            np.asarray(self._biot_savart.full_upper_bounds, dtype=float),
         ):
+            _real_value(f"loaded Stage-2 seed DOF {name!r}", val)
             _checked_bound_pair(
                 name, float(lo), float(hi), context="loaded Stage-2 seed"
             )
+        for name, val, lo, hi in zip(
+            self._biot_savart.dof_names,
+            np.asarray(self._biot_savart.x, dtype=float),
+            np.asarray(self._biot_savart.lower_bounds, dtype=float),
+            np.asarray(self._biot_savart.upper_bounds, dtype=float),
+        ):
+            if not (lo <= val <= hi):
+                raise ValueError(
+                    f"loaded Stage-2 seed DOF {name!r}={val} is outside its "
+                    f"stored bounds [{lo}, {hi}]"
+                )
         self._tf_current_A = float(self._tf_coils[0].current.get_value())
 
     def _apply_pin_current(self, settings) -> None:

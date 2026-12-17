@@ -3757,6 +3757,303 @@ class KeepoutWiringTests(SharedProblemsTestCase):
             self.assertIn("hardware_keepout", ev.row_names)
             self.assertIn("hardware_keepout_proxy_min_clearance_by_group_m", ev.diagnostics)
 
+    def test_loaded_seed_rejects_fixed_dof_invalid_bounds_and_oob_free_dofs_fail_fast(self):
+        """Loaded Stage-2 seeds reject fixed-DOF NaN/degenerate/inverted bounds and OOB free DOFs before optimizing."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root, "fixed_bounds_spec.json")
+
+            def _run_and_assert_fail_fast(
+                argv, pattern, *, out_dir: Path, label: str
+            ):
+                evals = [0]
+                orig_vg = stage2_objectives.Stage2Problem.value_and_grad
+                orig_alm = stage2_objectives.Stage2Problem.evaluate_alm_raw
+
+                def spy_vg(problem_self, x, _orig=orig_vg, _cnt=evals):
+                    _cnt[0] += 1
+                    return _orig(problem_self, x)
+
+                def spy_alm(problem_self, x, _orig=orig_alm, _cnt=evals):
+                    _cnt[0] += 1
+                    return _orig(problem_self, x)
+
+                with (
+                    mock.patch.object(
+                        stage2_objectives.Stage2Problem,
+                        "value_and_grad",
+                        autospec=True,
+                        side_effect=spy_vg,
+                    ),
+                    mock.patch.object(
+                        stage2_objectives.Stage2Problem,
+                        "evaluate_alm_raw",
+                        autospec=True,
+                        side_effect=spy_alm,
+                    ),
+                ):
+                    with self.assertRaisesRegex(ValueError, pattern, msg=label):
+                        run_stage2.main(argv)
+                self.assertEqual(evals[0], 0, label)
+                self.assertFalse((out_dir / "results.json").exists(), label)
+                self.assertFalse((out_dir / "biot_savart_opt.json").exists(), label)
+                self.assertFalse((out_dir / "resume_packet").exists(), label)
+
+            modes = [
+                ("init_only", ["--init-only"]),
+                ("penalty", ["--constraint-method", "penalty", "--maxiter", "1"]),
+            ]
+            if alm_adapter.alm_available():
+                modes.append(
+                    (
+                        "alm",
+                        [
+                            "--constraint-method",
+                            "alm",
+                            "--maxiter",
+                            "1",
+                            "--alm-max-outer-iters",
+                            "1",
+                            "--alm-max-inner-attempts",
+                            "1",
+                            "--alm-max-subproblem-continuations",
+                            "0",
+                        ],
+                    )
+                )
+
+            # 1. Fixed TF coil DOF with NaN bounds (while all free DOFs have finite bounds).
+            prob_tf, _ = _problem(
+                self.parser, spec, root / "src_tf", "--filament-only", "--init-only"
+            )
+            for name in prob_tf.banana_curve.local_full_dof_names:
+                val = float(prob_tf.banana_curve.get(name))
+                prob_tf.banana_curve.set_lower_bound(name, val - 1.0)
+                prob_tf.banana_curve.set_upper_bound(name, val + 1.0)
+            leaf_tf = prob_tf._banana_current_optimizable
+            while hasattr(leaf_tf, "current_to_scale"):
+                leaf_tf = leaf_tf.current_to_scale
+            for name in leaf_tf.local_full_dof_names:
+                val = float(leaf_tf.get(name))
+                leaf_tf.set_lower_bound(name, val - 10.0)
+                leaf_tf.set_upper_bound(name, val + 10.0)
+            tf_curve = prob_tf._tf_coils[0].curve
+            tf_dof = tf_curve.local_full_dof_names[0]
+            tf_curve.set_lower_bound(tf_dof, float("nan"))
+            tf_curve.set_upper_bound(tf_dof, float("nan"))
+            seed_tf_nan = root / "seed_tf_nan.json"
+            prob_tf.biot_savart.save(str(seed_tf_nan))
+
+            # 2. Winding-surface mode rc(0,1) with NaN bounds fixed by --winding-surface-free-r0.
+            prob_w, _ = _problem(
+                self.parser,
+                spec,
+                root / "src_w",
+                "--filament-only",
+                "--init-only",
+                "--winding-surface-free-mpol",
+                "1",
+                "--winding-surface-free-ntor",
+                "1",
+                "--winding-surface-free-r0",
+            )
+            prob_w.winding_surface.set_lower_bound("rc(0,1)", float("nan"))
+            prob_w.winding_surface.set_upper_bound("rc(0,1)", float("nan"))
+            seed_w_flag_nan = root / "seed_w_flag_nan.json"
+            prob_w.biot_savart.save(str(seed_w_flag_nan))
+
+            # 3. Already-fixed winding-surface mode with NaN, (+inf,+inf), (-inf,-inf), and inverted bounds.
+            fixed_w_seeds: list[tuple[str, Path, str]] = []
+            for tag, lo_val, hi_val, pat in (
+                ("fixed_w_nan", float("nan"), float("nan"), "NaN bounds"),
+                ("fixed_w_posinf", math.inf, math.inf, "degenerate infinite bounds"),
+                ("fixed_w_neginf", -math.inf, -math.inf, "degenerate infinite bounds"),
+                ("fixed_w_inverted", 5.0, 1.0, "inconsistent bounds"),
+            ):
+                p_cur, _ = _problem(
+                    self.parser,
+                    spec,
+                    root / f"src_{tag}",
+                    "--filament-only",
+                    "--init-only",
+                    "--winding-surface-free-mpol",
+                    "1",
+                    "--winding-surface-free-ntor",
+                    "1",
+                )
+                p_cur.winding_surface.fix("rc(0,1)")
+                p_cur.winding_surface.set_lower_bound("rc(0,1)", lo_val)
+                p_cur.winding_surface.set_upper_bound("rc(0,1)", hi_val)
+                seed_p = root / f"{tag}.json"
+                p_cur.biot_savart.save(str(seed_p))
+                fixed_w_seeds.append((tag, seed_p, pat))
+
+            # 4. Fixed DOF with non-finite value (NaN).
+            p_nanval, _ = _problem(
+                self.parser,
+                spec,
+                root / "src_nanval",
+                "--filament-only",
+                "--init-only",
+                "--winding-surface-free-mpol",
+                "1",
+                "--winding-surface-free-ntor",
+                "1",
+            )
+            p_nanval.winding_surface.fix("rc(0,1)")
+            p_nanval.winding_surface.set("rc(0,1)", float("nan"))
+            seed_fixed_nanval = root / "fixed_nanval.json"
+            p_nanval.biot_savart.save(str(seed_fixed_nanval))
+
+            # 5. Finite-build banana current leaf with NaN bounds:
+            #    (a) free in seed, pinned on reload via --finitebuild-pin-current (init_only/penalty),
+            #    (b) already fixed in seed (init_only/penalty/alm).
+            prob_fb, _ = _problem(
+                self.parser, spec, root / "src_fb", "--finite-build", "--init-only"
+            )
+            leaf_fb = prob_fb._banana_current_optimizable
+            while hasattr(leaf_fb, "current_to_scale"):
+                leaf_fb = leaf_fb.current_to_scale
+            curr_dof = leaf_fb.local_full_dof_names[0]
+            leaf_fb.set_lower_bound(curr_dof, float("nan"))
+            leaf_fb.set_upper_bound(curr_dof, float("nan"))
+            seed_fb_pin = root / "seed_fb_pin_nan.json"
+            prob_fb.biot_savart.save(str(seed_fb_pin))
+            leaf_fb.fix_all()
+            seed_fb_prefixed = root / "seed_fb_prefixed_nan.json"
+            prob_fb.biot_savart.save(str(seed_fb_prefixed))
+
+            # 6. Free curve DOF outside its stored GSON bounds (must fail across --init-only, --maxiter 0, penalty, alm).
+            prob_oob, _ = _problem(
+                self.parser, spec, root / "src_oob", "--filament-only", "--init-only"
+            )
+            dof0 = prob_oob.banana_curve.local_full_dof_names[0]
+            val0 = float(prob_oob.banana_curve.get(dof0))
+            prob_oob.banana_curve.set_lower_bound(dof0, val0 + 0.1)
+            prob_oob.banana_curve.set_upper_bound(dof0, val0 + 0.5)
+            seed_oob_curve = root / "seed_oob_curve.json"
+            run_stage2._save_optimizable_atomic(prob_oob.biot_savart, seed_oob_curve)
+
+            for mode_name, mode_flags in modes:
+                out_tf = root / f"out_tf_{mode_name}"
+                with self.subTest(case="fixed_tf_nan", mode=mode_name):
+                    _run_and_assert_fail_fast(
+                        _base_argv(
+                            spec,
+                            out_tf,
+                            "--filament-only",
+                            "--stage2-bs-path",
+                            str(seed_tf_nan),
+                            *mode_flags,
+                        ),
+                        "NaN bounds",
+                        out_dir=out_tf,
+                        label=f"fixed_tf_nan/{mode_name}",
+                    )
+
+                out_wf = root / f"out_wf_{mode_name}"
+                with self.subTest(case="flag_fixed_winding_nan", mode=mode_name):
+                    _run_and_assert_fail_fast(
+                        _base_argv(
+                            spec,
+                            out_wf,
+                            "--filament-only",
+                            "--stage2-bs-path",
+                            str(seed_w_flag_nan),
+                            "--winding-surface-free-r0",
+                            *mode_flags,
+                        ),
+                        "NaN bounds",
+                        out_dir=out_wf,
+                        label=f"flag_fixed_winding_nan/{mode_name}",
+                    )
+
+                if mode_name != "alm":
+                    out_fb = root / f"out_fb_{mode_name}"
+                    with self.subTest(case="fb_pin_current_nan", mode=mode_name):
+                        _run_and_assert_fail_fast(
+                            _base_argv(
+                                spec,
+                                out_fb,
+                                "--finite-build",
+                                "--finitebuild-pin-current",
+                                "--stage2-bs-path",
+                                str(seed_fb_pin),
+                                *mode_flags,
+                            ),
+                            "NaN bounds",
+                            out_dir=out_fb,
+                            label=f"fb_pin_current_nan/{mode_name}",
+                        )
+
+                out_fb_fixed = root / f"out_fb_prefixed_{mode_name}"
+                with self.subTest(case="fb_prefixed_current_nan", mode=mode_name):
+                    _run_and_assert_fail_fast(
+                        _base_argv(
+                            spec,
+                            out_fb_fixed,
+                            "--finite-build",
+                            "--stage2-bs-path",
+                            str(seed_fb_prefixed),
+                            *mode_flags,
+                        ),
+                        "NaN bounds",
+                        out_dir=out_fb_fixed,
+                        label=f"fb_prefixed_current_nan/{mode_name}",
+                    )
+
+                for tag, seed_p, pat in fixed_w_seeds:
+                    out_fw = root / f"out_{tag}_{mode_name}"
+                    with self.subTest(case=tag, mode=mode_name):
+                        _run_and_assert_fail_fast(
+                            _base_argv(
+                                spec,
+                                out_fw,
+                                "--filament-only",
+                                "--stage2-bs-path",
+                                str(seed_p),
+                                *mode_flags,
+                            ),
+                            pat,
+                            out_dir=out_fw,
+                            label=f"{tag}/{mode_name}",
+                        )
+
+                out_nv = root / f"out_nanval_{mode_name}"
+                with self.subTest(case="fixed_nan_value", mode=mode_name):
+                    _run_and_assert_fail_fast(
+                        _base_argv(
+                            spec,
+                            out_nv,
+                            "--filament-only",
+                            "--stage2-bs-path",
+                            str(seed_fixed_nanval),
+                            *mode_flags,
+                        ),
+                        "must be finite",
+                        out_dir=out_nv,
+                        label=f"fixed_nan_value/{mode_name}",
+                    )
+
+            for oob_mode, oob_flags in modes + [
+                ("maxiter_0", ["--constraint-method", "penalty", "--maxiter", "0"])
+            ]:
+                out_oob = root / f"out_oob_{oob_mode}"
+                with self.subTest(case="oob_free_curve_dof", mode=oob_mode):
+                    _run_and_assert_fail_fast(
+                        _base_argv(
+                            spec,
+                            out_oob,
+                            "--filament-only",
+                            "--stage2-bs-path",
+                            str(seed_oob_curve),
+                            *oob_flags,
+                        ),
+                        "outside its stored bounds",
+                        out_dir=out_oob,
+                        label=f"oob_free_curve_dof/{oob_mode}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
