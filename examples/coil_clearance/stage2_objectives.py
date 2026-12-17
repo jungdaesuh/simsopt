@@ -24,6 +24,7 @@ import coil_terms
 import constraint_table
 import keepout
 from simsopt._core import Optimizable
+from simsopt._core.json import SIMSON, GSONEncoder
 from simsopt._core.optimizable import load as simsopt_load
 from simsopt.field.biotsavart import BiotSavart
 from simsopt.field.coil import (
@@ -606,6 +607,36 @@ def _actual_winding_free_dof_names(surf_coils: SurfaceRZFourier) -> tuple[str, .
         for name in surf_coils.local_full_dof_names
         if not surf_coils.is_fixed(name)
     )
+
+
+def gson_ready(value: object):
+    """Preserve SIMSOPT GSON -Infinity/Infinity bounds while refusing NaN."""
+    if isinstance(value, np.ndarray):
+        return [gson_ready(item) for item in value.tolist()]
+    if isinstance(value, np.generic):
+        return gson_ready(value.item())
+    if isinstance(value, Mapping):
+        return {str(key): gson_ready(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [gson_ready(item) for item in value]
+    if isinstance(value, float):
+        if math.isnan(value):
+            raise ValueError("GSON payload must not contain NaN values")
+        return value
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    raise ValueError(f"value of type {type(value).__name__} is not GSON data")
+
+
+def validate_optimizable_gson(
+    optimizable: Optimizable, *, context: str
+) -> None:
+    """Reject any NaN or non-GSON value anywhere in ``optimizable``'s GSON graph."""
+    try:
+        payload = json.loads(json.dumps(SIMSON(optimizable), cls=GSONEncoder))
+        gson_ready(payload)
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"{context} {error}") from error
 
 
 def _checked_bound_pair(name: str, lo: float, hi: float, *, context: str) -> tuple[float, float]:
@@ -1745,6 +1776,10 @@ class Stage2Problem:
             "loaded Stage-2 banana current",
             self._banana_current_optimizable.get_value(),
         )
+        for coil in self._banana_coils:
+            _real_value(
+                "loaded Stage-2 banana coil current", coil.current.get_value()
+            )
         self._biot_savart = BiotSavart(
             list(self._tf_coils) + list(self._banana_coils)
         )
@@ -1769,6 +1804,9 @@ class Stage2Problem:
                     f"loaded Stage-2 seed DOF {name!r}={val} is outside its "
                     f"stored bounds [{lo}, {hi}]"
                 )
+        validate_optimizable_gson(
+            self._biot_savart, context="loaded Stage-2 seed"
+        )
         self._tf_current_A = float(self._tf_coils[0].current.get_value())
 
     def _apply_pin_current(self, settings) -> None:

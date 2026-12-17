@@ -900,23 +900,7 @@ def _write_json_atomic(path: Path, payload: Mapping[str, object]) -> None:
             os.close(dir_fd)
 
 
-def _gson_ready(value: object):
-    """Preserve SIMSOPT GSON -Infinity/Infinity bounds while refusing NaN."""
-    if isinstance(value, np.ndarray):
-        return [_gson_ready(item) for item in value.tolist()]
-    if isinstance(value, np.generic):
-        return _gson_ready(value.item())
-    if isinstance(value, Mapping):
-        return {str(key): _gson_ready(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_gson_ready(item) for item in value]
-    if isinstance(value, float):
-        if math.isnan(value):
-            raise ValueError("GSON payload must not contain NaN values")
-        return value
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    raise ValueError(f"value of type {type(value).__name__} is not GSON data")
+_gson_ready = stage2_objectives.gson_ready
 
 
 def _canonical_gson_payload(payload: Mapping[str, object]) -> dict[str, object]:

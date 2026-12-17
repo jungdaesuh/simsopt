@@ -55,7 +55,11 @@ still give different derivatives on either side of a tie.
 Start a fresh solver from the input geometry if you have an older ALM
 checkpoint with a hardware row or an older single-stage SDF penalty
 checkpoint. These checkpoints contain evaluations or multipliers from the
-previous formulas and the drivers reject them. For single-stage comparisons,
+previous formulas and the drivers reject them. Older top-level Stage-2
+`biot_savart_opt.json` exports that serialized unbounded `±Infinity` DOF bounds
+as JSON `null` (decoded as `NaN`) are likewise rejected on `--stage2-bs-path`
+reload; load `resume_packet/biot_savart_opt.json` or re-export the seed
+instead. For single-stage comparisons,
 use the same seed surface and normalize quasisymmetry at that seed in both
 runs. Reusing a reference from a previous run changes the objective.
 

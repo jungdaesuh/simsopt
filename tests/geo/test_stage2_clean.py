@@ -29,11 +29,19 @@ import single_stage_objectives  # noqa: E402
 import stage2_objectives  # noqa: E402
 from simsopt._core.optimizable import load as simsopt_load  # noqa: E402
 from simsopt.field.biotsavart import BiotSavart  # noqa: E402
-from simsopt.field.coil import Coil, Current  # noqa: E402
+from simsopt.field.coil import (  # noqa: E402
+    Coil,
+    Current,
+    RegularizedCoil,
+    ScaledCurrent,
+    coils_via_symmetries,
+)
 from simsopt.geo.boozersurface import BoozerSurface  # noqa: E402
-from simsopt.geo.curve import create_equally_spaced_curves  # noqa: E402
+from simsopt.geo.curve import RotatedCurve, create_equally_spaced_curves  # noqa: E402
 from simsopt.geo.curveobjectives import CurveLength  # noqa: E402
 from simsopt.geo.curvexyzfourier import CurveXYZFourier  # noqa: E402
+from simsopt.geo.finitebuild import CurveFilament  # noqa: E402
+from simsopt.geo.framedcurve import FramedCurveCentroid, ZeroRotation  # noqa: E402
 from simsopt.geo.signed_constraints import (  # noqa: E402
     smooth_min_curve_self_signed_constraint,
 )
@@ -4053,6 +4061,245 @@ class KeepoutWiringTests(SharedProblemsTestCase):
                         out_dir=out_oob,
                         label=f"oob_free_curve_dof/{oob_mode}",
                     )
+
+    def test_loaded_seed_rejects_non_dof_gson_nan_and_nonfinite_banana_currents_fail_fast(self):
+        """Non-DOF GSON NaN attributes and non-finite banana currents fail fast with zero evals and zero outputs."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            spec = _write_spec(root, "non_dof_nan_spec.json")
+
+            def _run_and_assert_fail_fast(
+                argv, pattern, *, out_dir: Path, label: str
+            ):
+                evals = [0]
+                orig_vg = stage2_objectives.Stage2Problem.value_and_grad
+                orig_alm = stage2_objectives.Stage2Problem.evaluate_alm_raw
+
+                def spy_vg(problem_self, x, _orig=orig_vg, _cnt=evals):
+                    _cnt[0] += 1
+                    return _orig(problem_self, x)
+
+                def spy_alm(problem_self, x, _orig=orig_alm, _cnt=evals):
+                    _cnt[0] += 1
+                    return _orig(problem_self, x)
+
+                with (
+                    mock.patch.object(
+                        stage2_objectives.Stage2Problem,
+                        "value_and_grad",
+                        autospec=True,
+                        side_effect=spy_vg,
+                    ),
+                    mock.patch.object(
+                        stage2_objectives.Stage2Problem,
+                        "evaluate_alm_raw",
+                        autospec=True,
+                        side_effect=spy_alm,
+                    ),
+                ):
+                    with self.assertRaisesRegex(ValueError, pattern, msg=label):
+                        run_stage2.main(argv)
+                self.assertEqual(evals[0], 0, label)
+                self.assertFalse((out_dir / "results.json").exists(), label)
+                self.assertFalse((out_dir / "biot_savart_opt.json").exists(), label)
+                self.assertFalse((out_dir / "resume_packet").exists(), label)
+                self.assertFalse((out_dir / "alm_state.partial.json").exists(), label)
+
+            modes = [
+                ("init_only", ["--init-only"]),
+                ("penalty", ["--constraint-method", "penalty", "--maxiter", "1"]),
+            ]
+            if alm_adapter.alm_available():
+                modes.append(
+                    (
+                        "alm",
+                        [
+                            "--constraint-method",
+                            "alm",
+                            "--maxiter",
+                            "1",
+                            "--alm-max-outer-iters",
+                            "1",
+                            "--alm-max-inner-attempts",
+                            "1",
+                            "--alm-max-subproblem-continuations",
+                            "0",
+                        ],
+                    )
+                )
+
+            # 1. SurfaceRZFourier.quadpoints_phi NaN (non-DOF attribute untouched during optimization).
+            p_surf, _ = _problem(
+                self.parser, spec, root / "src_surf", "--filament-only", "--init-only"
+            )
+            p_surf.winding_surface.quadpoints_phi[0] = float("nan")
+            seed_surf_qp = root / "seed_surf_qp_nan.json"
+            p_surf.biot_savart.save(str(seed_surf_qp))
+
+            # 2. Independent ZeroRotation.quadpoints NaN on finite-build pack.
+            p_zr, _ = _problem(
+                self.parser, spec, root / "src_zr", "--filament-only", "--init-only"
+            )
+            master_zr = p_zr.banana_curve
+            bad_qp = np.array(master_zr.quadpoints, dtype=float, copy=True)
+            bad_qp[0] = float("nan")
+            fc_zr = FramedCurveCentroid(master_zr, ZeroRotation(bad_qp))
+            fils_zr = [
+                CurveFilament(fc_zr, dn, db)
+                for dn in (-0.005, 0.005)
+                for db in (-0.005, 0.005)
+            ]
+            net_zr = ScaledCurrent(Current(1), 500.0)
+            fil_c_zr = ScaledCurrent(net_zr, 0.25)
+            bcoils_zr = coils_via_symmetries(
+                fils_zr,
+                [fil_c_zr] * len(fils_zr),
+                int(master_zr.surf.nfp),
+                bool(master_zr.surf.stellsym),
+            )
+            seed_zrot_qp = root / "seed_zrot_qp_nan.json"
+            BiotSavart(list(p_zr._tf_coils) + list(bcoils_zr)).save(str(seed_zrot_qp))
+
+            # 3. RegularizedCoil.regularization NaN.
+            p_reg, _ = _problem(
+                self.parser, spec, root / "src_reg", "--filament-only", "--init-only"
+            )
+            reg_tf = [
+                RegularizedCoil(c.curve, c.current, float("nan"))
+                for c in p_reg._tf_coils
+            ]
+            seed_reg = root / "seed_reg_nan.json"
+            BiotSavart(reg_tf + list(p_reg._banana_coils)).save(str(seed_reg))
+
+            # 4. banana_coils[1].current ScaledCurrent.scale NaN and +inf.
+            p_ban1_nan, _ = _problem(
+                self.parser, spec, root / "src_b1n", "--filament-only", "--init-only"
+            )
+            p_ban1_nan._banana_coils[1].current.scale = float("nan")
+            seed_ban1_nan = root / "seed_ban1_nan.json"
+            p_ban1_nan.biot_savart.save(str(seed_ban1_nan))
+
+            p_ban1_inf, _ = _problem(
+                self.parser, spec, root / "src_b1i", "--filament-only", "--init-only"
+            )
+            p_ban1_inf._banana_coils[1].current.scale = float("inf")
+            seed_ban1_inf = root / "seed_ban1_inf.json"
+            p_ban1_inf.biot_savart.save(str(seed_ban1_inf))
+
+            # 5. FrameRotation.scale NaN on finite-build pack.
+            p_frot, _ = _problem(
+                self.parser, spec, root / "src_frot", "--finite-build", "--init-only"
+            )
+            stage2_objectives._curve_component(
+                p_frot._banana_coils[0].curve, CurveFilament
+            ).framedcurve.rotation.scale = float("nan")
+            seed_frot = root / "seed_frot_nan.json"
+            p_frot.biot_savart.save(str(seed_frot))
+
+            # 6. TF CurveXYZFourier.quadpoints NaN & TF RotatedCurve._phi NaN.
+            p_tfqp, _ = _problem(
+                self.parser, spec, root / "src_tfqp", "--filament-only", "--init-only"
+            )
+            p_tfqp._tf_coils[0].curve.quadpoints[0] = float("nan")
+            seed_tf_qp = root / "seed_tf_qp_nan.json"
+            p_tfqp.biot_savart.save(str(seed_tf_qp))
+
+            p_tfrot, _ = _problem(
+                self.parser, spec, root / "src_tfrot", "--filament-only", "--init-only"
+            )
+            tf_rot_coils = [
+                Coil(
+                    RotatedCurve(p_tfrot._tf_coils[0].curve, float("nan"), False),
+                    p_tfrot._tf_coils[0].current,
+                ),
+                *p_tfrot._tf_coils[1:],
+            ]
+            seed_tf_rot = root / "seed_tf_rot_nan.json"
+            BiotSavart(tf_rot_coils + list(p_tfrot._banana_coils)).save(
+                str(seed_tf_rot)
+            )
+
+            # 7. CurveFilament.dn NaN on finite-build pack with sibling results.json
+            #    (bypasses _loaded_pack_settings inference so validate_optimizable_gson catches it).
+            dn_dir = root / "src_dn_dir"
+            self.assertEqual(
+                run_stage2.main(
+                    _base_argv(spec, dn_dir, "--finite-build", "--init-only")
+                ),
+                0,
+            )
+            seed_dn = dn_dir / "biot_savart_opt.json"
+            loaded_dn = simsopt_load(str(seed_dn))
+            _, dn_ban = stage2_objectives._partition_loaded_coils(
+                loaded_dn, seed_dn
+            )
+            stage2_objectives._curve_component(
+                dn_ban[0].curve, CurveFilament
+            ).dn = float("nan")
+            loaded_dn.save(str(seed_dn))
+
+            # 8. Primary banana_coils[0] ScaledCurrent.scale NaN/+inf for both --filament-only
+            #    and --finite-build filament-to-pack promotion (mutation-testing both _real_value guards).
+            nonfinite_primary_seeds: list[tuple[str, Path]] = []
+            for tag, bad_scale in (("nan", float("nan")), ("inf", float("inf"))):
+                p_prim, _ = _problem(
+                    self.parser,
+                    spec,
+                    root / f"src_prim_{tag}",
+                    "--filament-only",
+                    "--init-only",
+                )
+                p_prim._banana_coils[0].current.scale = bad_scale
+                seed_prim = root / f"seed_prim_{tag}.json"
+                p_prim.biot_savart.save(str(seed_prim))
+                nonfinite_primary_seeds.append((tag, seed_prim))
+
+            cases = [
+                ("surf_quadpoints_phi_nan", seed_surf_qp, ["--filament-only"], "GSON payload must not contain NaN"),
+                ("zerorotation_quadpoints_nan", seed_zrot_qp, ["--finite-build"], "GSON payload must not contain NaN"),
+                ("regularized_coil_nan", seed_reg, ["--filament-only"], "GSON payload must not contain NaN"),
+                ("banana_coil1_scale_nan", seed_ban1_nan, ["--filament-only"], "loaded Stage-2 banana coil current must be finite"),
+                ("banana_coil1_scale_inf", seed_ban1_inf, ["--filament-only"], "loaded Stage-2 banana coil current must be finite"),
+                ("frame_rotation_scale_nan", seed_frot, ["--finite-build"], "GSON payload must not contain NaN"),
+                ("tf_quadpoints_nan", seed_tf_qp, ["--filament-only"], "GSON payload must not contain NaN"),
+                ("tf_rotated_phi_nan", seed_tf_rot, ["--filament-only"], "GSON payload must not contain NaN"),
+                ("curve_filament_dn_nan", seed_dn, ["--finite-build"], "GSON payload must not contain NaN"),
+            ]
+            for tag, seed_prim in nonfinite_primary_seeds:
+                cases.append(
+                    (
+                        f"primary_banana_scale_{tag}_filament",
+                        seed_prim,
+                        ["--filament-only"],
+                        "loaded Stage-2 banana current must be finite",
+                    )
+                )
+                cases.append(
+                    (
+                        f"primary_banana_scale_{tag}_promote_fb",
+                        seed_prim,
+                        ["--finite-build"],
+                        "loaded Stage-2 banana current must be finite",
+                    )
+                )
+
+            for case_name, seed_path, geom_flags, pattern in cases:
+                for mode_name, mode_flags in modes:
+                    out_dir = root / f"out_{case_name}_{mode_name}"
+                    with self.subTest(case=case_name, mode=mode_name):
+                        _run_and_assert_fail_fast(
+                            _base_argv(
+                                spec,
+                                out_dir,
+                                *geom_flags,
+                                "--stage2-bs-path",
+                                str(seed_path),
+                                *mode_flags,
+                            ),
+                            pattern,
+                            out_dir=out_dir,
+                            label=f"{case_name}/{mode_name}",
+                        )
 
 
 if __name__ == "__main__":
