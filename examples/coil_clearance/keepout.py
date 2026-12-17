@@ -103,7 +103,9 @@ class KeepoutTerm(Protocol):
 
     def row_values(self) -> tuple[float, float]: ...
 
-    def hard_row_value(self) -> float: ...
+    def hard_row_value(self) -> float:
+        """Return the signed hard feasibility residual without smooth-row work [m]."""
+        ...
 
     def proxy_min_clearance_m(self) -> float: ...
 
@@ -2904,6 +2906,7 @@ class CurveHardwareKeepout(Optimizable):
         return live_winding_r0(self.curves, self._winding_r0_fallback)
 
     def recompute_bell(self, parent=None) -> None:
+        """Invalidate cached point-cloud objective, penalty, and per-group minima."""
         self._parts = None
         self._value = None
         self._penalty_cache = None
@@ -3059,6 +3062,12 @@ class CurveHardwareKeepout(Optimizable):
         return _assemble_gradient(self.curves, gamma_partials, frame_partial)
 
     def per_group_proxy_min_clearance_m(self) -> Mapping[str, float]:
+        """Return cached worst signed proxy clearance per hardware group [m].
+
+        Returns:
+            Mapping[str, float]: Read-only mapping from group label to minimum
+            swept-box-to-point-cloud signed clearance in metres.
+        """
         winding = self.live_winding_r0()
         scan_fn = _point_cloud_shortest_distances
         cached = self._per_group_minima_cache
@@ -3621,6 +3630,7 @@ class CurveVesselWallBand(Optimizable):
         return live_winding_r0(self.curves, self._winding_r0_fallback)
 
     def recompute_bell(self, parent=None) -> None:
+        """Invalidate cached vessel-wall objective, penalty, and per-group minima."""
         self._parts = None
         self._value = None
         self._penalty_cache = None
@@ -3738,6 +3748,12 @@ class CurveVesselWallBand(Optimizable):
         return _assemble_gradient(self.curves, gamma_partials, frame_partial)
 
     def per_group_proxy_min_clearance_m(self) -> Mapping[str, float]:
+        """Return cached worst signed proxy clearance to the vessel wall [m].
+
+        Returns:
+            Mapping[str, float]: Single-entry read-only mapping from the
+            vessel group label to minimum signed clearance in metres.
+        """
         winding = self.live_winding_r0()
         scan_fn = _vessel_group_min_distances
         cached = self._per_group_minima_cache

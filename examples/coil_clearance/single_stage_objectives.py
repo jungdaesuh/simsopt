@@ -962,12 +962,37 @@ class _RefinedBoozerResidual(Optimizable):
         self._dJ = None
 
     def J(self) -> float:
+        """Return the refined-grid Boozer residual penalty value.
+
+        Returns:
+            float: Mean-squared refined-grid residual plus label penalty
+            (``m^2 T^2`` when ``weight_inv_modB=False``, ``m^2`` when
+            ``weight_inv_modB=True``), or ``float('nan')`` when the Boozer
+            solve failed without ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._J is None:
             self.compute()
         return float("nan") if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
+        """Return the total gradient of the refined-grid Boozer residual w.r.t. coil DOFs.
+
+        Returns:
+            Derivative: Mapping from coil/current optimizables to 1-D arrays of
+            shape ``(n_dofs,)`` (flattened to shape ``(n_free_dofs,)`` by
+            ``@derivative_dec`` unless ``partials=True``). Returns an all-NaN
+            ``Derivative`` preserving the exact keyset and ordering when the
+            Boozer solve failed without ``PLU``.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         if self._dJ is None:
             self.compute()
         return (
@@ -986,6 +1011,16 @@ class _RefinedBoozerResidual(Optimizable):
         return bool(self.weight_inv_modB)
 
     def compute(self) -> None:
+        """Evaluate and cache the refined-grid Boozer residual and its coil-DOF gradient.
+
+        Leaves ``self._J`` and ``self._dJ`` uncached (``None``) when the Boozer
+        solve failed without LU factors ``PLU``, so :meth:`J` and :meth:`dJ`
+        return ``NaN`` without caching stale state.
+
+        Raises:
+            RuntimeError: If the Boozer solve reported ``success=True`` but
+                omitted ``PLU`` factors.
+        """
         res = self.boozer_surface.run_code_from_last_solution()
         plu = _boozer_plu_or_none(res)
         if plu is None:
