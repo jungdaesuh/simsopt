@@ -31,6 +31,57 @@ def _boozer_residual_dJ_by_dB(r, r_dB, sqrt_num_components):
     return np.sum((scaled_r[:, None] * scaled_r_dB).reshape((-1, 3, 3)), axis=1)
 
 
+def _boozer_plu_or_none(res):
+    """Return ``res['PLU']`` for adjoint evaluation, or ``None`` for a failed solve without factors.
+
+    Failed solves (``res['success']`` false) may clear or omit ``'PLU'`` on rollback,
+    non-finite Jacobians, or iota collapse; returning ``None`` lets callers emit NaN
+    and reach downstream ``res['success']`` checks. A successful solve missing ``'PLU'``
+    raises ``RuntimeError``.
+    """
+    plu = res.get('PLU')
+    if plu is not None:
+        return plu
+    if not res.get('success', False):
+        return None
+    raise RuntimeError(
+        "Boozer surface result has no 'PLU' factorization; run a Newton or exact Boozer solve "
+        "before evaluating Boozer adjoint objectives."
+    )
+
+
+def _zero_field_derivative(biotsavart):
+    coils = getattr(biotsavart, '_coils', None)
+    if coils is None:
+        return Derivative({})(biotsavart, as_derivative=True)
+    return sum(
+        (
+            coil.vjp(
+                np.zeros_like(coil.curve.gamma()),
+                np.zeros_like(coil.curve.gammadash()),
+                np.asarray([0.0]),
+            )
+            for coil in coils
+        ),
+        Derivative({}),
+    )
+
+
+def _nan_boozer_derivative(booz_surf, extra_biotsavart=None):
+    """Return an all-NaN ``Derivative`` matching the coil/current keyset of ``booz_surf``."""
+    biotsavart = booz_surf.biotsavart
+    zero_deriv = _zero_field_derivative(biotsavart)
+    if (
+        extra_biotsavart is not None
+        and extra_biotsavart is not biotsavart
+        and getattr(extra_biotsavart, '_coils', None) != getattr(biotsavart, '_coils', None)
+    ):
+        zero_deriv = zero_deriv + _zero_field_derivative(extra_biotsavart)
+    if getattr(booz_surf, 'boozer_type', None) == 'exact':
+        zero_deriv = zero_deriv + Derivative({})(biotsavart, as_derivative=True)
+    return Derivative({k: np.full_like(v, np.nan, dtype=float) for k, v in zero_deriv.data.items()})
+
+
 def _boozer_residual_inputs(surface, iota, G, biotsavart):
     """Evaluate B on the surface quadrature points and the pieces of the Boozer residual.
 
@@ -814,13 +865,13 @@ class MajorRadius(Optimizable):
     def J(self):
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return _nan_boozer_derivative(self.boozer_surface) if self._dJ is None else self._dJ
 
     def recompute_bell(self, parent=None):
         self._J = None
@@ -828,11 +879,16 @@ class MajorRadius(Optimizable):
 
     def compute(self):
         res = self.boozer_surface.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         booz_surf = self.boozer_surface
         iota = res['iota']
         G = res['G']
-        P, L, U = res['PLU']
+        P, L, U = plu
         dconstraint_dcoils_vjp = res['vjp']
 
         surface = self.surface
@@ -866,13 +922,13 @@ class _BoozerSurfaceGeometry(Optimizable):
     def J(self):
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return _nan_boozer_derivative(self.boozer_surface) if self._dJ is None else self._dJ
 
     def recompute_bell(self, parent=None):
         self._J = None
@@ -880,11 +936,16 @@ class _BoozerSurfaceGeometry(Optimizable):
 
     def compute(self):
         res = self.boozer_surface.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         booz_surf = self.boozer_surface
         iota = res['iota']
         G = res['G']
-        P, L, U = res['PLU']
+        P, L, U = plu
         dconstraint_dcoils_vjp = res['vjp']
 
         value, dj_ds = self._value_and_surface_gradient()
@@ -982,16 +1043,26 @@ class NonQuasiSymmetricRatio(Optimizable):
     def J(self):
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return (
+            _nan_boozer_derivative(self.boozer_surface, extra_biotsavart=self.biotsavart)
+            if self._dJ is None
+            else self._dJ
+        )
 
     def compute(self):
-        self.boozer_surface.run_code_from_last_solution()
+        booz_surf = self.boozer_surface
+        res = booz_surf.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         self.biotsavart.set_points(self.surface.gamma().reshape((-1, 3)))
         axis = self.axis
@@ -1018,11 +1089,10 @@ class NonQuasiSymmetricRatio(Optimizable):
         B_nonQS = modB - B_QS
         value = np.mean(dS * B_nonQS**2) / np.mean(dS * B_QS**2)
 
-        booz_surf = self.boozer_surface
-        iota = booz_surf.res['iota']
-        G = booz_surf.res['G']
-        P, L, U = booz_surf.res['PLU']
-        dconstraint_dcoils_vjp = self.boozer_surface.res['vjp']
+        iota = res['iota']
+        G = res['G']
+        P, L, U = plu
+        dconstraint_dcoils_vjp = res['vjp']
 
         dJ_by_dB = self.dJ_by_dB().reshape((-1, 3))
         dJ_by_dcoils = self.biotsavart.B_vjp(dJ_by_dB)
@@ -1140,13 +1210,13 @@ class Iotas(Optimizable):
     def J(self):
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return _nan_boozer_derivative(self.boozer_surface) if self._dJ is None else self._dJ
 
     def recompute_bell(self, parent=None):
         self._J = None
@@ -1156,11 +1226,16 @@ class Iotas(Optimizable):
 
     def compute(self):
         res = self.boozer_surface.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         booz_surf = self.boozer_surface
         iota = res['iota']
         G = res['G']
-        P, L, U = res['PLU']
+        P, L, U = plu
         dconstraint_dcoils_vjp = res['vjp']
 
         dJ_ds = np.zeros(L.shape[0])
@@ -1217,7 +1292,7 @@ class BoozerResidual(Optimizable):
 
         if self._J is None:
             self.compute()
-        return self._J
+        return float('nan') if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
@@ -1227,7 +1302,11 @@ class BoozerResidual(Optimizable):
 
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return (
+            _nan_boozer_derivative(self.boozer_surface, extra_biotsavart=self.biotsavart)
+            if self._dJ is None
+            else self._dJ
+        )
 
     def recompute_bell(self, parent=None):
         self._J = None
@@ -1236,6 +1315,11 @@ class BoozerResidual(Optimizable):
     def compute(self):
         booz_surf = self.boozer_surface
         res = booz_surf.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
 
         self.surface.set_dofs(self.in_surface.get_dofs())
 
@@ -1254,7 +1338,7 @@ class BoozerResidual(Optimizable):
         rtil = np.concatenate((r/sqrt_num_points, [constraint_scale*(booz_surf.label.J()-booz_surf.targetlabel)]))
         value = 0.5*np.sum(rtil**2)
 
-        P, L, U = res['PLU']
+        P, L, U = plu
 
         dJ_by_dB = _boozer_residual_dJ_by_dB(r, r_dB, sqrt_num_points)
         dJ_by_dcoils = self.biotsavart.B_vjp(dJ_by_dB)

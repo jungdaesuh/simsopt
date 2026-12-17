@@ -5,6 +5,7 @@ C++ kernels for the Boozer residual, the volume Hessian and Biot-Savart.
 """
 import hashlib
 import io
+import math
 import os
 import subprocess
 import sys
@@ -36,6 +37,7 @@ from simsopt.geo.surfaceobjectives import (
     boozer_surface_residual,
     boozer_surface_residual_dB,
 )
+from simsopt.objectives.utilities import QuadraticPenalty
 from .surface_test_helpers import get_boozer_surface, get_surface
 
 
@@ -422,8 +424,13 @@ class ChordNewtonWarmStartTests(unittest.TestCase):
                         constraint_weight=booz.constraint_weight, iota=res0["iota"], G=res0["G"], tol=1e-11, maxiter=5)
                 self.assertFalse(res["success"])
                 self.assertIsNone(res["PLU"])
-                with self.assertRaises(TypeError):
-                    Iotas(booz).J()
+                iota_obj = Iotas(booz)
+                self.assertTrue(math.isnan(iota_obj.J()))
+                grad = iota_obj.dJ()
+                self.assertEqual(grad.shape, booz.x.shape)
+                self.assertTrue(np.all(np.isnan(grad)))
+                self.assertIsNone(iota_obj._J)
+                self.assertIsNone(iota_obj._dJ)
 
     def test_factor_reuse_needs_an_equal_compatibility_key(self):
         bs, s, booz, res0 = _make_giuliani_problem(chord_newton_warmstart=True)
@@ -849,7 +856,8 @@ print(json.dumps(h, sort_keys=True))
             NonQuasiSymmetricRatio(booz, bs),
             BoozerResidual(booz, bs),
         ]
-        # Warm caches at the original converged state.
+        # Warm caches at the original converged state and record exact Derivative keysets.
+        converged_partials = [obj.dJ(partials=True) for obj in objs]
         _ = [obj.J() for obj in objs]
 
         # Perturb coils and trigger a 1-step Newton rollback (PLU cleared).
@@ -860,13 +868,32 @@ print(json.dumps(h, sort_keys=True))
         self.assertFalse(bad_res["success"])
         self.assertIsNone(bad_res["PLU"])
 
-        # Repeated J() calls on every objective must fail every time (no stale cache).
-        for obj in objs:
+        # Repeated J()/dJ() calls must return NaN without caching stale finite values,
+        # preserving exact Derivative keysets/order for MPI sum_across_comm parity.
+        for obj, ref_partial in zip(objs, converged_partials):
             with self.subTest(objective=type(obj).__name__, phase="rollback"):
-                with self.assertRaises(TypeError):
-                    obj.J()
-                with self.assertRaises(TypeError):
-                    obj.J()
+                self.assertTrue(math.isnan(obj.J()))
+                self.assertTrue(math.isnan(obj.J()))
+                d_partial = obj.dJ(partials=True)
+                self.assertEqual(list(d_partial.data.keys()), list(ref_partial.data.keys()))
+                for k, ref_arr in ref_partial.data.items():
+                    self.assertEqual(d_partial.data[k].shape, ref_arr.shape)
+                    self.assertTrue(np.all(np.isnan(d_partial.data[k])))
+                grad = obj.dJ()
+                self.assertEqual(grad.shape, obj.x.shape)
+                self.assertTrue(np.all(np.isnan(grad)))
+                self.assertIsNone(obj._J)
+                self.assertIsNone(obj._dJ)
+
+        # Calling dJ() before J() on a fresh objective must also return NaN cleanly,
+        # and QuadraticPenalty must propagate NaN in every mode.
+        fresh_dJ_first = NonQuasiSymmetricRatio(booz, bs)
+        self.assertTrue(np.all(np.isnan(fresh_dJ_first.dJ())))
+        self.assertTrue(math.isnan(fresh_dJ_first.J()))
+        for mode in ("identity", "max", "min"):
+            qp = QuadraticPenalty(Iotas(booz), orig_res["iota"], mode)
+            self.assertTrue(math.isnan(qp.J()))
+            self.assertTrue(np.all(np.isnan(qp.dJ())))
 
         # Recover with a converged solve at the SAME perturbed coils (bs.x unchanged).
         booz.need_to_run_code = True
@@ -884,6 +911,130 @@ print(json.dumps(h, sort_keys=True))
             with self.subTest(objective=type(existing).__name__, phase="recovered"):
                 self.assertEqual(existing.J(), fresh.J())
                 np.testing.assert_allclose(existing.dJ(), fresh.dJ(), rtol=1e-14, atol=1e-15)
+
+    def test_missing_plu_contract_iota_collapse_exact_nonfinite_and_successful_lbfgs(self):
+        """Missing PLU returns NaN on failed solves (iota collapse, nonfinite exact) and raises on successful solves."""
+        # 1. Iota-collapse abort omits 'PLU' with success=False.
+        bs, _s, booz, res0 = _make_giuliani_problem(optimize_G=True)
+        objs = [
+            Iotas(booz),
+            VolumeBoozer(booz),
+            MinorRadius(booz),
+            MajorRadius(booz),
+            NonQuasiSymmetricRatio(booz, bs),
+            BoozerResidual(booz, bs),
+        ]
+        # Perturb coils so BFGS takes >= 1 step and triggers the iota-collapse callback.
+        bs_x0 = bs.x.copy()
+        s_x0 = _s.x.copy()
+        bs.x = bs_x0 + 1e-3 * np.random.default_rng(11).standard_normal(bs_x0.shape)
+        res_collapse = booz.run_code(
+            res0["iota"],
+            G=res0["G"],
+            iota_collapse_fraction=0.5,
+            iota_reference=10.0,
+        )
+        self.assertTrue(res_collapse["iota_collapsed"])
+        self.assertFalse(res_collapse["success"])
+        self.assertNotIn("PLU", res_collapse)
+        for obj in objs:
+            with self.subTest(case="iota_collapse", objective=type(obj).__name__):
+                self.assertTrue(math.isnan(obj.J()))
+                self.assertTrue(np.all(np.isnan(obj.dJ())))
+
+        # 2. Successful L-BFGS-only solve (no 'PLU' key) or success=True with PLU=None must raise RuntimeError.
+        bs.x = bs_x0
+        _s.x = s_x0
+        booz.need_to_run_code = True
+        res_lbfgs = booz.minimize_boozer_penalty_constraints_LBFGS(
+            tol=1e-10,
+            maxiter=50,
+            constraint_weight=booz.constraint_weight,
+            iota=res0["iota"],
+            G=res0["G"],
+            limited_memory=False,
+            weight_inv_modB=True,
+            verbose=False,
+        )
+        self.assertTrue(res_lbfgs["success"])
+        self.assertNotIn("PLU", res_lbfgs)
+        for obj in objs:
+            with self.subTest(case="successful_lbfgs_no_plu", objective=type(obj).__name__):
+                with self.assertRaises(RuntimeError):
+                    obj.J()
+                with self.assertRaises(RuntimeError):
+                    obj.dJ()
+
+        # 3. BoozerExact with non-finite Jacobian (PLU=None, success=False) returns NaN with exact keyset parity.
+        bs_ex, booz_ex = get_boozer_surface(boozer_type="exact", stellsym=True, converge=True)
+        exact_objs = [
+            Iotas(booz_ex),
+            VolumeBoozer(booz_ex),
+            MinorRadius(booz_ex),
+            MajorRadius(booz_ex),
+            NonQuasiSymmetricRatio(booz_ex, bs_ex),
+        ]
+        exact_refs = [obj.dJ(partials=True) for obj in exact_objs]
+
+        def nonfinite_res(surface, iota, G, biotsavart, derivatives=1):
+            nres = 3 * surface.quadpoints_phi.size * surface.quadpoints_theta.size
+            return np.ones(nres), np.full((nres, surface.get_dofs().size + 2), np.inf)
+
+        booz_ex.need_to_run_code = True
+        with patch("simsopt.geo.boozersurface.boozer_surface_residual", side_effect=nonfinite_res):
+            bad_ex = booz_ex.solve_residual_equation_exactly_newton(
+                iota=booz_ex.res["iota"], G=booz_ex.res["G"], tol=1e-12, maxiter=2
+            )
+        self.assertFalse(bad_ex["success"])
+        self.assertIsNone(bad_ex["PLU"])
+        for obj, ref in zip(exact_objs, exact_refs):
+            with self.subTest(case="exact_nonfinite", objective=type(obj).__name__):
+                self.assertTrue(math.isnan(obj.J()))
+                dp = obj.dJ(partials=True)
+                self.assertEqual(list(dp.data.keys()), list(ref.data.keys()))
+                self.assertTrue(np.all(np.isnan(obj.dJ())))
+
+    def test_upstream_boozer_rejection_pattern_backtracks_without_typeerror(self):
+        """Upstream JF.J()/JF.dJ() followed by res['success'] check reaches backtracking on failed Newton."""
+        bs, s, booz, res0 = _make_giuliani_problem(optimize_G=True)
+        mr = MajorRadius(booz)
+        jf = (
+            NonQuasiSymmetricRatio(booz, BiotSavart(bs.coils))
+            + 1e4 * BoozerResidual(booz, BiotSavart(bs.coils))
+            + QuadraticPenalty(Iotas(booz), res0["iota"], "identity")
+            + QuadraticPenalty(mr, mr.J(), "identity")
+        )
+        x_good = jf.x.copy()
+        s_good = s.x.copy()
+        j_good = float(jf.J())
+        g_good = jf.dJ().copy()
+        self.assertTrue(np.isfinite(j_good) and np.all(np.isfinite(g_good)))
+
+        # Real upstream boozerQA / boozerQA_ls_mpi trial where Newton diverges and clears PLU.
+        orig_bfgs_maxiter = booz.options["bfgs_maxiter"]
+        orig_newton_maxiter = booz.options["newton_maxiter"]
+        booz.options["bfgs_maxiter"] = 0
+        booz.options["newton_maxiter"] = 1
+        x_trial = x_good + 1e-3 * np.random.default_rng(8).standard_normal(x_good.shape)
+        jf.x = x_trial
+        j_trial = float(jf.J())
+        g_trial = jf.dJ()
+        self.assertFalse(booz.res["success"])
+        self.assertIsNone(booz.res["PLU"])
+        self.assertTrue(math.isnan(j_trial))
+        self.assertEqual(g_trial.shape, x_good.shape)
+        self.assertTrue(np.all(np.isnan(g_trial)))
+
+        # Upstream caller restores accepted state and backtracks to x_good.
+        booz.options["bfgs_maxiter"] = orig_bfgs_maxiter
+        booz.options["newton_maxiter"] = orig_newton_maxiter
+        s.x = s_good
+        booz.res["iota"] = res0["iota"]
+        booz.res["G"] = res0["G"]
+        jf.x = x_good
+        self.assertTrue(np.isfinite(jf.J()) and np.all(np.isfinite(jf.dJ())))
+        self.assertTrue(booz.res["success"])
+        np.testing.assert_allclose(jf.J(), j_good, rtol=1e-12, atol=1e-14)
 
     def test_boozer_exact_volume_and_minor_radius_adjoint_stellsym_true_and_false(self):
         """Finding 6: VolumeBoozer and MinorRadius adjoints match FD for stellsym=True and False."""

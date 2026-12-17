@@ -1085,6 +1085,48 @@ class RealFieldTests(unittest.TestCase):
         self.assertGreater(errors[0], errors[-1])
         self.assertLess(errors[-1], 1.0e-3)
 
+    def test_refined_boozer_residual_missing_plu_contract(self):
+        problem, _settings = self._problem(single_stage_qs_weight=0.0)
+        residual = problem._terms["res"].objective
+        booz = problem.boozer_surface
+        # Recompute fresh partials before Derivative.__call__ mutates OptimizableDefaultDict.
+        residual.recompute_bell()
+        ref_val = residual.J()
+        ref_partial = residual.dJ(partials=True)
+        ref_keys = list(ref_partial.data.keys())
+        ref_grad = ref_partial(residual)
+        self.assertTrue(math.isfinite(ref_val))
+
+        orig_res = dict(booz.res)
+        # Failed solve with PLU=None returns NaN without caching stale finite values.
+        booz.res = dict(orig_res, success=False, PLU=None)
+        booz.need_to_run_code = False
+        residual.recompute_bell()
+        self.assertTrue(math.isnan(residual.J()))
+        self.assertTrue(math.isnan(residual.J()))
+        d_partial = residual.dJ(partials=True)
+        self.assertEqual(list(d_partial.data.keys()), ref_keys)
+        self.assertEqual(d_partial(problem.biot_savart).shape, problem.biot_savart.x.shape)
+        self.assertTrue(np.all(np.isnan(d_partial(problem.biot_savart))))
+        self.assertTrue(np.all(np.isnan(residual.dJ())))
+        self.assertIsNone(residual._J)
+        self.assertIsNone(residual._dJ)
+
+        # Successful solve lacking PLU raises RuntimeError loudly.
+        booz.res = {k: v for k, v in orig_res.items() if k != "PLU"}
+        booz.res["success"] = True
+        residual.recompute_bell()
+        with self.assertRaises(RuntimeError):
+            residual.J()
+        with self.assertRaises(RuntimeError):
+            residual.dJ()
+
+        # Recovery restores exact value and gradient.
+        booz.res = orig_res
+        residual.recompute_bell()
+        self.assertEqual(residual.J(), ref_val)
+        np.testing.assert_allclose(residual.dJ(), ref_grad, rtol=1e-14, atol=1e-15)
+
     @staticmethod
     def _trial_x(problem):
         x0 = problem.x.copy()

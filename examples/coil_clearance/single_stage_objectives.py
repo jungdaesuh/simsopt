@@ -44,7 +44,9 @@ from simsopt.geo.surfaceobjectives import (
     MajorRadius,
     MinorRadius,
     NonQuasiSymmetricRatio,
+    _boozer_plu_or_none,
     _boozer_residual_dJ_by_dB,
+    _nan_boozer_derivative,
     boozer_lsqgrad_dcoils_vjp,
     boozer_surface_residual_dB,
 )
@@ -962,13 +964,17 @@ class _RefinedBoozerResidual(Optimizable):
     def J(self) -> float:
         if self._J is None:
             self.compute()
-        return self._J
+        return float("nan") if self._J is None else self._J
 
     @derivative_dec
     def dJ(self):
         if self._dJ is None:
             self.compute()
-        return self._dJ
+        return (
+            _nan_boozer_derivative(self.boozer_surface, extra_biotsavart=self.biotsavart)
+            if self._dJ is None
+            else self._dJ
+        )
 
     def _weight_inv_modB(self) -> bool:
         if self.weight_inv_modB is None:
@@ -976,16 +982,18 @@ class _RefinedBoozerResidual(Optimizable):
         return bool(self.weight_inv_modB)
 
     def compute(self) -> None:
-        if self.boozer_surface.need_to_run_code:
-            res = self.boozer_surface.res
-            self.boozer_surface.run_code(res["iota"], G=res["G"])
+        res = self.boozer_surface.run_code_from_last_solution()
+        plu = _boozer_plu_or_none(res)
+        if plu is None:
+            self._J = None
+            self._dJ = None
+            return
         self.surface.set_dofs(self.in_surface.get_dofs())
         sqrt_n = math.sqrt(
             3
             * self.surface.quadpoints_phi.size
             * self.surface.quadpoints_theta.size
         )
-        res = self.boozer_surface.res
         iota = float(res["iota"])
         G = float(res["G"])
         weight_inv_modB = self._weight_inv_modB()
@@ -1012,10 +1020,10 @@ class _RefinedBoozerResidual(Optimizable):
             jacobian_til = np.concatenate(
                 (jacobian_til, constraint_scale * label_gradient[None, :]), axis=0
             )
-        self._J = max(0.0, 0.5 * float(np.sum(rtil**2)))
+        value = max(0.0, 0.5 * float(np.sum(rtil**2)))
         dJ_by_dB = _boozer_residual_dJ_by_dB(r, r_dB, sqrt_n)
         dJ_by_dcoils = self.biotsavart.B_vjp(dJ_by_dB)
-        P, L, U = res["PLU"]
+        P, L, U = plu
         adjoint = forward_backward(P, L, U, jacobian_til.T @ rtil)
         if res["type"] == "ls":
             adjoint_coils = boozer_lsqgrad_dcoils_vjp(
@@ -1029,6 +1037,7 @@ class _RefinedBoozerResidual(Optimizable):
             )
         else:
             adjoint_coils = res["vjp"](adjoint, self.boozer_surface, iota, G)
+        self._J = value
         self._dJ = dJ_by_dcoils - adjoint_coils
 
     return_fn_map = {"J": J, "dJ": dJ}
