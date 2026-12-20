@@ -64,8 +64,8 @@ def _row(
     return ConstraintRow(name, unit, block, rule, fixed_scale, live)
 
 
-# Keep-out and vessel-band rows are signed distances whose limit is zero, so
-# their threshold carries no length scale; they use a fixed 1 m scale.
+# Keep-out and vessel-band terms already normalize their shortfalls.
+# Their dimensionless rows need no further scaling.
 _ROWS: Final[tuple[ConstraintRow, ...]] = (
     _row("coil_coil_spacing", "m", Block.GEOMETRY),
     _row("coil_surface_spacing", "m", Block.GEOMETRY),
@@ -77,8 +77,6 @@ _ROWS: Final[tuple[ConstraintRow, ...]] = (
     _row("width_max", "m", Block.GEOMETRY),
     _row("self_intersect", "m", Block.GEOMETRY),
     _row("self_distance", "m", Block.GEOMETRY),
-    # The keep-out terms divide each shortfall by their own margin, so these
-    # two rows arrive dimensionless and the fixed scale passes them through.
     _row("hardware_keepout", "1", Block.GEOMETRY, fixed_scale=1.0),
     _row("vessel_wall_band", "1", Block.GEOMETRY, fixed_scale=1.0),
     _row("banana_current_upper_bound", "A", Block.CURRENT),
@@ -247,6 +245,15 @@ def resolve_rows(
         activity_tolerances=_read_only(tolerances),
         sources=tuple(sources),
     )
+
+
+def checkpoint_row_revision(names: Sequence[str]) -> str:
+    """Identify changed ALM row formulas in a transition checkpoint.
+
+    Saved evaluations and multipliers depend on the hardware objective even
+    when the units and scales are unchanged. Other rows retain their tag.
+    """
+    return "_keepout_2" if "hardware_keepout" in names else ""
 
 
 def scale_rules_digest(stage: Stage) -> str:

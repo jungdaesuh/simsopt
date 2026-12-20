@@ -38,6 +38,31 @@ The plasma-surface check samples a field period at four sections per
 shortest toroidal wavelength. It checks one section for axisymmetry.
 Crossings between sampled sections can go undetected.
 
+## Comparing and resuming hardware runs
+
+Stage 2 uses the unweighted squared clearance penalty for its ALM hardware
+row, even when the soft penalty weight is zero. A small squared penalty can
+hide a clearance breach. Both drivers therefore check feasibility and update
+multipliers using the signed worst shortfall. In single-stage ALM, the
+point-cloud objective takes a smooth maximum over all station–point pairs.
+
+When the required SDF sample count changes, the penalty blends the means on
+the two neighboring grids. The single-stage smooth maximum includes samples
+from both grids near the transition. The hard check always uses the grid
+required by the covering radius. Ties between nearest hardware nodes can
+still give different derivatives on either side of a tie.
+
+Start a fresh solver from the input geometry if you have an older ALM
+checkpoint with a hardware row or an older single-stage SDF penalty
+checkpoint. These checkpoints contain evaluations or multipliers from the
+previous formulas and the drivers reject them. Older top-level Stage-2
+`biot_savart_opt.json` exports that serialized unbounded `±Infinity` DOF bounds
+as JSON `null` (decoded as `NaN`) are likewise rejected on `--stage2-bs-path`
+reload; load `resume_packet/biot_savart_opt.json` or re-export the seed
+instead. For single-stage comparisons,
+use the same seed surface and normalize quasisymmetry at that seed in both
+runs. Reusing a reference from a previous run changes the objective.
+
 ## Dependencies
 
 - **Core SIMSOPT + penalty mode (`--constraint-method penalty`)**: requires this

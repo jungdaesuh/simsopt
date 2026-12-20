@@ -6,6 +6,7 @@ import math
 import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 from unittest import mock
 
@@ -895,6 +896,147 @@ class TestGradients(unittest.TestCase):
         errors = _taylor(self, term, row=True)
         self.assertGreater(errors[0], 1.0e-8)
 
+    def test_point_cloud_row_at_two_overlapping_stations(self):
+        # A poloidal circle in the xz plane. The point halfway between the
+        # first two stations is inside both slabs, nearest their inner faces.
+        curve = _curve([3.0, 0.0, 0.3, 0.0, 0.0, 0.0, 0.0, 0.3, 0.0])
+        angle = math.pi / 8
+        point = [3.0 + 0.27 * math.cos(angle), 0.0, 0.27 * math.sin(angle)]
+        margin = 0.04
+        term = keepout.CurveHardwareKeepout(
+            [curve], [point], CORNER_REACH + margin, 1.0, HALF_W, HALF_D, 3.0
+        )
+        smooth, gradient, hard, dual = term.alm_row()
+        depth = HALF_D - (0.3 - 0.27 * math.cos(angle))
+        self.assertAlmostEqual(hard, 1.0 + depth / margin, places=12)
+        self.assertEqual(dual, hard)
+        # Two equally active faces contribute to the smooth maximum. Their
+        # x projections determine the derivative under a rigid translation.
+        self.assertAlmostEqual(smooth, hard + term.temperature * math.log(2), places=12)
+        self.assertAlmostEqual(gradient[0], -(1.0 + math.cos(2 * angle)) / (2 * margin), places=10)
+        self.assertAlmostEqual(term.J(), (margin + depth)**2 / margin**4, places=9)
+
+    def test_sdf_sweep_refinement(self):
+        # With eight stations the maximum half-sweep is a_y / sqrt(8).
+        # A 5 mm covering radius puts a_y = 0.30 m at subdivision 15.
+        device = _spec(channel_width_binormal_m=0.2)
+        direction = np.array([.19, -.04, .06, -.43, .11, .021, .77, -.03, -.14])
+        direction /= np.linalg.norm(direction)
+        for center, radius in (((3.05, 0., .14), .005), ((3.112, .025, .135), .02)):
+            with self.subTest(center=center), tempfile.TemporaryDirectory() as tmp:
+                sphere = _sdf_shape("sphere", center, (radius,) * 3)
+                path = _sdf_export(Path(tmp), {"g": sphere}, safety=.005, error=.005)
+                _, term = _loaded_term(path, backend="sdf", device=device)
+                for offset in (0., -.002, .002):
+                    x = CURVE_DOFS.copy()
+                    x[4] += offset
+                    term.x = x
+                    smooth, gradient, hard, dual = term.alm_row()
+                    self.assertEqual(hard, dual)
+                    self.assertGreater(hard, 0.)
+                    self.assertGreaterEqual(smooth, hard - 1.e-12)
+                    self.assertGreater(term.J(), 0.)
+                    analytic = np.array([term.dJ() @ direction, gradient @ direction])
+                    states = []
+                    counts = []
+                    step = 1.e-7
+                    for sign in (1., -1.):
+                        term.x = x + sign * step * direction
+                        counts.append(len(term.screen(0)[0]))
+                        states.append(np.array([term.J(), term.row_values()[0]]))
+                    self.assertEqual(counts[0] != counts[1], offset == 0.)
+                    np.testing.assert_allclose(
+                        (states[0] - states[1]) / (2 * step), analytic, rtol=2.e-6, atol=2.e-7
+                    )
+
+    def test_sdf_screen_decision_is_stable_during_refinement(self):
+        # A nine-station ellipse has one longest half-segment. The first
+        # plane tests the narrow-band cutoff in a sweep overlap. The
+        # second loses one station from the screen at a grid transition.
+        device = _spec(channel_width_binormal_m=.06, channel_depth_normal_m=.06)
+        n = 9 * 41 * math.sqrt(31 * 61)  # half blend, 41 samples per ring
+        narrow = .01 * (1.01 + .6 / math.log(n))
+        for q, x0, plane, band in ((14.875, 3.11, 2.8, narrow), (15., 3.080102150915138, 2.991, .04)):
+            with self.subTest(q=q), tempfile.TemporaryDirectory() as tmp:
+                axis = 2 * q * math.sqrt(2) * .005 / math.sin(2 * math.pi / 9)
+                x = np.array([x0, 0., 0., .001, axis, 0., .002, 0., .22])
+                curve = CurveXYZFourier(9, 1)
+                curve.x = x
+                path = _sdf_export(Path(tmp), safety=.005, error=.005)
+                manifest = json.loads(path.read_text(encoding="utf-8"))
+                distance = 2.55 + np.arange(51) * .02 - plane
+                grid = np.broadcast_to(distance[:, None, None], (51, 51, 51))
+                data = path.parent / manifest["data_file"]
+                np.savez_compressed(data, field_0=grid)
+                manifest.update(narrow_band_m=band, data_sha256=schema.sha256_file(data))
+                manifest["groups"][0].update(
+                    narrow_band_m=band, origin_m=[2.55, -.5, -.5], spacing_m=.02, shape=list(grid.shape)
+                )
+                path.write_text(json.dumps(manifest), encoding="utf-8")
+                _, term = _loaded_term(path, backend="sdf", curves=[curve], device=device)
+                values, reached = [], []
+                step = 1.e-9
+                for delta in (-step, step):
+                    state = x.copy()
+                    state[[0, 4]] += delta
+                    term.x = state
+                    smooth, gradient, hard, dual = term.alm_row()
+                    self.assertEqual(hard, dual)
+                    self.assertGreaterEqual(smooth, hard)
+                    if q == 15.:
+                        self.assertAlmostEqual(smooth, -.99, places=12)
+                    else:
+                        self.assertLess(smooth - hard, .01)
+                    values.append(smooth)
+                    reached.append(np.isfinite(term.screen(0)[1][0]).sum())
+                self.assertEqual(reached[0] != reached[1], q == 15.)
+                self.assertAlmostEqual((values[1] - values[0]) / (2 * step),
+                                       gradient[0] + gradient[4], delta=1.e-5)
+
+    def test_sdf_temperature_counts_swept_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            term = self._sdf_penalty_term(Path(tmp))
+        term.row_values()
+        n = len(term.screen(0)[0]) * len(term.curves[0].gamma())
+        self.assertAlmostEqual(term._temperature, .01 / np.log(n), places=14)
+
+    def test_sdf_screened_samples_contribute_their_bound(self):
+        # All N surface samples miss the grid. The smooth bound is
+        # -1 + T log(N), constant even as the effective sample count varies.
+        far = _curve([30., 0., 0., 0., .302, 0., 0., 0., .1])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _sdf_export(Path(tmp), safety=.005, error=.005)
+            _, term = _loaded_term(path, backend="sdf", curves=[far])
+        smooth, gradient, hard, dual = term.alm_row()
+        self.assertAlmostEqual(smooth, -.99, places=13)
+        np.testing.assert_allclose(gradient, 0., atol=1.e-12)
+        self.assertAlmostEqual(hard, -3., places=13)
+        self.assertEqual(dual, hard)
+
+    def test_sdf_temperature_couples_screened_curve(self):
+        # Two identical groups have one active witness each. Moving a
+        # distant curve can affect their smooth maximum only through T.
+        sphere = _sdf_shape("sphere", (3.05, 0.0, 0.14), (0.005,) * 3)
+        near, far = _curve(), _curve()
+        far.x = np.array([30.0, 0.0, 0.0, 0.0, 0.302, 0.0, 0.0, 0.0, 0.1])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _sdf_export(Path(tmp), {"a": sphere, "b": sphere}, safety=0.005, error=0.005)
+            _, term = _loaded_term(path, backend="sdf", curves=[near, far],
+                                   device=_spec(channel_width_binormal_m=0.2))
+        smooth, gradient, hard, _ = term.alm_row()
+        self.assertAlmostEqual(smooth, hard + term._temperature * math.log(2), places=12)
+        term.screen(-1)
+        np.testing.assert_array_equal(term.alm_row()[1], gradient)
+        direction = np.zeros_like(term.x)
+        direction[np.flatnonzero(term.x == 0.302).item()] = 1.0
+        x = term.x.copy()
+        term.x = x + 1.e-6 * direction
+        plus = term.row_values()[0]
+        term.x = x - 1.e-6 * direction
+        minus = term.row_values()[0]
+        self.assertGreater(gradient @ direction, 0.0)
+        self.assertAlmostEqual((plus - minus) / 2.e-6, gradient @ direction, delta=1.e-8)
+
     def test_sdf_penalty_taylor(self):
         with tempfile.TemporaryDirectory() as tmp:
             term = self._sdf_penalty_term(Path(tmp))
@@ -1059,8 +1201,10 @@ class TestShortestDistanceFunction(unittest.TestCase):
                     minima, row = self._assert_one_function(loaded, term)
                     self.assertAlmostEqual(minima["g"], -0.05, places=12)
                     self.assertAlmostEqual(row[0], 6.0, places=12)
-                    # The only active hinge is (0.01 + 0.05) / 0.01.
-                    samples = len(term.screen(0)[0]) * len(term.curves[0].gamma())
+                    # Each of the two equally weighted grids sees a single
+                    # hinge of six. There are 4*30 perimeter points plus
+                    # the centre on each of 31 or 33 rings at 8 stations.
+                    samples = 8 * 121 * 2 / (1 / 31 + 1 / 33)
                     self.assertAlmostEqual(term.J() * samples, 36.0, places=11)
                     direction = np.zeros_like(term.x)
                     direction[0] = 1.0
@@ -2847,6 +2991,377 @@ class TestValidInputExtras(unittest.TestCase):
             manifest.write_text(json.dumps(content), encoding="utf-8")
             with self.assertRaises(ValueError):
                 keepout.load_keepout(_config(manifest, backend="sdf"), device=_spec())
+
+    def test_sdf_screened_scan_matches_unscreened_including_positive_and_clear_cells(self):
+        """Exact parity vs unscreened scan on positive-margin, clear-slack, and patched grids."""
+        # Test three constant-grid values against a 2 mm margin / 4 mm threshold:
+        # 0.3 mm (positive yet violated), 8 mm (clear beyond threshold), 12 mm (farther clear).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            device = _spec(
+                hardware_keepout_safety_margin_m=0.002,
+                channel_width_binormal_m=0.04,
+                channel_depth_normal_m=0.04,
+            )
+            curve = CurveXYZFourier(16, 1)
+            curve.set("xc(0)", 3.0)
+            curve.set("xc(1)", 0.25)
+            curve.set("zs(1)", 0.25)
+            for label, fill_val, expected_shortfall in (
+                ("pos_violated", 0.0003, (0.002 - 0.0003) / 0.002),
+                ("clear_8mm", 0.008, (0.002 - 0.008) / 0.002),
+                ("clear_12mm", 0.012, (0.002 - 0.012) / 0.002),
+            ):
+                with self.subTest(case=label):
+                    sub = root / label
+                    sub.mkdir()
+                    grid = np.full((12, 12, 12), fill_val, dtype=np.float64)
+                    data_path = sub / "hardware_sdf.npz"
+                    np.savez(data_path, g=grid)
+                    manifest = {
+                        "schema_version": 1,
+                        "kind": "hardware_sdf",
+                        "frame": "machine_metres_zup",
+                        "units": "m",
+                        "data_file": "hardware_sdf.npz",
+                        "data_sha256": schema.sha256_file(data_path),
+                        "safety_margin_m": 0.001,
+                        "effective_margin_m": 0.002,
+                        "narrow_band_m": 0.035,
+                        "error_budget_m": {
+                            "e_sweep_sample_m": 0.001,
+                            "e_grid_m": 0.0,
+                            "e_sign_m": 0.0,
+                            "e_mesh_m": 0.0,
+                            "e_oracle_mapping_m": 0.0,
+                            "e_total_m": 0.001,
+                        },
+                        "static_hardware_keys": ["g"],
+                        "groups": [
+                            {
+                                "label": "g",
+                                "field_key": "g",
+                                "origin_m": [2.5, -0.5, -0.5],
+                                "spacing_m": 0.1,
+                                "shape": [12, 12, 12],
+                                "sign_method": "analytic_signed_distance",
+                            }
+                        ],
+                    }
+                    manifest_path = sub / "hardware_sdf.json"
+                    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+                    loaded = keepout.load_keepout(
+                        _config(manifest_path, backend="sdf"), device=device
+                    )
+                    term = keepout.build_keepout_term(
+                        loaded,
+                        [curve],
+                        half_w=0.02,
+                        half_d=0.02,
+                        winding_r0=lambda: 3.0,
+                    )
+                    fast_min = term.per_group_proxy_min_clearance_m()["g"]
+                    samples = [term._station_samples(i) for i in range(len(term.curves))]
+                    unscreened = keepout._sdf_group_min_distances(
+                        term.curves,
+                        term.live_winding_r0(),
+                        [t["numpy_fields"] for t in term.group_fields],
+                        [t["band"] for t in term.group_fields],
+                        term.half_w,
+                        term.half_d,
+                        samples,
+                    )
+                    self.assertEqual(fast_min, float(unscreened[0]))
+                    self.assertAlmostEqual(fast_min, fill_val, places=12)
+                    with mock.patch.object(
+                        term,
+                        "_smooth_row_value",
+                        side_effect=AssertionError("hard_row_value must not invoke smooth row"),
+                    ):
+                        hard = term.hard_row_value()
+                    self.assertAlmostEqual(hard, expected_shortfall, places=12)
+                    self.assertEqual(hard, term.row_values()[1])
+
+    def test_per_group_clearance_cache_and_invalidation(self):
+        """Cached per-group scans reuse one pass per state and invalidate on DOF or patch."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pc_path = _point_cloud(root)
+            sdf_path = _sdf_export(root)
+            loaded_pc = keepout.load_keepout(_config(pc_path), device=_spec())
+            loaded_sdf = keepout.load_keepout(_config(sdf_path, backend="sdf"), device=_spec())
+            pc_term = keepout.build_keepout_term(
+                loaded_pc, [self.curve], half_w=HALF_W, half_d=HALF_D, winding_r0=lambda: 3.0
+            )
+            sdf_term = keepout.build_keepout_term(
+                loaded_sdf, [self.curve], half_w=HALF_W, half_d=HALF_D, winding_r0=lambda: 3.0
+            )
+            vessel_term = keepout.build_vessel_band_term(
+                [self.curve],
+                half_w=HALF_W,
+                half_d=HALF_D,
+                minimum_clearance_m=0.05,
+                winding_r0=lambda: 3.0,
+                vessel_r0=3.0,
+                vessel_minor_radius=0.5,
+            )
+            for label, term, fn_name in (
+                ("point_cloud", pc_term, "_point_cloud_shortest_distances"),
+                ("sdf", sdf_term, "_sdf_group_min_distances"),
+                ("vessel", vessel_term, "_vessel_group_min_distances"),
+            ):
+                with self.subTest(kind=label):
+                    orig = getattr(keepout, fn_name)
+                    calls = [0]
+
+                    def counted(*args, _orig=orig, _calls=calls, **kwargs):
+                        _calls[0] += 1
+                        return _orig(*args, **kwargs)
+
+                    with mock.patch.object(keepout, fn_name, side_effect=counted):
+                        h1 = term.hard_row_value()
+                        d1 = term.per_group_proxy_min_clearance_m()
+                        p1 = term.proxy_min_clearance_m()
+                        r1 = term.row_values()
+                        a1 = term.alm_row()
+                        self.assertEqual(calls[0], 1)
+                        self.assertEqual(h1, r1[1])
+                        self.assertEqual(h1, a1[2])
+                        self.assertEqual(p1, min(d1.values()))
+                        # Mutating a curve DOF must invalidate the cache.
+                        x0 = self.curve.x.copy()
+                        try:
+                            self.curve.x = x0 + 1.0e-3
+                            _ = term.per_group_proxy_min_clearance_m()
+                            self.assertEqual(calls[0], 2)
+                        finally:
+                            self.curve.x = x0
+
+    def test_sdf_station_frame_and_overlap_match_canonical_jax_frame_bit_exact(self):
+        """Station frames and sweep-overlap blends must match canonical JAX _bracket_frame bit-for-bit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdf_path = _sdf_export(root, error=0.009)
+            loaded = keepout.load_keepout(_config(sdf_path, backend="sdf"), device=_spec())
+            curve = CurveXYZFourier(64, 2)
+            curve.set("xc(0)", 3.013)
+            curve.set("xc(1)", 0.241)
+            curve.set("yc(1)", 0.037)
+            curve.set("ys(1)", -0.053)
+            curve.set("zs(1)", 0.257)
+            curve.set("xc(2)", -0.019)
+            curve.set("zs(2)", 0.011)
+            term = keepout.build_keepout_term(
+                loaded, [curve], half_w=HALF_W, half_d=HALF_D, winding_r0=lambda: 3.0
+            )
+            gamma = np.asarray(curve.gamma(), dtype=np.float64)
+            jax_frame = tuple(
+                np.asarray(part, dtype=np.float64)
+                for part in keepout._bracket_frame(jnp.asarray(gamma, dtype=np.float64), 3.0)
+            )
+            term._station_samples(0)
+            for actual, expected in zip(term._frames[0], jax_frame):
+                self.assertTrue(np.array_equal(actual, expected))
+            counts = keepout._swept_surface_sample_counts(
+                term.covering_radius_m, term.half_w, term.half_d, jax_frame[3].max()
+            )
+            expected_overlap = keepout._sdf_sweep_overlap(
+                counts, jax_frame, term.covering_radius_m
+            )
+            self.assertGreater(expected_overlap.weight, 0.0)
+            self.assertIsNotNone(expected_overlap.gradient)
+            self.assertTrue(np.any(expected_overlap.gradient != 0.0))
+            self.assertEqual(term._overlaps[0].weight, expected_overlap.weight)
+            self.assertTrue(
+                np.array_equal(term._overlaps[0].gradient, expected_overlap.gradient)
+            )
+
+    def test_sdf_fastpath_exact_for_near_band_fill_and_grid_values(self):
+        """Near-band fill or grid values within 1e-15 of band must match unpruned brute force bit-exact."""
+        band = 0.035
+        margin = 0.020
+        curve = CurveXYZFourier(16, 1)
+        curve.set("xc(0)", 1.0)
+        curve.set("xc(1)", 0.2)
+        curve.set("zs(1)", 0.2)
+        cases = (
+            ("fill_below_band", band - 5.0e-16, band - 5.0e-16, -1),
+            ("grid_above_band", band + 5.0e-16, None, 1),
+            ("exact_band_fill", band, band, 0),
+        )
+        for case_name, grid_val, fill_value, rel_sign in cases:
+            with self.subTest(case=case_name):
+                grid = np.full((10, 10, 10), grid_val, dtype=np.float64)
+                group = keepout._HardwareSdfGroup(
+                    label="g",
+                    grid=grid,
+                    origin_m=np.array([0.5, -0.5, -0.5], dtype=np.float64),
+                    spacing_m=0.1,
+                    narrow_band_m=band,
+                    effective_margin_m=margin,
+                    sign_method="analytic_signed_distance",
+                    fill_value_m=fill_value,
+                )
+                sdf_data = keepout._HardwareSdfData(
+                    manifest_sha256="0" * 64,
+                    data_sha256="0" * 64,
+                    groups=(group,),
+                    safety_margin_m=0.5 * margin,
+                    error_budget_m={
+                        "e_sweep_sample_m": 0.01,
+                        "e_grid_m": 0.0,
+                        "e_sign_m": 0.0,
+                        "e_mesh_m": 0.0,
+                        "e_oracle_mapping_m": 0.0,
+                        "e_total_m": 0.0,
+                    },
+                    documented_gate_only={},
+                    covered_by_other_in_loop={},
+                )
+                term = keepout.CurveHardwareSdfKeepout(
+                    [curve], sdf_data, half_w=0.02, half_d=0.02, winding_r0=1.0
+                )
+                fast = term.per_group_proxy_min_clearance_m()["g"]
+                gamma = np.asarray(curve.gamma(), dtype=np.float64)
+                frame = keepout._bracket_frame_arrays(gamma, term.live_winding_r0())
+                coeffs, _ = term._station_samples(0)
+                stations = np.arange(len(gamma), dtype=np.intp)
+                pts = keepout._swept_station_points_numpy(
+                    gamma, frame, stations, np.asarray(coeffs, dtype=np.float64), 0.02, 0.02
+                ).reshape((-1, 3))
+                brute = float(
+                    np.min(
+                        keepout._sdf_gridset_trilinear_numpy(
+                            term.group_fields[0]["numpy_fields"], pts, outside_value=band
+                        )
+                    )
+                )
+                self.assertEqual(fast, brute)
+                if rel_sign < 0:
+                    self.assertLess(fast, band)
+                elif rel_sign > 0:
+                    self.assertGreater(fast, band)
+                else:
+                    self.assertEqual(fast, band)
+
+        # Constant grids filled with non-dyadic narrow bands (where c*(1-t)+c*t
+        # rounds 1 ULP below c) must also match the unpruned brute-force oracle bit-exact.
+        for non_dyadic_band in (0.01, 0.02, 0.17):
+            with self.subTest(case="non_dyadic_exact_band", band=non_dyadic_band):
+                nd_margin = 0.6 * non_dyadic_band
+                nd_grid = np.full((10, 10, 10), non_dyadic_band, dtype=np.float64)
+                nd_group = keepout._HardwareSdfGroup(
+                    label="g",
+                    grid=nd_grid,
+                    origin_m=np.array([0.5, -0.5, -0.5], dtype=np.float64),
+                    spacing_m=0.1,
+                    narrow_band_m=non_dyadic_band,
+                    effective_margin_m=nd_margin,
+                    sign_method="analytic_signed_distance",
+                    fill_value_m=non_dyadic_band,
+                )
+                nd_data = keepout._HardwareSdfData(
+                    manifest_sha256="0" * 64,
+                    data_sha256="0" * 64,
+                    groups=(nd_group,),
+                    safety_margin_m=0.5 * nd_margin,
+                    error_budget_m={
+                        "e_sweep_sample_m": 0.01,
+                        "e_grid_m": 0.0,
+                        "e_sign_m": 0.0,
+                        "e_mesh_m": 0.0,
+                        "e_oracle_mapping_m": 0.0,
+                        "e_total_m": 0.0,
+                    },
+                    documented_gate_only={},
+                    covered_by_other_in_loop={},
+                )
+                nd_term = keepout.CurveHardwareSdfKeepout(
+                    [curve], nd_data, half_w=0.02, half_d=0.02, winding_r0=1.0
+                )
+                nd_fast = nd_term.per_group_proxy_min_clearance_m()["g"]
+                gamma = np.asarray(curve.gamma(), dtype=np.float64)
+                frame = keepout._bracket_frame_arrays(gamma, nd_term.live_winding_r0())
+                coeffs, _ = nd_term._station_samples(0)
+                stations = np.arange(len(gamma), dtype=np.intp)
+                pts = keepout._swept_station_points_numpy(
+                    gamma, frame, stations, np.asarray(coeffs, dtype=np.float64), 0.02, 0.02
+                ).reshape((-1, 3))
+                nd_brute = float(
+                    np.min(
+                        keepout._sdf_gridset_trilinear_numpy(
+                            nd_term.group_fields[0]["numpy_fields"],
+                            pts,
+                            outside_value=non_dyadic_band,
+                        )
+                    )
+                )
+                self.assertEqual(nd_fast, nd_brute)
+                self.assertLess(nd_brute, non_dyadic_band)
+
+    def test_station_gridset_lower_bounds_extreme_aabb_sound_without_warnings(self):
+        """Extreme >= 2**63 or infinite AABB coordinates must clip before intp cast with zero warnings."""
+        grid = np.full((12, 12, 12), 0.04, dtype=np.float64)
+        grid[10, 5, 5] = -0.01  # minimum sits in block 1 along x (stride 8)
+        block = keepout._build_sdf_block_min_grid(grid)
+        origin = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        block_fields = ((block, grid.shape, origin, 0.1),)
+        fine_origin = np.array([1.0 - 9.0e-6, 0.0, 0.0], dtype=np.float64)
+        fine_block_fields = ((block, grid.shape, fine_origin, 1.0e-6),)
+        cases = (
+            (
+                "hi_overflow_b0",
+                block_fields,
+                np.array([[1.0e19, 0.5, 0.5]], dtype=np.float64),
+                np.array([[1.0e19, 0.1, 0.1]], dtype=np.float64),
+                -0.01,
+            ),
+            (
+                "hi_overflow_b1_empty_slice_guard",
+                fine_block_fields,
+                np.array([[1.0e14, 5.0e-6, 5.0e-6]], dtype=np.float64),
+                np.array([[1.0e14 - 1.0, 1.0e-6, 1.0e-6]], dtype=np.float64),
+                -0.01,
+            ),
+            (
+                "lo_negative_overflow_covers_all",
+                block_fields,
+                np.array([[-1.0e19, 0.5, 0.5]], dtype=np.float64),
+                np.array([[1.0e19 + 2048.0, 0.1, 0.1]], dtype=np.float64),
+                -0.01,
+            ),
+            (
+                "lo_negative_overflow_block0_only",
+                block_fields,
+                np.array([[-1.0e19, 0.5, 0.5]], dtype=np.float64),
+                np.array([[1.0e19, 0.1, 0.1]], dtype=np.float64),
+                0.04,
+            ),
+            (
+                "infinite_extents",
+                block_fields,
+                np.array([[0.5, 0.5, 0.5]], dtype=np.float64),
+                np.array([[np.inf, 0.1, 0.1]], dtype=np.float64),
+                -0.01,
+            ),
+            (
+                "normal_block0_only",
+                block_fields,
+                np.array([[0.2, 0.5, 0.5]], dtype=np.float64),
+                np.array([[0.1, 0.1, 0.1]], dtype=np.float64),
+                0.04,
+            ),
+        )
+        for name, fields, gamma, half_extents, expected_lb in cases:
+            with self.subTest(case=name):
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always")
+                    lb, in_grid = keepout._station_gridset_lower_bounds(
+                        gamma, half_extents, fields, band=0.05
+                    )
+                self.assertEqual(caught, [])
+                self.assertTrue(bool(in_grid[0]))
+                self.assertEqual(float(lb[0]), expected_lb)
 
 
 if __name__ == "__main__":
