@@ -1430,17 +1430,18 @@ class Iotas(Optimizable):
 
 
 class BoozerResidual(Optimizable):
-    r"""
-    This term returns the Boozer residual penalty term
+    r"""Boozer residual penalty on the solved surface's quadrature grid.
+
+    For :math:`N` grid points, label :math:`\ell` and constraint weight :math:`w`,
 
     .. math::
-       J = \int_0^{1/n_{\text{fp}}} \int_0^1 \| \mathbf r \|^2 ~d\theta ~d\varphi + w (\text{label.J()-boozer_surface.constraint_weight})^2.
+        J = \frac{1}{2}\left(\frac{1}{3N}\sum_{i=1}^N \|\mathbf r_i\|^2
+            + w(\ell - \ell_{\mathrm{target}})^2\right).
 
-    where
-
-    .. math::
-        \mathbf r = \frac{1}{\|\mathbf B\|}[G\mathbf B_\text{BS}(\mathbf x) - ||\mathbf B_\text{BS}(\mathbf x)||^2  (\mathbf x_\varphi + \iota  \mathbf x_\theta)]
-
+    The unweighted residual is :math:`G\mathbf B - \|\mathbf B\|^2
+    (\mathbf x_\varphi + \iota \mathbf x_\theta)`. With ``weight_inv_modB=True``,
+    each residual is divided by the local field magnitude before squaring.
+    Choose the constraint weight so the two terms have the same units.
     """
 
     def __init__(self, boozer_surface, bs):
@@ -1465,9 +1466,10 @@ class BoozerResidual(Optimizable):
         """Return the Boozer residual penalty objective value.
 
         Returns:
-            float: Mean-squared Boozer residual plus label penalty (``m^2 T^2``
-            when ``weight_inv_modB=False``, ``m^2`` when ``weight_inv_modB=True``),
-            or ``float('nan')`` when the Boozer solve failed without ``PLU``.
+            float: Half the sum of the mean squared residual and the label
+            penalty. The squared residual has units of ``m^2 T^4`` unweighted
+            or ``m^2 T^2`` with ``weight_inv_modB=True``. Returns ``NaN`` if
+            the Boozer solve failed without ``PLU``.
 
         Raises:
             RuntimeError: If the Boozer solve reported ``success=True`` but
@@ -1482,12 +1484,12 @@ class BoozerResidual(Optimizable):
         """Return the total gradient of the Boozer residual penalty w.r.t. coil DOFs.
 
         Returns:
-            Derivative: Mapping from coil/current optimizables to 1-D arrays of
-            shape ``(n_dofs,)`` (flattened to shape ``(n_free_dofs,)`` by
-            ``@derivative_dec`` unless ``partials=True``). Returns an all-NaN
-            ``Derivative`` preserving the exact keyset and ordering (matching
-            ``self.biotsavart`` in least-squares mode and including the solve
-            field in exact mode) when the Boozer solve failed without ``PLU``.
+            Array of shape ``(n_free_dofs,)`` in units of :meth:`J` per unit
+            of each DOF. With ``partials=True``, returns a ``Derivative`` mapping
+            each coil or current optimizable to an array of shape ``(n_dofs,)``.
+            A failed solve without ``PLU`` gives NaN derivatives with the same
+            keys and order as a successful solve (the evaluation field in
+            least-squares mode and both fields in exact mode).
 
         Raises:
             RuntimeError: If the Boozer solve reported ``success=True`` but

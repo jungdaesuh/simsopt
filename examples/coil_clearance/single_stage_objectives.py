@@ -919,13 +919,10 @@ def _copy_surface_to_grid(surface, multiplier: int):
 class _RefinedBoozerResidual(Optimizable):
     """Vacuum Boozer least-squares residual on a refined uniform grid.
 
-    The donor's ``RefinedBoozerResidual`` with every finite-current path removed
-    (decision A5): the surface is solved on its native grid, the residual value
-    and its field derivative are evaluated on a fresh ``grid_multiplier`` times
-    the native resolution over one field period, and the gradient is carried
-    back through the native least-squares surface's implicit adjoint. A label
-    constraint is included exactly when the surface has a numeric constraint
-    weight, as upstream ``BoozerResidual`` does.
+    The surface solve and implicit adjoint use the native grid. The residual
+    and its field derivative use the evaluation grid set by ``grid_multiplier``.
+    The optional label penalty requires a numeric constraint weight that
+    gives it the same units as the squared residual.
     """
 
     def __init__(
@@ -965,10 +962,10 @@ class _RefinedBoozerResidual(Optimizable):
         """Return the refined-grid Boozer residual penalty value.
 
         Returns:
-            float: Mean-squared refined-grid residual plus label penalty
-            (``m^2 T^2`` when ``weight_inv_modB=False``, ``m^2`` when
-            ``weight_inv_modB=True``), or ``float('nan')`` when the Boozer
-            solve failed without ``PLU``.
+            float: Half the sum of the mean squared residual and the optional
+            label penalty. The squared residual has units of ``m^2 T^4``
+            unweighted or ``m^2 T^2`` with ``weight_inv_modB=True``. Returns
+            ``NaN`` if the Boozer solve failed without ``PLU``.
 
         Raises:
             RuntimeError: If the Boozer solve reported ``success=True`` but
@@ -983,11 +980,11 @@ class _RefinedBoozerResidual(Optimizable):
         """Return the total gradient of the refined-grid Boozer residual w.r.t. coil DOFs.
 
         Returns:
-            Derivative: Mapping from coil/current optimizables to 1-D arrays of
-            shape ``(n_dofs,)`` (flattened to shape ``(n_free_dofs,)`` by
-            ``@derivative_dec`` unless ``partials=True``). Returns an all-NaN
-            ``Derivative`` preserving the exact keyset and ordering when the
-            Boozer solve failed without ``PLU``.
+            Array of shape ``(n_free_dofs,)`` in units of :meth:`J` per unit
+            of each DOF. With ``partials=True``, returns a ``Derivative`` mapping
+            each coil or current optimizable to an array of shape ``(n_dofs,)``.
+            A failed solve without ``PLU`` gives NaN derivatives with the same
+            keys and order as a successful solve.
 
         Raises:
             RuntimeError: If the Boozer solve reported ``success=True`` but
